@@ -160,12 +160,62 @@ is optional (omit it to keep top-up disabled) and its full shape is in
 
 Copy the config section from `config.example.toml` and inject the private key
 through the process environment — never inline PEM into TOML, DB, logs, Web or
-GUI config:
+GUI config. The section is intentionally commented out in the example, so
+leaving it commented out keeps online top-up disabled:
 
 ```bash
 export CARDINAL_XIAODOU_PRIVATE_KEY="$(cat /path/to/xiaodou-private.pem)"
 cardinal-gateway --config /path/to/config.toml
 ```
+
+### systemd deployment (Gateway host)
+
+For the existing systemd installation, do not put the PEM in
+`/root/.ox/config.toml` or in the unit file. Store it in a root-only file and
+let a root-only wrapper load it for the Gateway process:
+
+```bash
+umask 077
+install -d -m 700 /etc/cardinal
+
+# Create this key pair only after the Xiaodou merchant portal requirements are
+# confirmed. Keep the private file on the Gateway host.
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+  -out /etc/cardinal/xiaodou-private.pem
+chmod 600 /etc/cardinal/xiaodou-private.pem
+openssl rsa -in /etc/cardinal/xiaodou-private.pem -pubout \
+  -out /etc/cardinal/xiaodou-public.pem
+chmod 644 /etc/cardinal/xiaodou-public.pem
+
+cat >/usr/local/sbin/cardinal-gateway-start <<'EOF'
+#!/bin/sh
+set -eu
+export CARDINAL_XIAODOU_PRIVATE_KEY="$(cat /etc/cardinal/xiaodou-private.pem)"
+exec /opt/cardinal/cardinal-gateway
+EOF
+chmod 700 /usr/local/sbin/cardinal-gateway-start
+chown root:root /usr/local/sbin/cardinal-gateway-start
+
+mkdir -p /etc/systemd/system/cardinal-gateway.service.d
+cat >/etc/systemd/system/cardinal-gateway.service.d/xiaodou.conf <<'EOF'
+[Service]
+ExecStart=
+ExecStart=/usr/local/sbin/cardinal-gateway-start
+EOF
+
+systemctl daemon-reload
+systemctl restart cardinal-gateway
+```
+
+Before enabling the TOML section, upload only
+`/etc/cardinal/xiaodou-public.pem` to the merchant portal, record the returned
+`merchant_kid`, and add the platform `kid`/PEM/fingerprint to the public TOML
+configuration. The application-level `notify_url` is
+`https://c1.iios.net/payments/webhook/xiaodou`; the user-facing `return_url` is
+`https://c2.iios.net/topup/return`. The private key is not uploaded to
+Cloudflare, PostgreSQL, Web, or GUI. If payment is not ready yet, do not add
+`[gateway.payments.xiaodou]`, do not create the wrapper/drop-in, and do not
+restart the Gateway for this feature.
 
 Missing or invalid config/key fails closed: capabilities report
 `online_payment_available: false` and order endpoints refuse to operate.

@@ -14,7 +14,7 @@ use jiff::{SignedDuration, Timestamp};
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use reqwest::{Client, Url};
-use salvo::http::{Body as _, ParseError, StatusCode, header};
+use salvo::http::{ParseError, StatusCode, header};
 use salvo::prelude::{Depot, FlowCtrl, Json, Request, Response, Router, handler};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -1221,10 +1221,6 @@ async fn logout(request: &mut Request, depot: &mut Depot, response: &mut Respons
 }
 
 async fn revoke(request: &mut Request, depot: &Depot) -> AuthResult<()> {
-    // Network requests use ReqBody::Hyper even when the body is empty. Check
-    // the stream itself rather than the enum variant. Logout deliberately
-    // rejects every declared or actual body, including JSON `{}`.
-    reject_logout_body(request)?;
     let mut values = request.headers().get_all(header::AUTHORIZATION).iter();
     let (scheme, token) = values
         .next()
@@ -1244,34 +1240,6 @@ async fn revoke(request: &mut Request, depot: &Depot) -> AuthResult<()> {
         store::revoke_session(pool, &digest(token)).await?;
     }
     Ok(())
-}
-
-fn reject_logout_body(request: &Request) -> AuthResult<()> {
-    let headers = request.headers();
-    if !request.body().is_end_stream()
-        || headers.contains_key(header::CONTENT_TYPE)
-        || headers.contains_key(header::TRANSFER_ENCODING)
-    {
-        return Err(AuthError::RequiresJson);
-    }
-
-    let mut content_lengths = headers.get_all(header::CONTENT_LENGTH).iter();
-    let Some(content_length) = content_lengths.next() else {
-        return Ok(());
-    };
-    if content_lengths.next().is_some() {
-        return Err(AuthError::RequiresJson);
-    }
-    let content_length = content_length
-        .to_str()
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .ok_or(AuthError::RequiresJson)?;
-    if content_length == 0 {
-        Ok(())
-    } else {
-        Err(AuthError::RequiresJson)
-    }
 }
 
 fn finish(response: &mut Response, result: AuthResult<()>, status: StatusCode) {
@@ -1300,7 +1268,7 @@ pub(crate) fn router(state: AuthState) -> Router {
         .push(Router::with_path("key-login").post(key_login))
         .push(Router::with_path("oauth/providers").get(oauth_providers))
         .push(Router::with_path("oauth/exchange").post(oauth_exchange))
-        .push(Router::with_path("logout").post(logout))
+        .push(Router::with_path("logout").get(logout))
         .push(Router::with_path("password/forgot").post(forgot))
         .push(Router::with_path("password/reset").post(reset))
 }

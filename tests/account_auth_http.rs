@@ -229,7 +229,7 @@ impl Fixture {
     async fn logout(&self, token: &str, status: StatusCode) {
         let response = self
             .client
-            .post(self.url("/auth/logout"))
+            .get(self.url("/auth/logout"))
             .bearer_auth(token)
             .send()
             .await
@@ -387,11 +387,10 @@ async fn account_auth_password_reset_revokes_account_sessions_only() {
         .client
         .post(app.url("/auth/logout"))
         .bearer_auth(&key_session)
-        .json(&json!({}))
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
     app.logout(&key, StatusCode::UNAUTHORIZED).await;
     app.logout(&key_session, StatusCode::NO_CONTENT).await;
     app.close().await;

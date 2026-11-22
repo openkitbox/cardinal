@@ -62,7 +62,7 @@ listen = "127.0.0.1:8787"
 # channel = "ALIPAY_H5"                          # only supported value
 # trade_scope = "CARD_VIRTUAL"                   # PHYSICAL_FACE_TO_FACE | CARD_VIRTUAL; must match portal approval
 # notify_url = "https://c1.iios.net/payments/webhook/xiaodou"
-# return_url = "https://c1.iios.net/topup/return" # polling/display only, never proof of payment
+# return_url = "https://c2.iios.net/topup/return" # polling/display only, never proof of payment
 # usd_micros_per_cny_fen = 150000   # positive integer fixed snapshot; CNY fen -> USD micro, no live FX
 # time_expire_seconds = 1800        # 300..=86400
 # fee_bearer = "SELLER"              # only supported value
