@@ -24,6 +24,7 @@
 //! invalid base_url, or a failed/unparseable probe all yield `None` — never
 //! an error. Failures are logged (warn) and the card simply shows no meter.
 
+mod antigravity;
 mod balance;
 mod commandcode;
 mod cursor;
@@ -39,6 +40,7 @@ mod opencode;
 mod sub2api;
 mod workbuddy;
 
+pub use antigravity::fetch_antigravity_quota;
 pub use balance::BalanceStep;
 pub use balance::classify;
 pub use cursor::fetch_cursor_quota;

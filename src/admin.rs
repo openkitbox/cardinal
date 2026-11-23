@@ -90,6 +90,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::account_auth::AuthState;
+use crate::admin_ops::AntigravityImportError;
+use crate::admin_ops::AntigravityImportRequest;
 use crate::admin_ops::CursorLoginError;
 use crate::admin_ops::OpenaiLoginError;
 use crate::admin_ops::OpenaiLoginRequest;
@@ -253,6 +255,7 @@ pub(crate) fn admin_from_state(state: &crate::api::AppState) -> crate::admin_ops
     )
     .with_snapshot(state.admin_snapshot.clone())
     .with_kiro_tokens(Arc::clone(&state.kiro_tokens))
+    .with_antigravity_tokens(Arc::clone(&state.antigravity_tokens))
     .with_opencode_tokens(Arc::clone(&state.opencode_tokens))
     .with_cursor_tokens(Arc::clone(&state.cursor_tokens))
     .with_openai_tokens(Arc::clone(&state.openai_tokens))
@@ -2220,6 +2223,7 @@ pub(crate) fn router(
         )
         .push(Router::with_path("providers/{id}/kiro-key").post(upsert_kiro_key))
         .push(Router::with_path("providers/{id}/kiro-import").post(import_kiro_key))
+        .push(Router::with_path("providers/{id}/antigravity-import").post(import_antigravity))
         .push(Router::with_path("providers/{id}/opencode-login").post(start_opencode_login))
         .push(
             Router::with_path("opencode-logins/{session}")
@@ -2593,7 +2597,8 @@ async fn create_key(request: &mut Request, depot: &mut Depot, response: &mut Res
         | KeyCredential::OpencodeOauth(_)
         | KeyCredential::CursorOauth(_)
         | KeyCredential::OpenaiOauth(_)
-        | KeyCredential::WorkbuddyOauth(_) => None,
+        | KeyCredential::WorkbuddyOauth(_)
+        | KeyCredential::AntigravityOauth(_) => None,
     };
     // The OpenCode bundle is adopted as imported: it came from this very
     // request, so there is no newer row to reconcile with and the first
@@ -2604,7 +2609,8 @@ async fn create_key(request: &mut Request, depot: &mut Depot, response: &mut Res
         | KeyCredential::KiroOidc(_)
         | KeyCredential::CursorOauth(_)
         | KeyCredential::OpenaiOauth(_)
-        | KeyCredential::WorkbuddyOauth(_) => None,
+        | KeyCredential::WorkbuddyOauth(_)
+        | KeyCredential::AntigravityOauth(_) => None,
     };
     // The OpenAI bundle is adopted as imported, for the same reason.
     let created_openai = match &credential {
@@ -2613,7 +2619,8 @@ async fn create_key(request: &mut Request, depot: &mut Depot, response: &mut Res
         | KeyCredential::KiroOidc(_)
         | KeyCredential::OpencodeOauth(_)
         | KeyCredential::CursorOauth(_)
-        | KeyCredential::WorkbuddyOauth(_) => None,
+        | KeyCredential::WorkbuddyOauth(_)
+        | KeyCredential::AntigravityOauth(_) => None,
     };
     match crate::admin_ops::create_key(
         pool,
@@ -2653,6 +2660,97 @@ async fn create_key(request: &mut Request, depot: &mut Depot, response: &mut Res
 /// allow-listed and happens before the existing probe/upsert path, so raw
 /// provider metadata is never persisted and a failed probe leaves the row
 /// unchanged.
+#[derive(serde::Deserialize)]
+struct AntigravityImportBody {
+    #[serde(default)]
+    label: String,
+    refresh_token: String,
+    #[serde(default)]
+    client_kind: Option<crate::antigravity::ClientKind>,
+    #[serde(default)]
+    key_id: Option<i64>,
+    #[serde(default)]
+    group_ids: Vec<i64>,
+    #[serde(default)]
+    max_concurrency: Option<i32>,
+    #[serde(default)]
+    proxy_url: Option<String>,
+}
+
+#[handler]
+async fn import_antigravity(request: &mut Request, depot: &mut Depot, response: &mut Response) {
+    let Some(provider_id) = request.param::<i64>("id") else {
+        json_error(response, StatusCode::BAD_REQUEST, "invalid provider id");
+        return;
+    };
+    let Ok(body) = request.parse_json::<AntigravityImportBody>().await else {
+        json_error(
+            response,
+            StatusCode::BAD_REQUEST,
+            "invalid Antigravity import body",
+        );
+        return;
+    };
+    let result = admin(depot)
+        .import_antigravity(
+            provider_id,
+            AntigravityImportRequest {
+                label: body.label,
+                refresh_token: body.refresh_token,
+                client_kind: body.client_kind,
+                key_id: body.key_id,
+                group_ids: body.group_ids,
+                max_concurrency: body.max_concurrency,
+                proxy_url: body.proxy_url,
+            },
+        )
+        .await;
+    match result {
+        Ok(result) => json_response(response, &result),
+        Err(error) => {
+            let (status, message) = match error {
+                AntigravityImportError::ProviderNotFound => {
+                    (StatusCode::NOT_FOUND, "provider not found")
+                }
+                AntigravityImportError::KeyNotFound => {
+                    (StatusCode::NOT_FOUND, "Antigravity account key not found")
+                }
+                AntigravityImportError::NotAntigravityProvider => {
+                    (StatusCode::BAD_REQUEST, "provider is not Antigravity")
+                }
+                AntigravityImportError::InvalidRefreshToken => {
+                    (StatusCode::BAD_REQUEST, "invalid Antigravity refresh token")
+                }
+                AntigravityImportError::InvalidLabel => {
+                    (StatusCode::BAD_REQUEST, "label is required")
+                }
+                AntigravityImportError::InvalidConcurrency => {
+                    (StatusCode::BAD_REQUEST, "max_concurrency must be positive")
+                }
+                AntigravityImportError::InvalidProxy => {
+                    (StatusCode::BAD_REQUEST, "invalid proxy URL")
+                }
+                AntigravityImportError::UnknownGroup => (StatusCode::BAD_REQUEST, "unknown group"),
+                AntigravityImportError::LabelConflict(_) => {
+                    (StatusCode::CONFLICT, "label already exists")
+                }
+                AntigravityImportError::ConcurrentUpdate => {
+                    (StatusCode::CONFLICT, "account changed concurrently; retry")
+                }
+                AntigravityImportError::AuthenticationFailed
+                | AntigravityImportError::InitializationFailed => {
+                    (StatusCode::BAD_GATEWAY, "Antigravity import failed")
+                }
+                AntigravityImportError::Internal(_) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Antigravity import failed",
+                ),
+            };
+            json_error(response, status, message);
+        }
+    }
+}
+
 #[handler]
 async fn import_kiro_key(request: &mut Request, depot: &mut Depot, response: &mut Response) {
     let Some(provider_id) = request.param::<i64>("id") else {
@@ -3353,6 +3451,9 @@ async fn delete_key(request: &mut Request, depot: &mut Depot, response: &mut Res
                 // A deleted WorkBuddy account must not leave its OAuth bundle or
                 // remembered refusal in the process-local cache.
                 state(depot).workbuddy_tokens.forget(key_id);
+            }
+            if auth_kind == AuthKind::AntigravityOauth.as_str() {
+                state(depot).antigravity_tokens.forget(key_id);
             }
             let _ = admin(depot).refresh_route_cache().await;
             json_response(response, &json!({"ok": true}))

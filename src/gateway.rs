@@ -96,6 +96,7 @@ struct Core {
     /// the quota prober all share this instance, so a Kiro credential refresh
     /// happens once and its rotated bundle is visible to every caller.
     kiro_tokens: Arc<crate::upstream::KiroTokens>,
+    antigravity_tokens: Arc<crate::upstream::AntigravityTokens>,
     /// Simulated Kiro prompt cache, read and written only by dispatch.
     prompt_cache: relay::PromptCache,
     /// The same arrangement for OpenCode account rows: one bearer cache shared
@@ -229,6 +230,9 @@ impl Core {
         // it, so the quota probe reaches Kiro through the same policy.
         let transport = transport::Transport::new(limits(config))?;
         let kiro_tokens = Arc::new(crate::upstream::KiroTokens::new(transport.clone()));
+        let antigravity_tokens = Arc::new(crate::upstream::AntigravityTokens::new(Arc::new(
+            crate::antigravity::auth::Client::new(Arc::new(transport.clone())),
+        )));
         // The OpenCode console client is stateless (tokens are per-call
         // arguments), so one instance serves login, dispatch and probing.
         let opencode_client = Arc::new(crate::opencode::auth::Client::new());
@@ -252,6 +256,7 @@ impl Core {
             pool,
             transport,
             kiro_tokens,
+            antigravity_tokens,
             opencode_tokens,
             openai_tokens,
             codex_version: crate::upstream::codex_version::CodexClientVersion::new(),
@@ -293,6 +298,7 @@ impl Core {
 /// same instances dispatch uses, so a probe's refresh is a chat's refresh.
 struct QuotaTokens {
     kiro: Arc<crate::upstream::KiroTokens>,
+    antigravity: Arc<crate::upstream::AntigravityTokens>,
     opencode: Arc<crate::upstream::OpencodeTokens>,
     cursor: Arc<crate::upstream::CursorTokens>,
     openai: Arc<crate::upstream::OpenaiTokens>,
@@ -342,6 +348,7 @@ async fn quota_prober(
                 &transport,
                 &admin_ops::QuotaProbeTokens {
                     kiro: Some(Arc::clone(&tokens.kiro)),
+                    antigravity: Some(Arc::clone(&tokens.antigravity)),
                     opencode: Some(Arc::clone(&tokens.opencode)),
                     cursor: Some(Arc::clone(&tokens.cursor)),
                     openai: Some(Arc::clone(&tokens.openai)),
@@ -469,6 +476,7 @@ impl Gateway {
                 core.smart_cache.clone(),
                 core.admin_snapshot.clone(),
                 QuotaTokens {
+                    antigravity: Arc::clone(&core.antigravity_tokens),
                     kiro: Arc::clone(&core.kiro_tokens),
                     opencode: Arc::clone(&core.opencode_tokens),
                     cursor: Arc::clone(&core.cursor_tokens),
@@ -517,6 +525,7 @@ impl Gateway {
             price_cache: core.price_cache.clone(),
             admin_snapshot: core.admin_snapshot.clone(),
             kiro_tokens: core.kiro_tokens.clone(),
+            antigravity_tokens: Arc::clone(&core.antigravity_tokens),
             prompt_cache: core.prompt_cache.clone(),
             opencode_tokens: core.opencode_tokens.clone(),
             openai_tokens: Arc::clone(&core.openai_tokens),

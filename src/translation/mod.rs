@@ -16,6 +16,7 @@
 pub mod anthropic_messages;
 pub mod cursor;
 pub mod effort_clamp;
+pub mod gemini;
 pub mod ir;
 pub mod kiro;
 pub mod openai_chat;
@@ -50,7 +51,9 @@ pub fn translatable(from: ProtocolId, to: ProtocolId) -> bool {
     OPENED.contains(&(from, to))
 }
 
-/// The dialects that take part in translation.
+/// The dialects that take part in generic translation. Gemini's upstream-only
+/// adapter remains available through `for_protocol` for provider-scoped relay
+/// paths, but native Gemini passthrough is not part of this matrix.
 pub const MATRIX_DIALECTS: [ProtocolId; 5] = [
     ProtocolId::OpenAiChat,
     ProtocolId::AnthropicMessages,
@@ -101,11 +104,18 @@ pub fn for_protocol(protocol: ProtocolId) -> Option<Dialect> {
             emit_response_json: openai_responses::emit_response_json,
             response_to_ir: responses_upstream::response_to_ir,
         }),
-        // Gemini is passthrough-only: it takes part in no IR translation in
-        // either direction (the OPENED matrix is untouched by design).
-        // Embeddings is likewise passthrough-only, and structurally so: a
-        // retrieval call carries no conversation to put in the IR.
-        ProtocolId::Gemini | ProtocolId::OpenAiEmbeddings => None,
+        // Gemini's ingress is native passthrough. The upstream adapter keeps
+        // only the request renderer and response decoder; these client-side
+        // halves fail closed if reached accidentally.
+        ProtocolId::Gemini => Some(Dialect {
+            to_ir: unsupported_to_ir,
+            from_ir: gemini::from_ir,
+            emit_response_json: unsupported_emit_response_json,
+            response_to_ir: gemini::response_to_ir,
+        }),
+        // Embeddings is passthrough-only, and structurally so: a retrieval call
+        // carries no conversation to put in the IR.
+        ProtocolId::OpenAiEmbeddings => None,
         // Target-only dialect: `from_ir` renders the KAS session and
         // `response_to_ir` decodes its event stream, while the ingress half
         // refuses explicitly — nothing serves Kiro's wire.
@@ -125,6 +135,16 @@ pub fn for_protocol(protocol: ProtocolId) -> Option<Dialect> {
             response_to_ir: cursor::response_to_ir,
         }),
     }
+}
+
+fn unsupported_to_ir(_body: &serde_json::Value, _ceiling: u64) -> Parsed<ir::IrRequest> {
+    Err(crate::protocol::ProtocolError::UnsupportedApi)
+}
+
+fn unsupported_emit_response_json(
+    _response: &ir::IrResponse,
+) -> Result<Vec<u8>, crate::protocol::ProtocolError> {
+    Err(crate::protocol::ProtocolError::UnsupportedApi)
 }
 
 /// anyhow-flavored version of `for_protocol`: the relay loop can use `?` directly.

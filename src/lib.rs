@@ -22,6 +22,7 @@ pub mod activity;
 pub mod admin;
 pub mod admin_ops;
 pub mod agent;
+pub mod antigravity;
 pub mod api;
 mod auth_limits;
 pub mod billing;

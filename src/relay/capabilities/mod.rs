@@ -20,6 +20,7 @@
 //! Endpoints are FULL request URLs: the protocol kernels use
 //! `TargetView.endpoint` verbatim.
 
+mod antigravity;
 pub(crate) mod codex;
 mod commandcode;
 mod deepseek;
@@ -231,6 +232,7 @@ pub fn capabilities(
     match provider_kind(provider_name) {
         ("kimi", code) => kimi::capabilities(base, code),
         ("glm", _) => glm::capabilities(base),
+        ("antigravity", _) => antigravity::capabilities(base),
         ("gemini", _) => gemini::capabilities(base),
         ("workbuddy", _) => workbuddy::capabilities(provider_name, base),
         ("opencode", _) => opencode::capabilities(base),
@@ -286,6 +288,14 @@ pub fn select<'a>(
     client: ProtocolId,
     upstream_model: &str,
 ) -> Option<&'a Capability> {
+    // Antigravity speaks Gemini on Cloud Code, but its provider-scoped adapter
+    // must not widen the ordinary Gemini provider's translation behavior.
+    if caps
+        .iter()
+        .any(|cap| cap.protocol == ProtocolId::Gemini && cap.endpoint.contains("v1internal:"))
+    {
+        return antigravity::select(caps, client);
+    }
     caps.iter()
         .find(|cap| cap.protocol == client && (!cap.claude_only || is_claude_model(upstream_model)))
         .or_else(|| {

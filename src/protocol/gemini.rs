@@ -359,16 +359,23 @@ impl StreamDecoder {
                     events.push(StreamEvent::TextDelta(text.to_owned()));
                 }
             }
+        }
+        let terminal = self.observe_frame(&value)?;
+        if terminal && let Some(usage) = self.usage.clone() {
+            // Usage must precede the terminal event for translated clients.
+            events.push(StreamEvent::Usage(usage));
+        }
+        for candidate in value
+            .get("candidates")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
             if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
                 events.push(StreamEvent::Finish {
                     reason: reason.to_owned(),
                 });
             }
-        }
-        if self.observe_frame(&value)?
-            && let Some(usage) = self.usage.clone()
-        {
-            events.push(StreamEvent::Usage(usage));
         }
         Ok(events)
     }

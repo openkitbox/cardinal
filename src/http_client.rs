@@ -35,6 +35,7 @@ use jiff::{SignedDuration, Timestamp};
 
 use crate::activity::{ActivityEvent, ActivityReceiver};
 use crate::admin_ops::{ConcurrencyView, KeyQuotaRow, KeyQuotaSnapshotRow, KeyView};
+use crate::antigravity::ClientKind;
 use crate::body_log::CapturedBodies;
 use crate::kiro::KiroOAuth;
 use crate::probe::ProbeModel;
@@ -296,6 +297,47 @@ pub struct OpencodeLoginRequest {
     /// Temporary egress proxy for this login and the resulting key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_url: Option<String>,
+}
+
+/// The body of the synchronous Antigravity refresh-token import. The refresh
+/// token is sent only in the request body and is redacted from `Debug`.
+#[derive(Clone, serde::Serialize)]
+pub struct AntigravityImportRequest {
+    pub label: String,
+    pub refresh_token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_kind: Option<ClientKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub group_ids: Vec<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
+}
+
+impl std::fmt::Debug for AntigravityImportRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AntigravityImportRequest")
+            .field("label", &self.label)
+            .field("refresh_token", &"<redacted>")
+            .field("client_kind", &self.client_kind)
+            .field("key_id", &self.key_id)
+            .field("group_ids", &self.group_ids)
+            .field("max_concurrency", &self.max_concurrency)
+            .field("proxy_url", &self.proxy_url.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct AntigravityImportResult {
+    pub key_id: i64,
+    pub created: bool,
+    pub email: Option<String>,
+    pub plan_type: Option<String>,
 }
 
 impl std::fmt::Debug for OpencodeLoginRequest {
@@ -1251,6 +1293,22 @@ impl GatewayHttpClient {
         )
         .await?;
         Ok((result.id, result.created))
+    }
+
+    // ---------- OpenCode account login ----------
+
+    /// Import an Antigravity refresh token synchronously. The response carries
+    /// only the account's display identity; tokens never leave the server.
+    pub async fn import_antigravity(
+        &self,
+        provider_id: i64,
+        body: &AntigravityImportRequest,
+    ) -> Result<AntigravityImportResult, ClientError> {
+        json(
+            self.post(&format!("/api/providers/{provider_id}/antigravity-import"))
+                .json(body),
+        )
+        .await
     }
 
     // ---------- OpenCode account login ----------

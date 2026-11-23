@@ -23,6 +23,9 @@ use jiff::Timestamp;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::antigravity::AntigravityOAuth;
+use crate::antigravity::ClientKind;
+use crate::antigravity::auth as antigravity_auth;
 use crate::credentials::AuthKind;
 use crate::credentials::CursorOAuth;
 use crate::credentials::KeyCredential;
@@ -492,6 +495,18 @@ pub async fn create_key(
             )
             .await
         }
+        KeyCredential::AntigravityOauth(oauth) => {
+            store::insert_antigravity_provider_key(
+                pool,
+                provider_id,
+                label,
+                oauth,
+                max_concurrency,
+                allowed_models,
+                proxy_url,
+            )
+            .await
+        }
     }
 }
 
@@ -580,6 +595,7 @@ static QUOTA_HISTORY_PRUNE: HistoryPruneGate = HistoryPruneGate::new();
 /// per-key insert: the trend series only needs to stay bounded, so one
 /// table-wide delete an hour costs far less than one delete per key per round.
 pub struct QuotaProbeTokens {
+    pub antigravity: Option<Arc<crate::upstream::AntigravityTokens>>,
     pub kiro: Option<Arc<crate::upstream::KiroTokens>>,
     pub opencode: Option<Arc<crate::upstream::OpencodeTokens>>,
     pub cursor: Option<Arc<crate::upstream::CursorTokens>>,
@@ -590,6 +606,7 @@ pub struct QuotaProbeTokens {
 
 /// Which credential a key's probe uses.
 enum QuotaSource {
+    Antigravity(Arc<crate::upstream::AntigravityTokens>),
     /// The row's own api_key, at its provider's vendor endpoint.
     Static(String),
     /// The shared Kiro token manager, at the credential's region host.
@@ -631,6 +648,16 @@ fn quota_source(
     provider: &store::ProviderRow,
     tokens: &QuotaProbeTokens,
 ) -> QuotaSourceDecision {
+    if key.auth_kind == AuthKind::AntigravityOauth.as_str() {
+        let Some(tokens) = tokens.antigravity.as_ref() else {
+            tracing::warn!(
+                key_id = key.id,
+                "quota probe: no Antigravity token manager wired"
+            );
+            return QuotaSourceDecision::SkipKey;
+        };
+        return QuotaSourceDecision::Source(QuotaSource::Antigravity(Arc::clone(tokens)));
+    }
     if crate::relay::capabilities::workbuddy::is_workbuddy(&provider.name) {
         // WorkBuddy credits live on its billing meter, which needs the
         // account's uid/domain: static keys cannot be read, so skip
@@ -716,6 +743,18 @@ async fn probe_key_reading(
     let key_id = key.id;
     let provider_dns = provider.dns;
     let mut quota = match &source {
+        QuotaSource::Antigravity(tokens) => {
+            let client = crate::antigravity::cloudcode::CloudCode::new(Arc::new(transport.clone()));
+            quota::fetch_antigravity_quota(
+                pool,
+                tokens,
+                key,
+                &client,
+                crate::upstream::Dns::Overseas,
+                proxy,
+            )
+            .await
+        }
         QuotaSource::Kiro(tokens) => {
             quota::fetch_kiro_quota(pool, tokens, key, provider_dns, proxy).await
         }
@@ -921,6 +960,7 @@ pub async fn probe_all_quotas(
 #[derive(Clone)]
 pub struct Admin {
     pool: PgPool,
+    antigravity_tokens: Option<Arc<crate::upstream::AntigravityTokens>>,
     transport: crate::upstream::transport::Transport,
     /// Mirrors `Transport::limits().allow_private_destinations`: whether the
     /// save-time endpoint check accepts private/loopback upstreams.
@@ -1021,6 +1061,7 @@ impl Admin {
     ) -> Self {
         Self {
             pool,
+            antigravity_tokens: None,
             transport: transport_and_private.0,
             allow_private: transport_and_private.1,
             failover,
@@ -1063,6 +1104,14 @@ impl Admin {
     /// owns the same instance.
     pub fn with_kiro_tokens(mut self, kiro_tokens: Arc<crate::upstream::KiroTokens>) -> Self {
         self.kiro_tokens = Some(kiro_tokens);
+        self
+    }
+
+    pub fn with_antigravity_tokens(
+        mut self,
+        tokens: Arc<crate::upstream::AntigravityTokens>,
+    ) -> Self {
+        self.antigravity_tokens = Some(tokens);
         self
     }
 
@@ -1350,6 +1399,7 @@ impl Admin {
             Some(&self.smart_cache),
             &self.transport,
             &QuotaProbeTokens {
+                antigravity: self.antigravity_tokens.clone(),
                 kiro: self.kiro_tokens.clone(),
                 opencode: self.opencode_tokens.clone(),
                 cursor: self.cursor_tokens.clone(),
@@ -1391,6 +1441,7 @@ impl Admin {
             anyhow::bail!("key {key_id} 的 provider {} 不存在", key.provider_id)
         };
         let tokens = QuotaProbeTokens {
+            antigravity: self.antigravity_tokens.clone(),
             kiro: self.kiro_tokens.clone(),
             opencode: self.opencode_tokens.clone(),
             cursor: self.cursor_tokens.clone(),
@@ -1715,6 +1766,8 @@ impl Admin {
                 workbuddy_probe_proxy(None, key_proxy.as_ref()),
             )
             .await?
+        } else if key.auth_kind == AuthKind::AntigravityOauth.as_str() {
+            self.probe_antigravity_models(&provider, &key).await?
         } else if key.auth_kind == AuthKind::OpencodeOauth.as_str() {
             self.probe_opencode_models(&provider, &key).await?
         } else if key.auth_kind == AuthKind::OpenaiOauth.as_str() {
@@ -1755,6 +1808,53 @@ impl Admin {
             tracing::warn!(key_id, error = %format!("{error:#}"), "route cache refresh after model snapshot failed");
         }
         Ok(models)
+    }
+
+    async fn probe_antigravity_models(
+        &self,
+        _provider: &store::ProviderRow,
+        key: &store::ProviderKeyRow,
+    ) -> anyhow::Result<Vec<ProbeModel>> {
+        let Some(tokens) = &self.antigravity_tokens else {
+            anyhow::bail!("Antigravity 模型列表需要已接线的 token 管理器")
+        };
+        let proxy = crate::upstream::ProxySpec::from_stored(key.proxy_url.as_deref(), key.id);
+        let bearer = tokens.resolve(&self.pool, key.id, proxy.as_ref()).await?;
+        let client =
+            crate::antigravity::cloudcode::CloudCode::new(Arc::new(self.transport.clone()));
+        let project = client
+            .load_code_assist(
+                &bearer.access_token,
+                crate::upstream::Dns::Overseas,
+                proxy.as_ref(),
+            )
+            .await?;
+        let project = project.id.as_deref().unwrap_or(&bearer.project_id);
+        let models = client
+            .fetch_available_models(
+                &bearer.access_token,
+                project,
+                crate::upstream::Dns::Overseas,
+                proxy.as_ref(),
+            )
+            .await?;
+        Ok(models
+            .into_iter()
+            .map(|model| ProbeModel {
+                id: model.id,
+                rate_multiplier: None,
+                context: model.context,
+                max_output: model.max_output,
+                input_modalities: model
+                    .supports_images
+                    .unwrap_or(false)
+                    .then(|| "image".to_owned())
+                    .into_iter()
+                    .collect(),
+                effort_levels: Vec::new(),
+                default_effort: None,
+            })
+            .collect())
     }
 
     /// One Kiro key's model catalogue via the control plane's
@@ -2472,6 +2572,219 @@ impl Admin {
             ),
         }
         Ok((key_id, created))
+    }
+
+    /// Import an Antigravity Tools refresh token synchronously. The token is
+    /// proven before the row is created or replaced: refresh, user-info and
+    /// Cloud Code project initialization all use the same explicit proxy.
+    pub async fn import_antigravity(
+        &self,
+        provider_id: i64,
+        body: AntigravityImportRequest,
+    ) -> Result<AntigravityImportResult, AntigravityImportError> {
+        let AntigravityImportRequest {
+            label,
+            refresh_token,
+            client_kind,
+            key_id,
+            group_ids,
+            max_concurrency,
+            proxy_url,
+        } = body;
+        let label = label.trim();
+        let refresh_token = refresh_token.as_str();
+        let client_kind = client_kind.unwrap_or(ClientKind::Personal);
+        let group_ids = group_ids.as_slice();
+        let proxy_url = proxy_url.as_deref();
+        if let Err(error) = crate::antigravity::validate_refresh_token(refresh_token) {
+            tracing::warn!(error = %error, "Antigravity refresh-token import rejected");
+            return Err(AntigravityImportError::InvalidRefreshToken);
+        }
+        let Some(provider) = store::get_provider(&self.pool, provider_id)
+            .await
+            .map_err(AntigravityImportError::internal)?
+        else {
+            return Err(AntigravityImportError::ProviderNotFound);
+        };
+        if provider.name != "antigravity" || provider.protocol != "gemini" {
+            return Err(AntigravityImportError::NotAntigravityProvider);
+        }
+        if max_concurrency.is_some_and(|limit| limit <= 0) {
+            return Err(AntigravityImportError::InvalidConcurrency);
+        }
+        if let Some(url) = proxy_url
+            && crate::upstream::ProxySpec::parse(url).is_err()
+        {
+            return Err(AntigravityImportError::InvalidProxy);
+        }
+
+        let existing = if let Some(key_id) = key_id {
+            let Some(row) = store::list_keys_by_ids(&self.pool, &[key_id])
+                .await
+                .map_err(AntigravityImportError::internal)?
+                .into_iter()
+                .next()
+            else {
+                return Err(AntigravityImportError::KeyNotFound);
+            };
+            if row.provider_id != provider_id
+                || row.auth_kind != AuthKind::AntigravityOauth.as_str()
+            {
+                return Err(AntigravityImportError::KeyNotFound);
+            }
+            Some(row)
+        } else {
+            let label = label.trim();
+            if label.is_empty() {
+                return Err(AntigravityImportError::InvalidLabel);
+            }
+            if !store::key_groups_exist(&self.pool, group_ids)
+                .await
+                .map_err(AntigravityImportError::internal)?
+            {
+                return Err(AntigravityImportError::UnknownGroup);
+            }
+            None
+        };
+        let stored_proxy = existing.as_ref().and_then(|row| row.proxy_url.as_deref());
+        let egress_proxy_url = proxy_url.or(stored_proxy);
+        let egress_proxy =
+            crate::upstream::ProxySpec::from_stored(egress_proxy_url, key_id.unwrap_or(0));
+        let auth_client = antigravity_auth::Client::new(Arc::new(self.transport.clone()));
+        let tokens = auth_client
+            .refresh(
+                refresh_token,
+                client_kind,
+                egress_proxy.as_ref(),
+                Timestamp::now(),
+            )
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "Antigravity refresh-token exchange failed");
+                AntigravityImportError::AuthenticationFailed
+            })?;
+        let user = auth_client
+            .user_info(&tokens.access_token, egress_proxy.as_ref())
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "Antigravity user-info lookup failed");
+                AntigravityImportError::AuthenticationFailed
+            })?;
+        let cloud_code =
+            crate::antigravity::cloudcode::CloudCode::new(Arc::new(self.transport.clone()));
+        let project = cloud_code
+            .load_code_assist(
+                &tokens.access_token,
+                crate::upstream::Dns::Overseas,
+                egress_proxy.as_ref(),
+            )
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "Antigravity Cloud Code project initialization failed");
+                AntigravityImportError::InitializationFailed
+            })?;
+        let Some(project_id) = project.id.filter(|id| !id.trim().is_empty()) else {
+            return Err(AntigravityImportError::InitializationFailed);
+        };
+        let bundle = AntigravityOAuth {
+            access_token: tokens.access_token,
+            refresh_token: tokens.refresh_token,
+            expires_at: tokens.expires_at,
+            client_kind,
+            email: user.email,
+            project_id,
+            tier: project.tier,
+        };
+        bundle
+            .validate()
+            .map_err(|_| AntigravityImportError::InitializationFailed)?;
+
+        let (key_id, created) = match existing {
+            None => {
+                let id = store::insert_antigravity_provider_key_with_groups(
+                    &self.pool,
+                    provider_id,
+                    label.trim(),
+                    bundle.clone(),
+                    max_concurrency,
+                    proxy_url,
+                    group_ids,
+                )
+                .await
+                .map_err(|error| {
+                    if let Some(taken) = error.downcast_ref::<store::LabelTaken>() {
+                        AntigravityImportError::LabelConflict(taken.label.clone())
+                    } else {
+                        AntigravityImportError::internal(error)
+                    }
+                })?;
+                (id, true)
+            }
+            Some(row) => {
+                let id = row.id;
+                let mut expected = row
+                    .antigravity_oauth()
+                    .ok_or(AntigravityImportError::KeyNotFound)?;
+                let mut replaced = false;
+                for attempt in 0..LOGIN_CAS_ATTEMPTS {
+                    if store::replace_antigravity_oauth(&self.pool, id, &expected, &bundle)
+                        .await
+                        .map_err(AntigravityImportError::internal)?
+                    {
+                        replaced = true;
+                        break;
+                    }
+                    if attempt + 1 < LOGIN_CAS_ATTEMPTS {
+                        expected = store::antigravity_oauth(&self.pool, id)
+                            .await
+                            .map_err(AntigravityImportError::internal)?
+                            .ok_or(AntigravityImportError::KeyNotFound)?;
+                    }
+                }
+                if !replaced {
+                    return Err(AntigravityImportError::ConcurrentUpdate);
+                }
+                if let Some(proxy_url) = proxy_url {
+                    store::patch_provider_key(
+                        &self.pool,
+                        provider_id,
+                        id,
+                        store::KeyPatch {
+                            proxy_url: Some(Some(proxy_url)),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map_err(AntigravityImportError::internal)?;
+                }
+                (id, false)
+            }
+        };
+
+        let mut probe_refreshed_route_cache = false;
+        if let Some(tokens) = &self.antigravity_tokens {
+            tokens.adopt(key_id, bundle.clone());
+            if let Err(error) = self.list_key_models(key_id).await {
+                tracing::warn!(key_id, error = %format!("{error:#}"), "Antigravity model probe after import failed");
+            } else {
+                probe_refreshed_route_cache = true;
+            }
+        } else {
+            tracing::warn!(
+                key_id,
+                "Antigravity token manager is not wired after import"
+            );
+        }
+        if !probe_refreshed_route_cache && let Err(error) = self.refresh_route_cache().await {
+            tracing::warn!(key_id, error = %format!("{error:#}"), "route cache refresh after Antigravity import failed");
+        }
+        self.activity.quota_refreshed();
+        Ok(AntigravityImportResult {
+            key_id,
+            created,
+            email: bundle.email,
+            plan_type: bundle.tier,
+        })
     }
 
     /// Start one OpenCode Console device login; the browser half comes back
@@ -4493,6 +4806,71 @@ pub enum OpenaiLoginError {
     /// Wiring or storage failed. Never raised for caller input.
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
+}
+
+/// Fixed-safe errors for the synchronous Antigravity refresh-token import.
+#[derive(Debug, thiserror::Error)]
+pub enum AntigravityImportError {
+    #[error("provider not found")]
+    ProviderNotFound,
+    #[error("provider is not Antigravity")]
+    NotAntigravityProvider,
+    #[error("invalid refresh token")]
+    InvalidRefreshToken,
+    #[error("invalid label")]
+    InvalidLabel,
+    #[error("invalid concurrency")]
+    InvalidConcurrency,
+    #[error("invalid proxy")]
+    InvalidProxy,
+    #[error("unknown group")]
+    UnknownGroup,
+    #[error("key not found")]
+    KeyNotFound,
+    #[error("label already exists")]
+    LabelConflict(String),
+    #[error("Antigravity authentication failed")]
+    AuthenticationFailed,
+    #[error("Antigravity account initialization failed")]
+    InitializationFailed,
+    #[error("account changed concurrently")]
+    ConcurrentUpdate,
+    #[error("internal error")]
+    Internal(#[source] anyhow::Error),
+}
+
+impl AntigravityImportError {
+    fn internal(error: anyhow::Error) -> Self {
+        tracing::warn!(error = %format!("{error:#}"), "Antigravity import failed internally");
+        Self::Internal(error)
+    }
+}
+
+/// Server-side Antigravity import body. The refresh token and proxy URL are
+/// accepted only here and never serialized or included in error messages.
+#[derive(serde::Deserialize)]
+pub struct AntigravityImportRequest {
+    #[serde(default)]
+    pub label: String,
+    pub refresh_token: String,
+    #[serde(default)]
+    pub client_kind: Option<ClientKind>,
+    #[serde(default)]
+    pub key_id: Option<i64>,
+    #[serde(default)]
+    pub group_ids: Vec<i64>,
+    #[serde(default)]
+    pub max_concurrency: Option<i32>,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct AntigravityImportResult {
+    pub key_id: i64,
+    pub created: bool,
+    pub email: Option<String>,
+    pub plan_type: Option<String>,
 }
 
 /// Whether the login may mint ChatGPT tokens for this provider: its protocol

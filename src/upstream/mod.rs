@@ -12,6 +12,7 @@
 //! list) from a plan the kernel prepared — still without reading the model's
 //! words.
 
+pub mod antigravity_tokens;
 pub mod codex_version;
 pub mod cursor_run;
 pub mod cursor_tokens;
@@ -24,6 +25,7 @@ pub mod proxy;
 pub mod transport;
 pub mod workbuddy_tokens;
 
+pub use antigravity_tokens::{AntigravityBearer, AntigravityTokenError, AntigravityTokens};
 pub use cursor_tokens::{CursorTokenError, CursorTokens};
 pub use cursor_usage::CursorUsage;
 pub use dns::Dns;

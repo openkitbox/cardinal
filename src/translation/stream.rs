@@ -77,9 +77,8 @@ enum BlockKind {
 /// would emit Chat-shaped frames the client cannot read, so the pipeline
 /// refuses the combination before any send instead of mis-speaking the wire.
 ///
-/// The Responses arm synthesizes its event vocabulary from the same deltas —
-/// reasoning degrades to summary text there (a chat upstream carries no
-/// reasoning signatures, so a full reasoning item can never come back).
+/// Native Gemini streams stay on protocol passthrough and never enter this
+/// generic translator.
 pub fn supports_translated_stream(client: ProtocolId) -> bool {
     matches!(
         client,
@@ -252,9 +251,7 @@ impl StreamTranslator {
             | ProtocolId::OpenAiEmbeddings
             | ProtocolId::Kiro
             | ProtocolId::Cursor => {
-                // Kiro and Cursor are upstream-only targets: never a
-                // translating client.
-                unreachable!("only the three chat protocols are translation clients")
+                unreachable!("only the supported translation clients are reachable")
             }
         }
     }
@@ -758,7 +755,7 @@ impl StreamTranslator {
             | ProtocolId::OpenAiEmbeddings
             | ProtocolId::Kiro
             | ProtocolId::Cursor => {
-                unreachable!("only the three chat protocols are translation clients")
+                unreachable!("only the supported translation clients are reachable")
             }
         }
         self.state = State::Closed;

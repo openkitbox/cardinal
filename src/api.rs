@@ -58,6 +58,7 @@ pub struct AppState {
     /// write-back of the rotated bundle. The admin plane updates it on
     /// credential replace/delete.
     pub kiro_tokens: Arc<crate::upstream::KiroTokens>,
+    pub antigravity_tokens: Arc<crate::upstream::AntigravityTokens>,
     /// Simulated Kiro prompt cache (remembered prompt prefixes).
     pub prompt_cache: relay::PromptCache,
     /// Per-key OpenCode account bearer manager, same contract; shared with model
@@ -265,6 +266,7 @@ async fn relay_dispatch(
         codex_version: &state.codex_version,
         cursor_tokens: state.cursor_tokens.as_ref(),
         workbuddy_tokens: state.workbuddy_tokens.as_ref(),
+        antigravity_tokens: state.antigravity_tokens.as_ref(),
         cursor_usage: &state.cursor_usage,
         trace_ring: &state.trace_ring,
         smart_cache: &state.smart_cache,

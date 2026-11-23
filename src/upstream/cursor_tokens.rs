@@ -464,7 +464,8 @@ impl CursorTokens {
             KeyCredential::KiroOidc(_)
             | KeyCredential::OpencodeOauth(_)
             | KeyCredential::OpenaiOauth(_)
-            | KeyCredential::WorkbuddyOauth(_) => Err(CursorTokenError::Missing),
+            | KeyCredential::WorkbuddyOauth(_)
+            | KeyCredential::AntigravityOauth(_) => Err(CursorTokenError::Missing),
         };
         match outcome {
             Ok(bearer) => Ok(bearer),

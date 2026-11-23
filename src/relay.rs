@@ -56,6 +56,7 @@ use crate::store::{self, AttemptLog};
 use crate::translation;
 use crate::translation::ir::Effort;
 use crate::upstream::ProxySpec;
+use crate::upstream::antigravity_tokens::AntigravityTokens;
 use crate::upstream::cursor_run;
 use crate::upstream::cursor_tokens::{CursorBearer, CursorTokenError, CursorTokens};
 use crate::upstream::cursor_usage::CursorUsage;
@@ -353,6 +354,7 @@ async fn attempt(
             target_model,
             request,
             client_ir,
+            request_id,
             deadline,
             fresh_connection,
         )
@@ -424,6 +426,13 @@ struct WorkbuddyDeps<'a> {
     pool: &'a sqlx::PgPool,
     key_id: i64,
     build: capabilities::Build,
+}
+
+#[derive(Clone, Copy)]
+struct AntigravityDeps<'a> {
+    tokens: &'a AntigravityTokens,
+    pool: &'a sqlx::PgPool,
+    key_id: i64,
 }
 
 /// Everything the Cursor credential plane needs for one candidate: the
@@ -499,8 +508,34 @@ struct AttemptContext<'a> {
     workbuddy_build: Option<capabilities::Build>,
     /// Static WorkBuddy key; OAuth candidates resolve their bearer in the manager.
     workbuddy_key: Option<&'a str>,
+    antigravity: Option<AntigravityDeps<'a>>,
     /// Cursor upstreams only: this candidate's bearer plumbing.
     cursor: Option<CursorDeps<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct SendContext<'a> {
+    request_id: &'a str,
+    stream: bool,
+    deadline: std::time::Instant,
+    fresh_connection: bool,
+}
+
+fn wrap_antigravity_body(
+    prepared: protocol::Prepared,
+    bundle: Option<&crate::antigravity::AntigravityOAuth>,
+    request_id: &str,
+    target_model: &str,
+) -> Result<protocol::Prepared, ProtocolError> {
+    match bundle {
+        Some(bundle) => crate::antigravity::wire::wrap_request(
+            prepared,
+            &bundle.project_id,
+            request_id,
+            target_model,
+        ),
+        None => Ok(prepared),
+    }
 }
 
 /// The Cursor Run's auth headers: the resolved bearer plus, for a team
@@ -555,10 +590,14 @@ async fn send_attempt(
     target_model: &str,
     request: &RelayRequest,
     client_ir: &mut ClientIr,
-    stream: bool,
-    deadline: std::time::Instant,
-    fresh_connection: bool,
+    send: SendContext<'_>,
 ) -> Result<Sent, failover::AttemptError> {
+    let SendContext {
+        request_id,
+        stream,
+        deadline,
+        fresh_connection,
+    } = send;
     let AttemptContext {
         transport,
         capability,
@@ -584,6 +623,7 @@ async fn send_attempt(
         workbuddy,
         workbuddy_build,
         workbuddy_key,
+        antigravity,
         cursor,
     } = *ctx;
     let codex_version = openai.map(|_| codex_version.current());
@@ -674,6 +714,27 @@ async fn send_attempt(
         ),
         None => None,
     };
+    let mut antigravity_bundle = match antigravity {
+        Some(deps) => Some(
+            deps.tokens
+                .resolve(deps.pool, deps.key_id, proxy)
+                .await
+                .map_err(|_| {
+                    failover::AttemptError::Protocol(ProtocolError::UpstreamAuthenticationFailed)
+                })?,
+        ),
+        None => None,
+    };
+    if capability.protocol == ProtocolId::Gemini
+        && capability.endpoint.contains("v1internal:")
+        && antigravity_bundle
+            .as_ref()
+            .is_none_or(|bundle| bundle.project_id.trim().is_empty())
+    {
+        return Err(failover::AttemptError::Protocol(
+            ProtocolError::UnsupportedApi,
+        ));
+    }
     let target = TargetView {
         protocol,
         endpoint: &capability.endpoint,
@@ -826,10 +887,17 @@ async fn send_attempt(
         }
     };
     let PreparedBody {
-        mut prepared,
+        prepared,
         prompt_prefix,
     } = prepare(&skip, kiro_profile_arn.as_deref(), prompt_scope, false)
         .map_err(failover::AttemptError::Protocol)?;
+    let mut prepared = wrap_antigravity_body(
+        prepared,
+        antigravity_bundle.as_deref(),
+        request_id,
+        target_model,
+    )
+    .map_err(failover::AttemptError::Protocol)?;
     // Cursor: two HTTP legs driven as one Run, with its own retry rules (no
     // optional-field strips — the body is protobuf the kernel wrote), so it
     // leaves the HTTP loop below.
@@ -856,7 +924,12 @@ async fn send_attempt(
     // (the static-scheme placeholder, or a secret an operator typed on a Kiro
     // row) never goes upstream. The same holds for an OpenCode account row, whose
     // bearer is the resolved bundle's access token.
-    let mut headers = if let Some(build) = workbuddy_build {
+    let mut headers = if let Some(bundle) = antigravity_bundle.as_deref() {
+        vec![
+            ("authorization", format!("Bearer {}", bundle.access_token)),
+            ("x-goog-user-project", bundle.project_id.clone()),
+        ]
+    } else if let Some(build) = workbuddy_build {
         match (workbuddy_bundle.as_deref(), workbuddy_key) {
             (Some(bundle), _) => capabilities::workbuddy_headers(
                 build,
@@ -895,7 +968,8 @@ async fn send_attempt(
     {
         headers.extend(opencode_headers(seed));
     }
-    let query_pairs = if kiro_call.is_some()
+    let query_pairs = if antigravity_bundle.is_some()
+        || kiro_call.is_some()
         || opencode_bundle.is_some()
         || openai_bundle.is_some()
         || workbuddy_build.is_some()
@@ -910,6 +984,7 @@ async fn send_attempt(
     let mut opencode_retried = false;
     let mut openai_retried = false;
     let mut workbuddy_retried = false;
+    let mut antigravity_retried = false;
     let mut use_fresh_connection = fresh_connection;
     loop {
         let fresh = use_fresh_connection;
@@ -956,6 +1031,27 @@ async fn send_attempt(
                 protocol,
                 cache_read,
             });
+        }
+        if !antigravity_retried
+            && status == 401
+            && let Some(deps) = antigravity
+            && let Some(_presented) = antigravity_bundle.as_deref()
+        {
+            antigravity_retried = true;
+            deps.tokens.forget(deps.key_id);
+            let bundle = deps
+                .tokens
+                .resolve(deps.pool, deps.key_id, proxy)
+                .await
+                .map_err(|_| {
+                    failover::AttemptError::Protocol(ProtocolError::UpstreamAuthenticationFailed)
+                })?;
+            headers = vec![
+                ("authorization", format!("Bearer {}", bundle.access_token)),
+                ("x-goog-user-project", bundle.project_id.clone()),
+            ];
+            antigravity_bundle = Some(bundle);
+            continue;
         }
         // Capture the vendor's error body (bounded, best-effort: an unreadable body
         // still yields the Status error, just without evidence) so the relay can
@@ -1127,7 +1223,13 @@ async fn send_attempt(
                         ?refused,
                         "upstream refused optional fields; stripped, retrying"
                     );
-                    prepared = retried;
+                    prepared = wrap_antigravity_body(
+                        retried,
+                        antigravity_bundle.as_deref(),
+                        request_id,
+                        target_model,
+                    )
+                    .map_err(failover::AttemptError::Protocol)?;
                     rounds += 1;
                     continue;
                 }
@@ -1147,7 +1249,13 @@ async fn send_attempt(
                         protocol = protocol.as_str(),
                         "upstream refused JSON output mode; dropped response_format, retrying"
                     );
-                    prepared = retried;
+                    prepared = wrap_antigravity_body(
+                        retried,
+                        antigravity_bundle.as_deref(),
+                        request_id,
+                        target_model,
+                    )
+                    .map_err(failover::AttemptError::Protocol)?;
                     rounds += 1;
                     continue;
                 }
@@ -1166,6 +1274,11 @@ async fn send_attempt(
             })
             .or_else(|| {
                 workbuddy_bundle
+                    .as_deref()
+                    .map(|bundle| bundle.access_token.as_str())
+            })
+            .or_else(|| {
+                antigravity_bundle
                     .as_deref()
                     .map(|bundle| bundle.access_token.as_str())
             });
@@ -1306,9 +1419,12 @@ async fn attempt_stream(
         target_model,
         request,
         client_ir,
-        true,
-        deadline,
-        fresh_connection,
+        SendContext {
+            request_id,
+            stream: true,
+            deadline,
+            fresh_connection,
+        },
     )
     .await?;
     let (reader, cursor) = match upstream {
@@ -1328,6 +1444,7 @@ async fn attempt_stream(
     let pump = if request.protocol == protocol {
         StreamPump::PassThrough {
             decoder: protocol::Decoder::new(protocol, ctx.context_window),
+            cloudcode: ctx.antigravity.is_some(),
         }
     } else {
         // Translation: synthesize frames in the client protocol.
@@ -1345,6 +1462,7 @@ async fn attempt_stream(
             translator,
             context_window: ctx.context_window,
             cache_read,
+            cloudcode: ctx.antigravity.is_some(),
         }
     };
     Ok(RelayOutcome::Stream {
@@ -1377,6 +1495,7 @@ async fn attempt_json(
     target_model: &str,
     request: &RelayRequest,
     client_ir: &mut ClientIr,
+    request_id: &str,
     deadline: std::time::Instant,
     fresh_connection: bool,
 ) -> Result<RelayOutcome, failover::AttemptError> {
@@ -1390,13 +1509,16 @@ async fn attempt_json(
         target_model,
         request,
         client_ir,
-        false,
-        deadline,
-        fresh_connection,
+        SendContext {
+            request_id,
+            stream: false,
+            deadline,
+            fresh_connection,
+        },
     )
     .await?;
     let limit = ctx.transport.limits().max_json_bytes;
-    let (body, cursor) = match upstream {
+    let (mut body, cursor) = match upstream {
         Upstream::Http(response) => (
             ctx.transport
                 .read_body(response, limit, deadline)
@@ -1415,6 +1537,10 @@ async fn attempt_json(
         }
     };
 
+    if ctx.antigravity.is_some() {
+        body = crate::antigravity::wire::unwrap_response(&body)
+            .map_err(failover::AttemptError::Protocol)?;
+    }
     let mut observed = if request.protocol == protocol {
         // Passthrough: observe per the target protocol.
         protocol::parse_json(protocol, &body, ctx.context_window)
@@ -1898,6 +2024,18 @@ fn fetch_key_secrets(
                 tracing::warn!(
                     key_id = key.id,
                     "WorkBuddy provider key has no OAuth bundle; skipped"
+                );
+            }
+            continue;
+        }
+        if key.auth_kind == "antigravity_oauth" {
+            if key.antigravity_oauth().is_some() {
+                resolved.push((key, SecretString::from(String::new())));
+            } else {
+                skipped += 1;
+                tracing::warn!(
+                    key_id = key.id,
+                    "Antigravity provider key has no OAuth bundle; skipped"
                 );
             }
             continue;
@@ -2452,6 +2590,7 @@ pub struct DispatchDeps<'a> {
     pub cursor_tokens: &'a CursorTokens,
     /// Per-key WorkBuddy account bearer manager, shared with admin probes.
     pub workbuddy_tokens: &'a crate::upstream::WorkbuddyTokens,
+    pub antigravity_tokens: &'a AntigravityTokens,
     /// The Cursor usage reconciler (dashboard events, claimed-event table,
     /// unreadable accounts). `Arc`: the streaming settlement task outlives
     /// this call.
@@ -2633,6 +2772,7 @@ pub async fn dispatch_at(
         cursor_tokens,
         cursor_usage,
         workbuddy_tokens,
+        antigravity_tokens,
         trace_ring,
         smart_cache,
         rotate_cursors,
@@ -3403,6 +3543,13 @@ pub async fn dispatch_at(
                         workbuddy_key: (workbuddy_build.is_some()
                             && candidate.key.auth_kind != "workbuddy_oauth")
                             .then(|| candidate.credential().expose_secret()),
+                        antigravity: (candidate.key.auth_kind == "antigravity_oauth").then_some(
+                            AntigravityDeps {
+                                tokens: antigravity_tokens,
+                                pool,
+                                key_id: candidate.key.id,
+                            },
+                        ),
                         // Every Cursor Run authenticates through the manager.
                         cursor: cursor_credential.as_ref().map(|credential| CursorDeps {
                             tokens: cursor_tokens,
