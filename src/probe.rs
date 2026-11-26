@@ -59,6 +59,10 @@ pub struct ProbeModel {
     /// level outside the closed vocabulary.
     #[serde(default)]
     pub default_effort: Option<String>,
+    /// Service tiers the vendor says the model supports. Only Codex's catalogue
+    /// currently supplies this; older snapshots decode to an empty list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_tiers: Vec<String>,
 }
 
 /// Read a vendor rate multiplier tolerantly. The field is optional metadata, so
@@ -490,6 +494,7 @@ fn parse_models(body: &str) -> anyhow::Result<Vec<ProbeModel>> {
                 input_modalities,
                 effort_levels,
                 default_effort,
+                service_tiers: Vec::new(),
             })
         })
         .collect();
@@ -621,6 +626,7 @@ fn parse_kiro_models(body: &str) -> anyhow::Result<Vec<ProbeModel>> {
                 // encoded by the Kiro kernel, so they are not advertised.
                 effort_levels: Vec::new(),
                 default_effort: None,
+                service_tiers: Vec::new(),
             })
         })
         .collect();
@@ -770,6 +776,7 @@ pub fn parse_workbuddy_config(body: &str) -> anyhow::Result<Vec<ProbeModel>> {
                 },
                 effort_levels,
                 default_effort,
+                service_tiers: Vec::new(),
             })
         })
         .collect();
@@ -859,6 +866,7 @@ fn parse_cursor_models(body: &str) -> anyhow::Result<Vec<ProbeModel>> {
             input_modalities: vec!["image".to_owned()],
             effort_levels: Vec::new(),
             default_effort: None,
+            service_tiers: Vec::new(),
         })
         .collect();
     anyhow::ensure!(!models.is_empty(), "Cursor listed no usable models");
@@ -1114,6 +1122,30 @@ fn raw_codex_model_count(body: &str) -> usize {
         .map_or(0, Vec::len)
 }
 
+/// Codex advertises tiers as objects (`{"id":"priority","name":"Fast"}`).
+/// Accept plain strings as well so an older vendor shape still decodes; any
+/// other shape yields no tiers but must never discard the model itself.
+fn codex_service_tiers(value: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let Some(entries) = value.as_array() else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            serde_json::Value::String(tier) => Some(tier.clone()),
+            serde_json::Value::Object(_) => entry
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| entry.get("name").and_then(serde_json::Value::as_str))
+                .map(str::to_owned),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Parse the Codex catalogue: `{"models": [...]}` (a `data` array is read too).
 ///
 /// The id is `slug`, else `id`. An entry whose `visibility` is `hide`/`hidden`
@@ -1136,6 +1168,7 @@ fn parse_codex_models(body: &str) -> anyhow::Result<Vec<ProbeModel>> {
         input_modalities: Option<Vec<String>>,
         default_reasoning_level: Option<String>,
         supported_reasoning_levels: Option<Vec<Level>>,
+        service_tiers: Option<serde_json::Value>,
     }
     #[derive(serde::Deserialize)]
     struct Level {
@@ -1189,6 +1222,7 @@ fn parse_codex_models(body: &str) -> anyhow::Result<Vec<ProbeModel>> {
             input_modalities: normalize_modalities(entry.input_modalities.unwrap_or_default()),
             effort_levels: Effort::canonical_levels(&levels),
             default_effort,
+            service_tiers: codex_service_tiers(entry.service_tiers.as_ref()),
         });
     }
     Ok(models)

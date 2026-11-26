@@ -40,6 +40,7 @@ pub mod kiro;
 pub mod metering;
 pub mod models;
 pub mod openai;
+pub mod openai_tier;
 pub mod opencode;
 pub mod payments;
 pub mod prices;
@@ -58,6 +59,8 @@ pub mod user_topup;
 pub mod user_usage;
 pub mod workbuddy;
 pub mod xiaodou_pay;
+
+pub use openai_tier::OpenAiServiceTier;
 
 /// This crate's schema migrator (`migrations/`). Composition roots run it
 /// once at startup via `crate::db::Db::migrate("gateway", gateway::migrator())`.

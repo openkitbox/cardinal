@@ -70,6 +70,20 @@ pub(crate) const SKIP_FIELDS: &[&str] = &[
 /// Fields written with a fixed value whatever the client sent.
 pub(crate) const FORCED_FIELDS: &[(&str, &str)] = &[("store", "false"), ("stream", "true")];
 
+/// The same Codex pins with a configured service tier. Fast is the public API
+/// wire spelling (`priority`) the subscription backend also accepts; Ultrafast
+/// is its own literal. Static slices so wire rendering stays allocation-free.
+pub(crate) const FORCED_FIELDS_FAST: &[(&str, &str)] = &[
+    ("store", "false"),
+    ("stream", "true"),
+    ("service_tier", "\"priority\""),
+];
+pub(crate) const FORCED_FIELDS_ULTRAFAST: &[(&str, &str)] = &[
+    ("store", "false"),
+    ("stream", "true"),
+    ("service_tier", "\"ultrafast\""),
+];
+
 /// `instructions` is required by the backend. An empty string stands in when
 /// the client sent none.
 // Unverified: whether the backend accepts an empty `instructions` awaits the

@@ -1922,6 +1922,10 @@ pub struct RouteEntry {
     /// JSON stays untouched.
     #[serde(default, skip_serializing_if = "is_not_paused")]
     pub paused: bool,
+    /// OpenAI-only speed tier for this upstream model. Absent or `None` means
+    /// Standard; other providers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<crate::OpenAiServiceTier>,
 }
 
 fn default_route_weight() -> u16 {

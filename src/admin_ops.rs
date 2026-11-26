@@ -1853,6 +1853,7 @@ impl Admin {
                     .collect(),
                 effort_levels: Vec::new(),
                 default_effort: None,
+                service_tiers: Vec::new(),
             })
             .collect())
     }

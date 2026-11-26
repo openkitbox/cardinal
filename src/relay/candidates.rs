@@ -17,6 +17,7 @@
 //!   deferred behind ready ones (restLast) instead of being skipped, so a
 //!   lone resting key is still tried.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -24,6 +25,7 @@ use jiff::ZonedDateTime;
 use secrecy::SecretString;
 
 use super::trace::SkipReason;
+use crate::openai_tier::OpenAiServiceTier;
 use crate::store::{ProviderKeyRow, ProviderRow, RouteEntry};
 use crate::translation::ir::Effort;
 use crate::upstream::ProxySpec;
@@ -58,9 +60,41 @@ pub struct Candidate {
     /// i.e. the model's input window). `None` when the snapshot has no such
     /// entry, which the Kiro decoder reads as "no input estimate" — never zero.
     pub context_window: Option<u64>,
+    /// OpenAI speed tier configured on this route entry. Direct candidates and
+    /// entries without a tier stay on Standard.
+    pub service_tier: OpenAiServiceTier,
 }
 
 impl Candidate {
+    /// Price key for this candidate: only a non-standard tier gets a variant
+    /// suffix. Admission and the attempt price with the same key, so a billed
+    /// caller can never fall back to the base price.
+    #[must_use]
+    pub fn price_model(&self) -> Cow<'_, str> {
+        crate::relay::service_tier_price_key(self.service_tier, &self.upstream_model)
+    }
+
+    /// Whether this candidate's model snapshot advertises its tier. The public
+    /// API does not advertise tiers, so Fast is universally available there;
+    /// Ultrafast still needs its whitelist or an advertised tier.
+    #[must_use]
+    pub fn service_tier_supported(&self, public_api: bool) -> bool {
+        if self.service_tier == OpenAiServiceTier::Standard {
+            return true;
+        }
+        if public_api && self.service_tier == OpenAiServiceTier::Fast {
+            // Fast is universally available on the public API: no snapshot
+            // lookup or synthetic advertised-tier allocation is needed.
+            return true;
+        }
+        // A snapshot alias resolves to its canonical model id; the whitelist
+        // and the advertised tiers are keyed by that id, not by the alias.
+        let entry = snapshot_entry(&self.key, &self.upstream_model);
+        let model_id = entry.map_or(self.upstream_model.as_str(), |entry| entry.id.as_str());
+        let advertised = entry.map_or(&[][..], |entry| entry.service_tiers.as_slice());
+        self.service_tier.supports(model_id, advertised)
+    }
+
     /// The key half of the candidate's (key, model) rest identity — a
     /// model-scoped rest only defers entries serving that model.
     pub fn rest_key(&self) -> i64 {
@@ -186,6 +220,7 @@ pub fn expand_direct(
             supported_efforts: supported,
             default_effort: default,
             context_window,
+            service_tier: OpenAiServiceTier::Standard,
         };
         match skip {
             Some(reason) => excluded.push((candidate, reason)),
@@ -294,5 +329,6 @@ fn make_candidate(
         supported_efforts: supported,
         default_effort: default,
         context_window: model_context(key, model),
+        service_tier: entry.service_tier.unwrap_or_default(),
     }
 }

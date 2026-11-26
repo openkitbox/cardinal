@@ -15,6 +15,12 @@ pub(crate) fn is_public_api(provider_name: &str, base_url: &str) -> bool {
             .is_ok_and(|url| url.scheme() == "https" && url.host_str() == Some("api.openai.com"))
 }
 
+/// Responses wire fields for a configured service tier on the public API.
+/// Static single-field slices; the kernel overrides any client value with these
+/// literals and optional-field learning cannot strip a forced field.
+pub(crate) const FORCED_FIELDS_FAST: &[(&str, &str)] = &[("service_tier", "\"priority\"")];
+pub(crate) const FORCED_FIELDS_ULTRAFAST: &[(&str, &str)] = &[("service_tier", "\"ultrafast\"")];
+
 /// A Chat row on the public API also advertises Responses, so a request that
 /// needs the latter can select it without a second provider row.
 pub(super) fn capabilities(

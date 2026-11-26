@@ -43,6 +43,7 @@ pub use crate::protocol::ProtocolId;
 
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::activity::{ActivitySink, EndMetrics, EndStatus};
@@ -50,6 +51,7 @@ use crate::billing;
 use crate::body_log::{BodyLog, CapturedBodies, CapturedBody};
 use crate::credentials::KeyCredential;
 use crate::metering::UsageCertainty;
+use crate::openai_tier::OpenAiServiceTier;
 use crate::opencode::OpencodeOAuth;
 use crate::protocol::{self, ProtocolError, TargetView};
 use crate::store::{self, AttemptLog};
@@ -74,6 +76,57 @@ static DISPATCH_EVENT_ID: AtomicU64 = AtomicU64::new(0);
 
 fn next_dispatch_event_id() -> u64 {
     DISPATCH_EVENT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Price key shared by admission and attempt for one candidate. Non-standard
+/// tiers have their own price row; a missing variant must never bill at the
+/// base price.
+#[must_use]
+pub(crate) fn service_tier_price_key(
+    tier: OpenAiServiceTier,
+    upstream_model: &str,
+) -> Cow<'_, str> {
+    tier.price_model(upstream_model)
+}
+
+/// Whether a configured tier may be sent to this exit. Only the public OpenAI
+/// API and a Codex subscription can carry a non-standard tier, and only when
+/// the candidate's model advertises (or universally allows) it.
+#[must_use]
+fn service_tier_allowed(
+    tier: OpenAiServiceTier,
+    public_api: bool,
+    codex_oauth: bool,
+    supported: bool,
+) -> bool {
+    tier == OpenAiServiceTier::Standard || (supported && (public_api || codex_oauth))
+}
+
+/// Static forced-field slice for one (exit, tier) pair. `None` means a
+/// non-standard tier on an upstream that cannot carry it; the candidate loop
+/// drops that candidate before any attempt. Codex keeps its `store`/`stream`
+/// pins on every tier, and the Responses kernel overrides any client value.
+#[must_use]
+fn service_tier_forced(
+    tier: OpenAiServiceTier,
+    public_api: bool,
+    codex_oauth: bool,
+) -> Option<&'static [(&'static str, &'static str)]> {
+    if codex_oauth {
+        return Some(match tier {
+            OpenAiServiceTier::Standard => capabilities::codex::FORCED_FIELDS,
+            OpenAiServiceTier::Fast => capabilities::codex::FORCED_FIELDS_FAST,
+            OpenAiServiceTier::Ultrafast => capabilities::codex::FORCED_FIELDS_ULTRAFAST,
+        });
+    }
+    if public_api {
+        return Some(match tier {
+            OpenAiServiceTier::Standard => &[],
+            OpenAiServiceTier::Fast => capabilities::openai::FORCED_FIELDS_FAST,
+            OpenAiServiceTier::Ultrafast => capabilities::openai::FORCED_FIELDS_ULTRAFAST,
+        });
+    }
+    (tier == OpenAiServiceTier::Standard).then_some(&[])
 }
 
 use dialects::{
@@ -463,6 +516,7 @@ struct AttemptContext<'a> {
     transport: &'a Transport,
     capability: &'a capabilities::Capability,
     provider_name: &'a str,
+    base_url: &'a str,
     credential: &'a crate::providers::AuthSchemeMaterial<'a>,
     unfit: &'a optional::Unfit,
     provider_id: i64,
@@ -488,6 +542,8 @@ struct AttemptContext<'a> {
     /// The candidate model's declared context window. `None` = unknown, so the
     /// response decoder must omit usage rather than invent it.
     context_window: Option<u64>,
+    /// Route-configured speed tier (already validated by the candidate loop).
+    service_tier: OpenAiServiceTier,
     /// 路由层固定 effort 档位;`None` = 直连或 legacy 路由(快照 clamp)。
     route_efforts: Option<&'a [Effort]>,
     /// 当前候选 (provider, model family) 的 effort 方言。
@@ -602,6 +658,7 @@ async fn send_attempt(
         transport,
         capability,
         provider_name,
+        base_url,
         credential,
         unfit,
         provider_id,
@@ -617,6 +674,7 @@ async fn send_attempt(
         context_window: _,
         route_efforts,
         dial,
+        service_tier,
         kiro,
         opencode,
         openai,
@@ -735,17 +793,19 @@ async fn send_attempt(
             ProtocolError::UnsupportedApi,
         ));
     }
+    let public_api = capabilities::openai::is_public_api(provider_name, base_url);
+    let Some(forced) = service_tier_forced(service_tier, public_api, openai.is_some()) else {
+        return Err(failover::AttemptError::Protocol(
+            ProtocolError::UnsupportedApi,
+        ));
+    };
     let target = TargetView {
         protocol,
         endpoint: &capability.endpoint,
         stream_endpoint: capability.stream_endpoint.as_deref(),
         upstream_model: target_model,
         kas_call: kas_call.as_ref(),
-        forced: if openai.is_some() {
-            capabilities::codex::FORCED_FIELDS
-        } else {
-            &[]
-        },
+        forced,
         required: if openai.is_some() {
             capabilities::codex::REQUIRED_FIELDS
         } else {
@@ -762,6 +822,11 @@ async fn send_attempt(
     // strip-after-prepare did.
     let mut skip: Vec<&'static str> = vendor_skip.to_vec();
     skip.extend(unfit.refused_fields(provider_id, protocol));
+    if service_tier == OpenAiServiceTier::Standard {
+        // Standard means "no tier on the wire", even when the client sent one.
+        // A forced field would override the skip, so there is none in this arm.
+        skip.push("service_tier");
+    }
     // Per-candidate Chat-body adaptations:
     //   GLM: the client's inline images (passthrough) or the ones the emitter
     //   re-encodes (translated) arrive as data URIs, which GLM rejects. That
@@ -2951,10 +3016,11 @@ pub async fn dispatch_at(
     if billing::needs_price(principal) && !expanded.is_empty() {
         let mut unpriced_providers: Vec<String> = Vec::new();
         expanded.retain(|candidate| {
-            let priced = price_cache.contains(candidate.provider.id, &candidate.upstream_model);
+            let price_model = candidate.price_model();
+            let priced = price_cache.contains(candidate.provider.id, &price_model);
             if !priced {
                 // May be new to models.dev: nudge the catalog keeper (6h-throttled).
-                crate::prices::missing(&candidate.upstream_model);
+                crate::prices::missing(&price_model);
                 let name = &candidate.provider.name;
                 if !unpriced_providers.iter().any(|existing| existing == name) {
                     unpriced_providers.push(name.clone());
@@ -3262,9 +3328,8 @@ pub async fn dispatch_at(
         // Responses; Chat clients take the existing Chat→Responses translation.
         // Only the capability selection changes — the client's protocol and
         // body stay untouched.
-        let client_protocol = if protocol == ProtocolId::OpenAiChat
-            && capabilities::openai::is_public_api(&provider.name, &provider.base_url)
-        {
+        let public_api = capabilities::openai::is_public_api(&provider.name, &provider.base_url);
+        let client_protocol = if protocol == ProtocolId::OpenAiChat && public_api {
             ProtocolId::OpenAiResponses
         } else {
             protocol
@@ -3320,6 +3385,27 @@ pub async fn dispatch_at(
         // aggregate its SSE into a JSON reply: a non-streaming client cannot be
         // served here, so this candidate is skipped like any unservable one.
         let codex = candidate.key.auth_kind == "openai_oauth";
+        let service_tier_supported = candidate.service_tier_supported(public_api);
+        // A configured tier is a contract with two specific exits. A candidate
+        // that cannot satisfy it is dropped here, like any other unservable
+        // candidate, so later candidates still get their turn. This is a
+        // configuration mismatch, not a vendor outage: no cooldown (`unserved`).
+        if !service_tier_allowed(
+            candidate.service_tier,
+            public_api,
+            codex,
+            service_tier_supported,
+        ) {
+            tracing::warn!(
+                provider = provider.name.as_str(),
+                key = candidate.key.label.as_str(),
+                model = target_model,
+                "service tier is not supported by this upstream; skipping candidate"
+            );
+            drop(slot.take());
+            index += 1;
+            continue 'candidates;
+        }
         if codex && !request.stream {
             stream_required = true;
             tracing::info!(
@@ -3364,12 +3450,13 @@ pub async fn dispatch_at(
                 }
             });
         let key_id = candidate.rest_key();
-        let price = match price_cache.get(provider.id, target_model) {
+        let price_model = candidate.price_model();
+        let price = match price_cache.get(provider.id, &price_model) {
             Some(price) => Some(price),
             None => {
                 // A priceless model may be new to models.dev: nudge the catalog
                 // keeper (6h-throttled, no-op when no keeper runs).
-                crate::prices::missing(target_model);
+                crate::prices::missing(&price_model);
                 // The admission filter saw a price, but it vanished since (a
                 // catalog reload): a billed caller must never be served
                 // unpriced, so skip this candidate like an unservable one.
@@ -3377,7 +3464,7 @@ pub async fn dispatch_at(
                     tracing::warn!(
                         request_id = %request_id,
                         provider = provider.name.as_str(),
-                        model = target_model,
+                        model = %price_model,
                         "price vanished after admission; skipping candidate for a billed caller"
                     );
                     unpriced = true;
@@ -3485,6 +3572,7 @@ pub async fn dispatch_at(
                         transport,
                         capability,
                         provider_name: &provider.name,
+                        base_url: &provider.base_url,
                         credential: &credential,
                         unfit: failover.unfit(),
                         provider_id: provider.id,
@@ -3497,6 +3585,7 @@ pub async fn dispatch_at(
                         supported_efforts: candidate.supported_efforts.as_deref(),
                         default_effort: candidate.default_effort,
                         context_window: candidate.context_window,
+                        service_tier: candidate.service_tier,
                         route_efforts: efforts.as_deref(),
                         dial: capabilities::effort_dial(&provider.name, target_model),
                         // Only a Kiro candidate touches token state or PG.
