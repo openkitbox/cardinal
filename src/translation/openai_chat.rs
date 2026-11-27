@@ -405,7 +405,7 @@ pub fn from_ir(
                             // type-less array element GLM refuses outright).
                             pending_images = if images.is_empty() { Vec::new() } else { seen };
                             if *is_error {
-                                dropped.push("tool_result.is_error");
+                                dropped.push(super::LOSS_TOOL_RESULT_IS_ERROR);
                             }
                         }
                         IrPart::Thinking { .. } | IrPart::ToolCall { .. } => {}

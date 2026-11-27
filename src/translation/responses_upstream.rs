@@ -280,7 +280,7 @@ impl InputBuilder {
                         self.pending_images = seen;
                     }
                     if *is_error {
-                        note(dropped, "tool_result.is_error");
+                        note(dropped, super::LOSS_TOOL_RESULT_IS_ERROR);
                     }
                 }
                 IrPart::Thinking { .. } | IrPart::ToolCall { .. } => {}

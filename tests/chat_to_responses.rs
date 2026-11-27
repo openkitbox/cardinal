@@ -51,6 +51,13 @@ fn chat_chunks(events: &[Value]) -> (Vec<Value>, Terminal) {
     (chunks, decoder.finish())
 }
 
+fn usage_chunks(chunks: &[Value]) -> Vec<&Value> {
+    chunks
+        .iter()
+        .filter(|chunk| chunk.get("usage").is_some())
+        .collect()
+}
+
 #[test]
 fn chat_request_reaches_the_upstream_as_a_responses_body() {
     let body = upstream_body(
@@ -137,6 +144,11 @@ fn text_stream_becomes_chat_chunks_with_stop() {
         .filter_map(|chunk| chunk["choices"][0]["finish_reason"].as_str())
         .next_back();
     assert_eq!(finish, Some("stop"));
+    assert_eq!(
+        usage_chunks(&chunks).len(),
+        1,
+        "the terminal chunk is the only usage carrier: {chunks:?}"
+    );
 }
 
 #[test]
@@ -177,6 +189,11 @@ fn tool_call_stream_finishes_as_tool_calls() {
         .filter_map(|chunk| chunk["choices"][0]["finish_reason"].as_str())
         .next_back();
     assert_eq!(finish, Some("tool_calls"));
+    assert_eq!(
+        usage_chunks(&chunks).len(),
+        1,
+        "a tool stream must not duplicate usage: {chunks:?}"
+    );
 }
 
 #[test]
@@ -192,6 +209,11 @@ fn output_limit_finishes_as_length() {
         .filter_map(|chunk| chunk["choices"][0]["finish_reason"].as_str())
         .next_back();
     assert_eq!(finish, Some("length"));
+    assert_eq!(
+        usage_chunks(&chunks).len(),
+        1,
+        "a truncated stream still reports its usage only once: {chunks:?}"
+    );
 }
 
 #[test]
@@ -210,6 +232,10 @@ fn upstream_failure_is_not_reported_as_completed() {
             .iter()
             .all(|chunk| chunk["choices"][0]["finish_reason"].is_null()),
         "a failed upstream must not hand the client a finish reason: {chunks:?}"
+    );
+    assert!(
+        usage_chunks(&chunks).is_empty(),
+        "a failure without usage must not fabricate a usage chunk: {chunks:?}"
     );
 }
 

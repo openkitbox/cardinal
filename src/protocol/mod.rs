@@ -172,6 +172,9 @@ pub enum ProtocolError {
     /// A translated Responses request contains a tool result that cannot be
     /// proven to answer exactly one function call.
     ToolPairingUnrepresentable,
+    /// A translated request would lose signed/redacted thinking or a tool
+    /// result's error flag. The native protocol serves it unchanged.
+    TranslationLossUnrepresentable,
     /// Deadline/idle/connect expiry.
     UpstreamTimeout,
 }
@@ -198,6 +201,7 @@ impl ProtocolError {
             Self::InvalidUpstreamResponse => "invalid_upstream_response",
             Self::UpstreamError => "upstream_error",
             Self::ToolPairingUnrepresentable => "tool_pairing_unrepresentable",
+            Self::TranslationLossUnrepresentable => "translation_loss_unrepresentable",
             Self::UpstreamTimeout => "upstream_timeout",
             Self::InsufficientFunds => "insufficient_funds",
             Self::TokenLimitExceeded => "token_limit_exceeded",
@@ -224,6 +228,7 @@ impl ProtocolError {
             Self::UpstreamRateLimited => 429,
             Self::InvalidUpstreamResponse | Self::UpstreamError => 502,
             Self::ToolPairingUnrepresentable => 400,
+            Self::TranslationLossUnrepresentable => 400,
             Self::UpstreamTimeout => 504,
             Self::InsufficientFunds | Self::TokenLimitExceeded => 402,
         }

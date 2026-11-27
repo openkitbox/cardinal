@@ -150,6 +150,9 @@ impl AttemptError {
             Self::Protocol(ProtocolError::ToolPairingUnrepresentable) => {
                 "the request contains tool results that cannot be paired safely".to_owned()
             }
+            Self::Protocol(ProtocolError::TranslationLossUnrepresentable) => {
+                "the request contains thinking or tool-result content that cannot be translated safely".to_owned()
+            }
             Self::Protocol(error) => format!("{error:?}"),
         }
     }
@@ -412,7 +415,10 @@ pub fn classify(error: &AttemptError) -> Failure {
             };
         }
         // Request-shape problems: the request itself is at fault.
-        AttemptError::Protocol(ProtocolError::ToolPairingUnrepresentable) => {
+        AttemptError::Protocol(
+            ProtocolError::ToolPairingUnrepresentable
+            | ProtocolError::TranslationLossUnrepresentable,
+        ) => {
             return Failure::Blameless;
         }
         AttemptError::Protocol(_) => return Failure::Request,

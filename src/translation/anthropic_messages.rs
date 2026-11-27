@@ -107,6 +107,15 @@ pub fn to_ir(body: &Value, ceiling: u64) -> Result<(IrRequest, Vec<&'static str>
                         .get("thinking")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
+                    // A signed block's signature is auth material the upstream
+                    // needs on the next turn; no translated target can carry it.
+                    if block
+                        .get("signature")
+                        .and_then(Value::as_str)
+                        .is_some_and(|signature| !signature.is_empty())
+                    {
+                        dropped.push(super::LOSS_THINKING_SIGNATURE);
+                    }
                     if !text.is_empty() {
                         parts.push(IrPart::Thinking {
                             text: text.to_owned(),
@@ -114,7 +123,7 @@ pub fn to_ir(body: &Value, ceiling: u64) -> Result<(IrRequest, Vec<&'static str>
                     }
                 }
                 Some("redacted_thinking") => {
-                    dropped.push("redacted_thinking");
+                    dropped.push(super::LOSS_REDACTED_THINKING);
                 }
                 Some("image") => {
                     let Some(source) = block.get("source") else {

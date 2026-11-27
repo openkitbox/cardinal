@@ -18,6 +18,8 @@ mod smart;
 pub mod smart_cache;
 mod streaming;
 pub mod trace;
+#[cfg(test)]
+mod translation_loss;
 mod weighted;
 
 pub use dispatcher::{
@@ -1793,6 +1795,9 @@ impl ConversionLossSink {
 struct ClientIr {
     value: Option<Result<(translation::ir::IrRequest, Vec<&'static str>), ProtocolError>>,
     losses: ConversionLossSink,
+    /// A loss the source dialect itself recorded while parsing. It applies to
+    /// every translated candidate and survives IR caching.
+    critical: bool,
 }
 
 impl ClientIr {
@@ -1810,6 +1815,7 @@ impl ClientIr {
         if let Ok((_, labels)) = slot {
             for &label in labels.iter() {
                 self.losses.record("request", source, target, label);
+                self.critical |= translation::is_critical_loss(label);
             }
         }
         match slot {
@@ -1823,10 +1829,13 @@ impl ClientIr {
         source: ProtocolId,
         target: ProtocolId,
         labels: &[&'static str],
-    ) {
+    ) -> bool {
+        let mut critical = false;
         for &label in labels {
             self.losses.record("emit", source, target, label);
+            critical |= translation::is_critical_loss(label);
         }
+        critical
     }
 }
 
@@ -1883,7 +1892,12 @@ fn prepare_translated(
     let effort_off = matches!(ir.effort, Some(Effort::None));
     ir.effort = client_effort;
     let (mut upstream_value, prompt_prefix, dropped) = emitted?;
-    client_ir.record_emitter_losses(source, upstream, &dropped);
+    // Record every note before gating: a rejected candidate still contributes
+    // its warnings, and another candidate may still serve the request.
+    let emitter_critical = client_ir.record_emitter_losses(source, upstream, &dropped);
+    if client_ir.critical || emitter_critical {
+        return Err(ProtocolError::TranslationLossUnrepresentable);
+    }
     // Chat 发射器对显式 off 省略字段;按厂商方言注入 off 标记,让"关思考"
     // 在翻译路径真正生效(纯思考模型由方言降级为最低档)。
     if upstream == ProtocolId::OpenAiChat && effort_off {

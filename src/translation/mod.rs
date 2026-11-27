@@ -65,6 +65,22 @@ pub const MATRIX_DIALECTS: [ProtocolId; 5] = [
 /// Parse result: the IR plus structured notes on concepts that did not survive.
 pub type Parsed<T> = Result<(T, Vec<&'static str>), crate::protocol::ProtocolError>;
 
+/// Losses that make a translated candidate unsafe to send. Unsigned thinking
+/// and other warnings stay advisory; these three carry content the client
+/// expects the upstream to honour (a thinking signature, opaque thinking, or
+/// a tool result's error flag).
+pub(crate) const LOSS_THINKING_SIGNATURE: &str = "thinking.signature";
+pub(crate) const LOSS_REDACTED_THINKING: &str = "redacted_thinking";
+pub(crate) const LOSS_TOOL_RESULT_IS_ERROR: &str = "tool_result.is_error";
+
+/// Whether a recorded conversion loss disqualifies a translated candidate.
+pub(crate) fn is_critical_loss(label: &str) -> bool {
+    matches!(
+        label,
+        LOSS_THINKING_SIGNATURE | LOSS_REDACTED_THINKING | LOSS_TOOL_RESULT_IS_ERROR
+    )
+}
+
 /// The `response_to_ir` shape: body plus the served model's declared context window.
 pub type ResponseToIr =
     fn(&[u8], Option<u64>) -> Result<ir::IrResponse, crate::protocol::ProtocolError>;
