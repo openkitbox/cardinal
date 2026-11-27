@@ -1,4 +1,4 @@
-use jiff::Timestamp;
+pub use cardinal_api::store::{GatewayKeyPatch, GatewayKeyRow, KeyTerms};
 use jiff_sqlx::ToSqlx;
 use sqlx::PgPool;
 
@@ -38,61 +38,6 @@ pub async fn seed_gateway_key(pool: &PgPool, gateway_key: &str) -> anyhow::Resul
 }
 
 /// Gateway key row for admin listing.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct GatewayKeyRow {
-    pub id: i64,
-    /// Original key (plaintext, for display and copy in admin UI).
-    pub key: String,
-    pub label: String,
-    pub enabled: bool,
-    /// Owning user and that user's login.
-    pub user_id: i64,
-    pub login: String,
-    pub created_at: Timestamp,
-    pub created_by: Option<String>,
-    pub last_used_at: Option<Timestamp>,
-    pub disabled_at: Option<Timestamp>,
-    /// After this instant the key no longer authenticates; `None` = never.
-    pub expires_at: Option<Timestamp>,
-    /// Cumulative spending cap, micro-USD; `None` = unlimited.
-    pub quota_microus: Option<i64>,
-    /// Micro-USD charged through this key so far (the sum of its charge
-    /// entries, kept by settlement).
-    pub spent_microus: i64,
-    pub route_aliases: Option<Vec<String>>,
-}
-
-impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for GatewayKeyRow {
-    fn from_row(row: &'r sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {
-        use sqlx::Row;
-        Ok(Self {
-            id: row.try_get("id")?,
-            key: row.try_get("key")?,
-            label: row.try_get("label")?,
-            enabled: row.try_get("enabled")?,
-            user_id: row.try_get("user_id")?,
-            login: row.try_get("login")?,
-            created_at: row
-                .try_get::<jiff_sqlx::Timestamp, _>("created_at")?
-                .to_jiff(),
-            created_by: row.try_get("created_by")?,
-            last_used_at: row
-                .try_get::<Option<jiff_sqlx::Timestamp>, _>("last_used_at")?
-                .map(jiff_sqlx::Timestamp::to_jiff),
-            disabled_at: row
-                .try_get::<Option<jiff_sqlx::Timestamp>, _>("disabled_at")?
-                .map(jiff_sqlx::Timestamp::to_jiff),
-            expires_at: row
-                .try_get::<Option<jiff_sqlx::Timestamp>, _>("expires_at")?
-                .map(jiff_sqlx::Timestamp::to_jiff),
-            quota_microus: row.try_get("quota_microus")?,
-            spent_microus: row.try_get("spent_microus")?,
-            route_aliases: row.try_get("route_aliases")?,
-        })
-    }
-}
-
-/// List gateway keys, newest first: every key, or only those `user_id` owns.
 pub async fn list_gateway_keys(
     pool: &PgPool,
     user_id: Option<i64>,
@@ -111,18 +56,6 @@ pub async fn list_gateway_keys(
 }
 
 /// The terms a key is created with, already validated (`crate::key_terms`).
-#[derive(Debug, Clone, Default)]
-pub struct KeyTerms {
-    /// `None` = never expires.
-    pub expires_at: Option<Timestamp>,
-    /// Cumulative cap in micro-USD; `None` = unlimited.
-    pub quota_microus: Option<i64>,
-    /// Route visibility: `None` inherits, an array is a whitelist.
-    pub route_aliases: Option<Vec<String>>,
-}
-
-/// A fresh key secret: `sk-` plus 50 lowercase letters and digits (no
-/// uppercase, no URL-unsafe characters).
 fn new_key_secret() -> String {
     const ALPHABET: [char; 36] = [
         'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r',
@@ -219,19 +152,6 @@ pub async fn create_user_gateway_key(
 /// Partial key update: `None` leaves a field untouched. `expires_at` and
 /// `quota_microus` are three-state: `Some(None)` clears the expiry or the
 /// cap. Values are already validated (`crate::key_terms`).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct GatewayKeyPatch<'a> {
-    pub label: Option<&'a str>,
-    pub enabled: Option<bool>,
-    pub expires_at: Option<Option<Timestamp>>,
-    pub quota_microus: Option<Option<i64>>,
-    pub route_aliases: Option<Option<&'a [String]>>,
-}
-
-/// Apply a partial update to key `id`; with `owner = Some(user_id)` only a
-/// key that user owns matches. Returns false when no key matched. Disabling
-/// stamps `disabled_at` (kept when already disabled); enabling clears it. A
-/// label the owner already has fails with [`is_label_taken`].
 pub async fn update_gateway_key(
     pool: &PgPool,
     id: i64,

@@ -6,14 +6,7 @@ use jiff::Timestamp;
 pub mod auth;
 pub mod cloudcode;
 pub mod wire;
-
-/// OAuth client family used by the official Antigravity clients.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ClientKind {
-    Personal,
-    Business,
-}
+pub use cardinal_api::catalog::ClientKind;
 
 /// The persisted Antigravity Google OAuth credential.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

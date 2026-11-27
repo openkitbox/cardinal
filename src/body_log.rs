@@ -15,30 +15,13 @@ use jiff::{SignedDuration, Timestamp};
 /// above this limit (the render's cut is byte-aligned; the capture re-cuts on
 /// the char boundary).
 pub(crate) const CALL_BODY_LIMIT: usize = 256 << 10;
+pub use cardinal_api::wire::CapturedBodies;
 
 /// Where the hourly payload files live: `~/.ox/payloads`.
 fn payload_dir() -> PathBuf {
     dirs::home_dir()
         .map(|home| home.join(".ox").join("payloads"))
         .unwrap_or_else(|| PathBuf::from("/tmp/cardinal/payloads"))
-}
-
-/// The captured bodies of one request row.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct CapturedBodies {
-    /// The client request body (truncated at [`CALL_BODY_LIMIT`]).
-    pub request: String,
-    /// The response body — `None` when the request failed before any response
-    /// (the row carries the error instead).
-    pub response: Option<String>,
-    /// The request side hit the truncation limit.
-    pub request_truncated: bool,
-    /// The response side hit the truncation limit, or a stream frame was not
-    /// valid UTF-8 (lossy-decoded for readability).
-    pub response_truncated: bool,
-    /// The response was an SSE stream (the body is the frames, `\n\n`-separated).
-    pub streaming: bool,
-    pub captured_at: Timestamp,
 }
 
 /// One NDJSON line: the dispatch request id (`req_<uuid>`) plus the captured

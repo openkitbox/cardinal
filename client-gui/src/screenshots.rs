@@ -112,7 +112,7 @@ pub(crate) fn run() -> Result<(), String> {
     let edit_target = fixture.edit_target.clone();
     let server = MockServer::start(fixture.routes)?;
 
-    let config = gateway::config::Config {
+    let config = crate::load::GatewayClientConfig {
         listen: server.base().to_owned(),
         ..Default::default()
     };

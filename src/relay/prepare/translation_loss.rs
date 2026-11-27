@@ -4,6 +4,7 @@
 //! one cached `ClientIr` per dispatch, a real target kernel, and no upstream
 //! call. A gated candidate must fail before a body is sent.
 
+use super::super::failover;
 use super::*;
 use serde_json::json;
 

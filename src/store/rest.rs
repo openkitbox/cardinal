@@ -1,3 +1,4 @@
+pub use cardinal_api::store::{ActiveRestRow, RestRow};
 use jiff::Timestamp;
 use jiff_sqlx::ToSqlx;
 use sqlx::PgPool;
@@ -5,39 +6,6 @@ use sqlx::PgPool;
 // ---------- failure cooldown (rest), identity = (key, model); model NULL = the whole key ----------
 
 /// One unexpired cooldown row, as the relay's restLast partition reads it.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
-pub struct ActiveRestRow {
-    pub key_id: i64,
-    /// NULL = the whole key rests; a model id cools only that (key, model) pair.
-    pub model: Option<String>,
-    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
-    pub rest_until: Timestamp,
-    pub reason: Option<String>,
-}
-
-/// One active cooldown, joined with provider/key names so UIs can read them directly.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
-pub struct RestRow {
-    pub key_id: i64,
-    pub provider_id: i64,
-    /// NULL = the whole key rests; a model id cools only that (key, model) pair.
-    pub model: Option<String>,
-    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
-    pub rest_until: Timestamp,
-    pub reason: Option<String>,
-    pub provider_name: String,
-    pub key_label: String,
-}
-
-/// Rest one key (or one (key, model) pair) until `rest_until` — the caller
-/// computes the duration per failure class, see `relay::failover`. A whole-key
-/// row (`model: None`) and per-model rows are separate rows: the upsert targets
-/// the (key_id, COALESCE(model, '')) unique index.
-/// `model = None` rests the whole key; `Some(m)` rests only that (key, model)
-/// pair. Note the uniqueness bucket in migration 0006 coalesces NULL and '' —
-/// never write an empty-string model (upstream model ids are non-empty by
-/// contract: route entries are validated, the direct path rejects an empty
-/// suffix with EmptySuffix).
 pub async fn insert_rest(
     pool: &PgPool,
     key_id: i64,

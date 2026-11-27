@@ -22,8 +22,8 @@ use gpui::{
 };
 use gpui_kit::component::{ActiveTheme, Theme};
 
-use gateway::activity::{EndMetrics, EndStatus};
-use gateway::http_client::UsageScope;
+use crate::gateway_client::UsageScope;
+use cardinal_api::activity::{EndMetrics, EndStatus};
 
 use crate::activity::{ActivityFeed, LiveAttempt, SettledAttempt, client_hue, named_client};
 

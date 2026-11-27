@@ -13,6 +13,7 @@ mod activity;
 mod app;
 mod assets;
 mod fmt;
+pub mod gateway_client;
 pub mod load;
 mod pages;
 mod payment_status;
@@ -241,7 +242,7 @@ mod reduced_motion_tests {
 pub struct Configs {
     /// `[gateway]` — the GUI reads the relay's listen address and admin key
     /// from it (it no longer hosts the relay).
-    pub gateway: gateway::config::Config,
+    pub gateway: load::GatewayClientConfig,
     /// `[gui]` — GUI-specific settings (display timezone), from the same file.
     pub gui: load::GuiSection,
     /// The open config file's path (for the settings page's write-back); `None`

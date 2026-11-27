@@ -1,3 +1,4 @@
+pub use cardinal_api::catalog::Dns;
 use hickory_resolver::{
     TokioResolver,
     config::{
@@ -8,9 +9,7 @@ use hickory_resolver::{
 };
 use std::{
     borrow::Cow,
-    fmt,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    str::FromStr,
     sync::Arc,
     time::Duration,
 };
@@ -21,47 +20,6 @@ const ALIDNS_DOH_NAME: &str = "dns.alidns.com";
 const DNSPOD_DOH_NAME: &str = "doh.pub";
 const DOT_PUB_NAME: &str = "dot.pub";
 const DNS_QUERY_PATH: &str = "/dns-query";
-
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Default,
-    PartialEq,
-    Eq,
-    Hash,
-    serde::Serialize,
-    serde::Deserialize,
-    sqlx::Type,
-)]
-#[sqlx(type_name = "text", rename_all = "lowercase")]
-#[serde(rename_all = "lowercase")]
-pub enum Dns {
-    #[default]
-    Overseas,
-    Domestic,
-}
-
-impl fmt::Display for Dns {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Overseas => "overseas",
-            Self::Domestic => "domestic",
-        })
-    }
-}
-
-impl FromStr for Dns {
-    type Err = anyhow::Error;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "overseas" => Ok(Self::Overseas),
-            "domestic" => Ok(Self::Domestic),
-            _ => Err(anyhow::anyhow!("unknown DNS region: {value}")),
-        }
-    }
-}
 
 fn name_servers(dns: Dns) -> Vec<NameServerConfig> {
     let doh = |octets: [u8; 4], tls_name: &str| {

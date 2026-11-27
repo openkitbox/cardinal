@@ -26,8 +26,8 @@ use gpui_kit::component::{ActiveTheme, Disableable as _, Icon, Sizable as _};
 use jiff::Timestamp;
 use jiff::civil::Time;
 
-use gateway::http_client::GatewayKeyUpdate;
-use gateway::store::{GatewayKeyRow, OWNER_LOGIN, UserRow};
+use crate::gateway_client::GatewayKeyUpdate;
+use cardinal_api::store::{GatewayKeyRow, OWNER_LOGIN, UserRow};
 
 use crate::pages::{
     LoadState, begin_load, card, empty_card, error_card, loading_card, notify_error,
@@ -264,7 +264,7 @@ impl GatewayKeysPage {
                 .placeholder("不限（USD，如 10 或 0.5）")
                 .default_value(
                     key.quota_microus
-                        .map_or_else(String::new, gateway::billing::format_usd),
+                        .map_or_else(String::new, cardinal_api::billing::format_usd),
                 )
         });
         let expiry = Self::date_picker(window, cx);
@@ -343,13 +343,13 @@ impl GatewayKeysPage {
             return;
         }
         let label = editor.label.read(cx).value().trim().to_string();
-        if let Err(error) = gateway::key_terms::label(&label) {
+        if let Err(error) = cardinal_api::helpers::label(&label) {
             editor.error = Some(error.to_string());
             cx.notify();
             return;
         }
         let quota = Self::typed_quota(editor, cx);
-        if let Err(error) = gateway::key_terms::quota(quota.as_deref()) {
+        if let Err(error) = cardinal_api::helpers::quota(quota.as_deref()) {
             editor.error = Some(error.to_string());
             cx.notify();
             return;
@@ -375,7 +375,7 @@ impl GatewayKeysPage {
             cx.notify();
             return;
         }
-        let parsed_quota = quota.as_deref().and_then(gateway::billing::parse_usd);
+        let parsed_quota = quota.as_deref().and_then(cardinal_api::billing::parse_usd);
         let quota_changed = parsed_quota != editor.original_quota;
         let route_access = (editing.is_none()
             || editor.route_access != editor.original_route_access)

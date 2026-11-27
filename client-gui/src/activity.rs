@@ -1,6 +1,6 @@
-//! Live-activity feed (GUI side of `gateway::activity`): drains the SSE
+//! Live-activity feed (GUI side of `cardinal_api::activity`): drains the SSE
 //! subscription to the standalone gateway's `/api/activity` (reconnect +
-//! reseed live in `gateway::http_client`) into a single GPUI entity the
+//! reseed live in `crate::gateway_client`) into a single GPUI entity the
 //! status pages observe. The entity owns every event application — pages
 //! only render `live()` and react to the persisted counter.
 //!
@@ -16,9 +16,9 @@ use jiff::Timestamp;
 
 use gpui::{Context, Hsla};
 
-use gateway::activity::{ActivityEvent, EndMetrics, EndStatus, PersistedRequest, StartEvent};
-use gateway::admin_ops::Bootstrap;
-use gateway::http_client::backoff_delay;
+use crate::gateway_client::backoff_delay;
+use cardinal_api::activity::{ActivityEvent, EndMetrics, EndStatus, PersistedRequest, StartEvent};
+use cardinal_api::admin::Bootstrap;
 
 use crate::runtime::{ActivitySubscription, GatewayRuntime};
 
@@ -820,12 +820,12 @@ fn sweep(
 /// (char-boundary safe) before they go out; compare wire values against the
 /// equally truncated local form, or a long label/model id silently never
 /// matches. The rule itself lives with the publisher
-/// ([`gateway::activity::clip_len`]) — borrowed rather than copied, so the two
+/// ([`cardinal_api::activity::clip_len`]) — borrowed rather than copied, so the two
 /// sides cannot drift. Borrowed on purpose: the stage compares every route
 /// entry against every live attempt on its 66ms beat, and a `String` here
 /// would allocate per frame.
 pub(crate) fn clipped(text: &str) -> &str {
-    &text[..gateway::activity::clip_len(text)]
+    &text[..cardinal_api::activity::clip_len(text)]
 }
 
 /// Client name for a caller identity pair. Both present → `caller-agent`

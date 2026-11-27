@@ -11,6 +11,7 @@
 //! and parses the AWS JSON answer.
 
 use anyhow::Context as _;
+pub use cardinal_api::catalog::{ProbeModel, deserialize_rate_multiplier};
 
 use crate::relay::capabilities::{Build, WorkbuddyCredential, workbuddy_headers};
 use crate::upstream::ProxySpec;
@@ -23,61 +24,6 @@ const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 const MAX_BODY: usize = 8 << 20;
 /// How much of a regular probe error body's text is quoted in diagnostics.
 const ERROR_SNIPPET: usize = 200;
-/// One model a key can list at its provider, with the attributes the list
-/// carries. Most vendor endpoints return ids only; the optional fields are
-/// populated when the wire says so. Two attribute namings are read:
-/// OpenRouter-flavoured (`context_length`, `modalities.input`) and
-/// DeepSeek/Kimi-flavoured (`context_window`, flat `input_modalities`, and the
-/// effort block in any of its published shapes — see the model-list parser).
-///
-/// The struct is also the wire shape of a key's persisted model-list snapshot
-/// (`gateway_provider_keys.models`), so it round-trips through serde; the
-/// defaults keep older/partial payloads decodable.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct ProbeModel {
-    pub id: String,
-    /// Kiro's model pricing multiplier. Other providers leave this absent.
-    #[serde(default, deserialize_with = "deserialize_rate_multiplier")]
-    pub rate_multiplier: Option<f64>,
-    /// Context window in tokens (`context_length` or `context_window`).
-    #[serde(default)]
-    pub context: Option<u64>,
-    /// Longest reply in tokens (`max_output_tokens`).
-    #[serde(default)]
-    pub max_output: Option<u64>,
-    /// Non-text input modalities, coarsened to the media family (`image`,
-    /// `audio`, `video`, `pdf`, …). Vendors name them inconsistently — Kiro
-    /// says `IMAGE`, OpenCode lists MIME types (`image/jpeg`) — so the parsed
-    /// kind, not the wire token, is what a snapshot stores and a UI shows.
-    #[serde(default)]
-    pub input_modalities: Vec<String>,
-    /// Reasoning effort levels the list says the model takes.
-    #[serde(default)]
-    pub effort_levels: Vec<String>,
-    /// The vendor's default reasoning level, canonical; `None` when the list
-    /// does not name one. Dispatch falls back to it when a client sends a
-    /// level outside the closed vocabulary.
-    #[serde(default)]
-    pub default_effort: Option<String>,
-    /// Service tiers the vendor says the model supports. Only Codex's catalogue
-    /// currently supplies this; older snapshots decode to an empty list.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub service_tiers: Vec<String>,
-}
-
-/// Read a vendor rate multiplier tolerantly. The field is optional metadata, so
-/// a malformed, non-positive, or non-finite value degrades to `None` instead of
-/// rejecting the whole model list or a persisted snapshot that carries it.
-fn deserialize_rate_multiplier<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = <Option<serde_json::Value> as serde::Deserialize>::deserialize(deserializer)?;
-    Ok(value
-        .as_ref()
-        .and_then(serde_json::Value::as_f64)
-        .filter(|value| value.is_finite() && *value > 0.0))
-}
 
 /// Fetch the models a key can list at a provider endpoint.
 ///

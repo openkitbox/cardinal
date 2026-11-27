@@ -22,12 +22,12 @@ use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable};
 use jiff::Timestamp;
 
-use gateway::antigravity::ClientKind;
-use gateway::http_client::KeyUpdate;
-use gateway::probe::ProbeModel;
-use gateway::store::{KeyGroupView, ProviderKeyView};
-use gateway::store::{ProviderRow, RestRow};
-use gateway::upstream::Dns;
+use crate::gateway_client::KeyUpdate;
+use cardinal_api::catalog::ClientKind;
+use cardinal_api::catalog::Dns;
+use cardinal_api::catalog::ProbeModel;
+use cardinal_api::store::{KeyGroupView, ProviderKeyView};
+use cardinal_api::store::{ProviderRow, RestRow};
 
 use super::balance::balance_row;
 use super::catalog::{

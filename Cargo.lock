@@ -1024,6 +1024,7 @@ dependencies = [
  "async-stream",
  "base64 0.23.1",
  "bytes",
+ "cardinal-api",
  "clap",
  "crc32fast",
  "dashmap",
@@ -1056,6 +1057,19 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "cardinal-api"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "jiff",
+ "jiff-sqlx",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3810,9 +3824,11 @@ name = "gui"
 version = "0.1.0"
 dependencies = [
  "block2 0.6.2",
- "cardinal",
+ "bytes",
+ "cardinal-api",
  "clap",
  "dirs 7.0.0",
+ "futures-util",
  "gpui-kit",
  "gpui-pre",
  "image",
@@ -3823,6 +3839,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "toml_edit 0.25.21+spec-1.1.0",

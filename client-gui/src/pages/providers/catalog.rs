@@ -5,7 +5,7 @@
 //! coexist as independent provider rows.
 
 use crate::assets::provider_logos;
-use gateway::upstream::Dns;
+use cardinal_api::catalog::Dns;
 
 /// How a provider's icon is rendered on cards and the picker.
 pub(super) enum ProviderIcon {

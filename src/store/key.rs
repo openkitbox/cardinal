@@ -1,6 +1,8 @@
+pub use cardinal_api::store::{
+    ActiveWindow, AvailabilityRule, EnabledKeyModels, KeyModels, LimitedKeyRow, ProviderKeyView,
+    RouteEntry, RouteRow, RouteStrategy, RuleEffect,
+};
 use jiff::Timestamp;
-use jiff::ZonedDateTime;
-use jiff::civil::Time;
 use sqlx::PgPool;
 
 use crate::antigravity::AntigravityOAuth;
@@ -224,131 +226,73 @@ pub(crate) fn validate_proxy_url(url: &str) -> anyhow::Result<()> {
 /// Public view of ProviderKeyRow: hides api_key. `inflight` is the live
 /// semaphore occupancy (`Some` only for limited keys), filled by the caller
 /// from the concurrency registry.
-///
-/// This is the shape everything that lists keys renders from — including the
-/// pushed bootstrap document — so it carries no credential by construction.
-/// The plaintext stays behind the single reveal endpoint.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct ProviderKeyView {
-    pub id: i64,
-    pub provider_id: i64,
-    pub label: String,
-    pub enabled: bool,
-    pub position: i32,
-    pub max_concurrency: Option<i32>,
-    pub inflight: Option<i32>,
-    /// Whether a 429 rate limit cools the account down; see
-    /// [`ProviderKeyRow::rest_on_429`].
-    pub rest_on_429: bool,
-    /// The key's cached model-list snapshot (None until the first successful
-    /// probe). The key editor prefills its model picker from this instead of
-    /// re-probing the vendor on open.
-    pub models: Option<Vec<ProbeModel>>,
-    /// The key's model whitelist (None = unrestricted).
-    pub allowed_models: Option<Vec<String>>,
-    /// How the row authenticates upstream: `static`, `kiro_oidc`,
-    /// `opencode_oauth`, `cursor_oauth`, `openai_oauth` or `workbuddy_oauth`.
-    /// Defaults to `static` for a payload that predates the field (an older
-    /// gateway never had anything else to report).
-    #[serde(default = "static_auth_kind")]
-    pub auth_kind: String,
-    /// The OpenCode, Cursor, or OpenAI account's e-mail, or a WorkBuddy
-    /// account's uid, when its bundle carries one. None for every other
-    /// credential kind — and for an account whose login could not read it, so a
-    /// card falls back to the label rather than to a blank.
-    #[serde(default)]
-    pub account: Option<String>,
-    /// The OpenAI Codex account's e-mail, when its OAuth bundle carries one.
-    /// This is separate from `account` for the Codex card's identity shape.
-    #[serde(default)]
-    pub email: Option<String>,
-    /// The OpenAI Codex subscription plan, when known.
-    #[serde(default)]
-    pub plan_type: Option<String>,
-    /// The OpenCode account's organization name, when it belongs to one; the
-    /// Cursor account's team (by id — the login records no team name).
-    #[serde(default)]
-    pub organization: Option<String>,
-    /// When the account was archived (None = not archived).
-    #[serde(default)]
-    pub archived_at: Option<Timestamp>,
-    /// Whether this account has an egress proxy configured. The proxy URL is a
-    /// secret and never appears here; this boolean is the only proxy state the
-    /// list/bootstrap/reveal surfaces expose. `default` keeps older gateways'
-    /// payloads decodable by an older/newer client.
-    #[serde(default)]
-    pub proxy_configured: bool,
-}
-
-impl ProviderKeyView {
-    pub fn new(row: &ProviderKeyRow, inflight: Option<i32>) -> Self {
-        // The bundle is decoded once per row; only the display projection is
-        // kept, so the tokens never reach the view (and the decode's String
-        // fields are moved out, not cloned).
-        // Each accessor answers only for its own auth_kind.
-        let (account, organization, email, plan_type) =
-            if row.auth_kind == AuthKind::OpencodeOauth.as_str() {
-                let OpenCodeIdentityProjection { email, org_name } = row
-                    .oauth
-                    .as_ref()
-                    .and_then(opencode_identity_projection)
-                    .unwrap_or_default();
-                (email, org_name, None, None)
-            } else if row.auth_kind == AuthKind::CursorOauth.as_str() {
-                let CursorIdentityProjection { email, team_id } = row
-                    .oauth
-                    .as_ref()
-                    .and_then(cursor_identity_projection)
-                    .unwrap_or_default();
-                (
-                    email,
-                    team_id.map(|team_id| format!("团队 {team_id}")),
-                    None,
-                    None,
-                )
-            } else if row.auth_kind == AuthKind::OpenaiOauth.as_str() {
-                let OpenaiIdentityProjection { email, plan_type } = row
-                    .oauth
-                    .as_ref()
-                    .and_then(openai_identity_projection)
-                    .unwrap_or_default();
-                (None, None, email, plan_type)
-            } else if row.auth_kind == AuthKind::AntigravityOauth.as_str() {
-                let AntigravityIdentityProjection { email, tier } = row
-                    .oauth
-                    .as_ref()
-                    .and_then(antigravity_identity_projection)
-                    .unwrap_or_default();
-                (None, None, email, tier)
-            } else if row.auth_kind == AuthKind::WorkbuddyOauth.as_str() {
-                let WorkbuddyIdentityProjection { name, uid } = row
-                    .oauth
-                    .as_ref()
-                    .and_then(workbuddy_identity_projection)
-                    .unwrap_or_default();
-                (name.or(uid), None, None, None)
-            } else {
-                (None, None, None, None)
-            };
-        Self {
-            id: row.id,
-            provider_id: row.provider_id,
-            label: row.label.clone(),
-            enabled: row.enabled,
-            position: row.position,
-            max_concurrency: row.max_concurrency,
-            inflight,
-            rest_on_429: row.rest_on_429,
-            models: row.models.clone(),
-            allowed_models: row.allowed_models.clone(),
-            auth_kind: row.auth_kind.clone(),
-            account,
-            email,
-            plan_type,
-            organization,
-            archived_at: row.archived_at,
-            proxy_configured: row.proxy_url.is_some(),
-        }
+pub fn provider_key_view(row: &ProviderKeyRow, inflight: Option<i32>) -> ProviderKeyView {
+    // The bundle is decoded once per row; only the display projection is
+    // kept, so the tokens never reach the view (and the decode's String
+    // fields are moved out, not cloned).
+    // Each accessor answers only for its own auth_kind.
+    let (account, organization, email, plan_type) =
+        if row.auth_kind == AuthKind::OpencodeOauth.as_str() {
+            let OpenCodeIdentityProjection { email, org_name } = row
+                .oauth
+                .as_ref()
+                .and_then(opencode_identity_projection)
+                .unwrap_or_default();
+            (email, org_name, None, None)
+        } else if row.auth_kind == AuthKind::CursorOauth.as_str() {
+            let CursorIdentityProjection { email, team_id } = row
+                .oauth
+                .as_ref()
+                .and_then(cursor_identity_projection)
+                .unwrap_or_default();
+            (
+                email,
+                team_id.map(|team_id| format!("团队 {team_id}")),
+                None,
+                None,
+            )
+        } else if row.auth_kind == AuthKind::OpenaiOauth.as_str() {
+            let OpenaiIdentityProjection { email, plan_type } = row
+                .oauth
+                .as_ref()
+                .and_then(openai_identity_projection)
+                .unwrap_or_default();
+            (None, None, email, plan_type)
+        } else if row.auth_kind == AuthKind::AntigravityOauth.as_str() {
+            let AntigravityIdentityProjection { email, tier } = row
+                .oauth
+                .as_ref()
+                .and_then(antigravity_identity_projection)
+                .unwrap_or_default();
+            (None, None, email, tier)
+        } else if row.auth_kind == AuthKind::WorkbuddyOauth.as_str() {
+            let WorkbuddyIdentityProjection { name, uid } = row
+                .oauth
+                .as_ref()
+                .and_then(workbuddy_identity_projection)
+                .unwrap_or_default();
+            (name.or(uid), None, None, None)
+        } else {
+            (None, None, None, None)
+        };
+    ProviderKeyView {
+        id: row.id,
+        provider_id: row.provider_id,
+        label: row.label.clone(),
+        enabled: row.enabled,
+        position: row.position,
+        max_concurrency: row.max_concurrency,
+        inflight,
+        rest_on_429: row.rest_on_429,
+        models: row.models.clone(),
+        allowed_models: row.allowed_models.clone(),
+        auth_kind: row.auth_kind.clone(),
+        account,
+        email,
+        plan_type,
+        organization,
+        archived_at: row.archived_at,
+        proxy_configured: row.proxy_url.is_some(),
     }
 }
 
@@ -467,10 +411,6 @@ fn workbuddy_identity_projection(value: &serde_json::Value) -> Option<WorkbuddyI
 
 /// The `auth_kind` of a payload that predates the field: a row of that era
 /// authenticated with its plaintext api_key.
-fn static_auth_kind() -> String {
-    AuthKind::Static.as_str().to_owned()
-}
-
 /// One provider's keys in global (position, id) order.
 pub async fn list_provider_keys(
     pool: &PgPool,
@@ -505,18 +445,6 @@ pub async fn list_all_keys(pool: &PgPool) -> anyhow::Result<Vec<ProviderKeyRow>>
 /// serves nothing, so it must not void or narrow a route's derived attributes.
 /// (The live `/v1/models` path is `relay::route_cache::servable_key_models`,
 /// which additionally requires the provider to be enabled.)
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
-pub struct KeyModels {
-    pub id: i64,
-    #[sqlx(json(nullable))]
-    pub models: Option<Vec<ProbeModel>>,
-    /// The key's model whitelist (NULL/empty = every model). The /v1/models
-    /// derivation honors it: a route entry whose key does not serve the entry's
-    /// model contributes nothing, so we never advertise a model that would 404.
-    #[sqlx(json(nullable))]
-    pub allowed_models: Option<Vec<String>>,
-}
-
 pub async fn list_all_key_models(pool: &PgPool) -> anyhow::Result<Vec<KeyModels>> {
     let rows = sqlx::query_as::<_, KeyModels>(
         "SELECT id, models, allowed_models FROM gateway_provider_keys
@@ -530,18 +458,6 @@ pub async fn list_all_key_models(pool: &PgPool) -> anyhow::Result<Vec<KeyModels>
 
 /// One enabled account's model snapshot under its enabled provider — the
 /// direct `provider/model` half of the chat picker's model list.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
-pub struct EnabledKeyModels {
-    pub provider: String,
-    /// Probe snapshot; None until the account was probed once.
-    #[sqlx(json(nullable))]
-    pub models: Option<Vec<ProbeModel>>,
-    #[sqlx(json(nullable))]
-    pub allowed_models: Option<Vec<String>>,
-}
-
-/// Enabled providers' enabled, unarchived keys with their model snapshots
-/// (provider order, then global key order).
 pub async fn list_enabled_key_models(pool: &PgPool) -> anyhow::Result<Vec<EnabledKeyModels>> {
     let rows = sqlx::query_as::<_, EnabledKeyModels>(
         "SELECT p.name AS provider, k.models, k.allowed_models FROM gateway_provider_keys k
@@ -1890,263 +1806,6 @@ pub async fn reorder_keys(pool: &PgPool, ids: &[i64]) -> anyhow::Result<()> {
 /// appear several times with different models, never twice with the same model.
 /// `label` is an optional display name — clients and the GUI show the model id
 /// when it is unset.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct RouteEntry {
-    pub key_id: i64,
-    pub model: String,
-    /// Relative share within a weighted route.
-    #[serde(default = "default_route_weight")]
-    pub weight: u16,
-    #[serde(default)]
-    pub label: Option<String>,
-    /// This account's concurrency cap on this route and model (None = unlimited
-    /// at the entry level; the key's own cap still applies). The slot is
-    /// identified by (route, key, model), so the same account carries an
-    /// independent cap per route and per model.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_concurrency: Option<i64>,
-    /// Ordered availability rules (first match wins, top to bottom). A matched
-    /// rule's effect decides the entry; a NON-EMPTY list that matches nothing
-    /// denies (a declared list means "only what a rule allows"), and an empty
-    /// list means always available. Read-compatible with the legacy
-    /// `active_window` field (see [`RouteEntry::rules`]).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub rules: Vec<AvailabilityRule>,
-    /// LEGACY single-window field, superseded by `rules`. Kept for reading
-    /// rows written before rules existed; writes never emit it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_window: Option<ActiveWindow>,
-    /// Operator pause: the entry stays in the route config but is never
-    /// dispatched. Availability, not identity — it does not change the
-    /// weighted schedule incarnation. Omitted on write when false so legacy
-    /// JSON stays untouched.
-    #[serde(default, skip_serializing_if = "is_not_paused")]
-    pub paused: bool,
-    /// OpenAI-only speed tier for this upstream model. Absent or `None` means
-    /// Standard; other providers ignore it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service_tier: Option<crate::OpenAiServiceTier>,
-}
-
-fn default_route_weight() -> u16 {
-    1
-}
-
-fn is_not_paused(paused: &bool) -> bool {
-    !*paused
-}
-
-impl RouteEntry {
-    /// The effective rule list: `rules` when present, otherwise the legacy
-    /// `active_window` as one allow-rule (its exact old meaning). The result is
-    /// borrowed; it never allocates.
-    pub fn rules(&self) -> Vec<AvailabilityRule> {
-        if !self.rules.is_empty() {
-            self.rules.clone()
-        } else if let Some(window) = &self.active_window {
-            vec![AvailabilityRule {
-                window: window.clone(),
-                effect: RuleEffect::Allow,
-            }]
-        } else {
-            Vec::new()
-        }
-    }
-
-    /// Whether this entry is available at `now`: the first rule whose window
-    /// contains `now` decides; an unmatched list with rules present is ALLOWED
-    /// (every rule names a window it governs, so a moment no rule covers is the
-    /// unrestricted default — a deny-only list cannot accidentally deny the
-    /// whole day); no rules at all means always available.
-    pub fn is_available(&self, now: &ZonedDateTime) -> bool {
-        let rules = self.rules();
-        if rules.is_empty() {
-            return true;
-        }
-        for rule in &rules {
-            if rule.window.contains(now) {
-                return rule.effect == RuleEffect::Allow;
-            }
-        }
-        true
-    }
-}
-
-/// One availability rule: when `window` covers the request moment, `effect`
-/// applies. Rules are evaluated top to bottom; the first match wins and no
-/// later rule is consulted.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct AvailabilityRule {
-    pub window: ActiveWindow,
-    pub effect: RuleEffect,
-}
-
-/// What a matched rule does: `Allow` admits the entry, `Deny` skips it
-/// (silently, never rested).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RuleEffect {
-    Allow,
-    Deny,
-}
-
-/// A local-time active window for a route entry, `start`/`end` as "HH:MM".
-/// `start > end` wraps across midnight ("22:00"–"06:00" = the night window).
-/// `days` restricts the window to those ISO weekdays (1 = Monday … 7 =
-/// Sunday), judged by the weekday OF THE REQUEST MOMENT (no carry-over from
-/// a wrap start); absent/empty = every day.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub struct ActiveWindow {
-    pub start: String,
-    pub end: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub days: Option<Vec<u8>>,
-}
-
-impl ActiveWindow {
-    fn parse_hhmm(text: &str) -> Option<Time> {
-        Time::strptime("%H:%M", text).ok()
-    }
-
-    /// Persist-time validation: both ends must parse as HH:MM, and every
-    /// declared day must be an ISO weekday (1..=7). `start == end` means "the
-    /// whole day" — only meaningful with a day restriction (the GUI builds it
-    /// for days-only entries); without `days` it is rejected (a window that
-    /// always matches should just be absent).
-    pub fn validate(&self) -> anyhow::Result<()> {
-        let (Some(start), Some(end)) = (Self::parse_hhmm(&self.start), Self::parse_hhmm(&self.end))
-        else {
-            anyhow::bail!(
-                "active window must be HH:MM (got {:?}–{:?})",
-                self.start,
-                self.end
-            );
-        };
-        anyhow::ensure!(
-            start != end || self.days.as_ref().is_some_and(|days| !days.is_empty()),
-            "active window start and end must differ (unless days restrict it)"
-        );
-        if let Some(days) = &self.days {
-            anyhow::ensure!(
-                days.iter().all(|day| (1..=7).contains(day)),
-                "active window days must be ISO weekdays 1..=7 (got {days:?})"
-            );
-        }
-        Ok(())
-    }
-
-    /// Whether `now` is inside the window: the weekday test (when `days` is
-    /// declared) uses the request moment's own weekday, and the time-of-day
-    /// test is [start, end), wrapping across midnight when start > end —
-    /// `start == end` covers the whole day (only storable with `days`). An
-    /// unparseable stored window is treated as always-active (writes are
-    /// validated; this is only defensive).
-    pub fn contains(&self, now: &ZonedDateTime) -> bool {
-        if let Some(days) = &self.days
-            && !days.is_empty()
-            && !days.contains(&(now.weekday().to_monday_one_offset() as u8))
-        {
-            return false;
-        }
-        let (Some(start), Some(end)) = (Self::parse_hhmm(&self.start), Self::parse_hhmm(&self.end))
-        else {
-            return true;
-        };
-        if start == end {
-            return true;
-        }
-        let time = now.time();
-        if start < end {
-            time >= start && time < end
-        } else {
-            time >= start || time < end
-        }
-    }
-}
-
-/// How a route orders its entries at dispatch. One entry is one candidate
-/// (account × model), so the strategy is the whole ordering: `ordered` keeps the
-/// stored order (first live candidate wins), `rotate` round-robins over the
-/// ready candidates, `smart` ranks candidates by quota surplus
-/// (`relay::smart`; an empty snapshot set degrades to stored order).
-/// Serialized snake_case on the wire; rows written before the strategy column existed (and old
-/// clients omitting the field) deserialize as [`RouteStrategy::Ordered`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RouteStrategy {
-    /// Dispatch walks entries in stored order, first live candidate wins.
-    #[default]
-    Ordered,
-    /// Ready candidates ranked globally by quota surplus.
-    Smart,
-    /// Ready candidates round-robin per request, ignoring quota/balance.
-    Rotate,
-    /// Smooth weighted round-robin across ready entries.
-    Weighted,
-}
-
-impl RouteStrategy {
-    /// The column spelling; kept in sync with the serde rename above.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ordered => "ordered",
-            Self::Smart => "smart",
-            Self::Rotate => "rotate",
-            Self::Weighted => "weighted",
-        }
-    }
-
-    /// Parse the column spelling; unknown values fail loudly (same posture as
-    /// undecodable entries JSON — a tampered row must not dispatch wrong).
-    pub fn from_column(value: &str) -> anyhow::Result<Self> {
-        match value {
-            "ordered" => Ok(Self::Ordered),
-            "smart" => Ok(Self::Smart),
-            "rotate" => Ok(Self::Rotate),
-            "weighted" => Ok(Self::Weighted),
-            other => anyhow::bail!("unknown route strategy {other:?}"),
-        }
-    }
-}
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct RouteRow {
-    /// Database-owned revision, changed on insertion or an entries/strategy update.
-    #[serde(skip)]
-    pub(crate) incarnation: i64,
-    pub alias: String,
-    pub entries: Vec<RouteEntry>,
-    /// Declared context window in tokens; `None` = undeclared (/v1/models then
-    /// derives it from the member keys' model snapshots when they all carry one).
-    pub context_window: Option<i64>,
-    /// Dispatch strategy; rows and clients predating the strategy column
-    /// default to `ordered`.
-    #[serde(default)]
-    pub strategy: RouteStrategy,
-    /// Admin-facing display note (备注); `None` = unset. Never read by the
-    /// relay resolution path — it exists for the GUI's route header only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
-    /// 路由层固定对外 effort 档位(规范名,升序):`None` = legacy 派生
-    /// (/v1/models 走成员快照交集), `Some([])` = 显式无变体,
-    /// `Some([..])` = 固定列表,数组顺序即展示顺序。写路径经
-    /// [`crate::translation::ir::Effort::route_levels`] 归一化。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub efforts: Option<Vec<String>>,
-}
-
-/// One concurrency-limited key, joined with its provider name so UIs can read it directly.
-#[derive(Clone, Debug, sqlx::FromRow)]
-pub struct LimitedKeyRow {
-    pub key_id: i64,
-    pub provider_id: i64,
-    pub provider_name: String,
-    pub key_label: String,
-    pub max_concurrency: i32,
-}
-
-/// Every key with a concurrency cap, ordered for display. Live occupancy is
-/// not in the database — the caller fills it from the concurrency registry.
 pub async fn list_limited_keys(pool: &PgPool) -> anyhow::Result<Vec<LimitedKeyRow>> {
     let rows = sqlx::query_as::<_, LimitedKeyRow>(
     "SELECT k.id AS key_id, k.provider_id, p.name AS provider_name, k.label AS key_label, k.max_concurrency

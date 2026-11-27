@@ -6,10 +6,10 @@
 //! - the direct path (`provider/model`) expands to the provider's active keys
 //!   in their single global (position, id) order — the store's ORDER BY
 //!   contract — all serving the same model. That is the EXPANSION order only:
-//!   `relay::order_ready` ranks it by quota, because direct resolution is
+//!   `ordering::order_ready` ranks it by quota, because direct resolution is
 //!   deliberately Smart (see [`expand_direct`]);
 //! - a route expands to one candidate per entry, in the entries' STORED order
-//!   (the order the user arranged in the GUI); `relay::order_ready` then
+//!   (the order the user arranged in the GUI); `ordering::order_ready` then
 //!   applies the route's strategy to that whole list — Ordered keeps it,
 //!   Rotate moves the cursor over it, Smart ranks it by quota;
 //! - a failure cools at its own granularity (whole key, or one (key, model)
@@ -71,7 +71,7 @@ impl Candidate {
     /// caller can never fall back to the base price.
     #[must_use]
     pub fn price_model(&self) -> Cow<'_, str> {
-        crate::relay::service_tier_price_key(self.service_tier, &self.upstream_model)
+        super::policy::service_tier_price_key(self.service_tier, &self.upstream_model)
     }
 
     /// Whether this candidate's model snapshot advertises its tier. The public
@@ -182,7 +182,7 @@ fn model_context(key: &ProviderKeyRow, model: &str) -> Option<u64> {
 /// Direct path ("<provider>/<model>"): the provider's active keys — which must arrive in global
 /// (position, id) order (the store's ORDER BY contract), each paired with its resolved secret —
 /// all serving the same upstream model. This is the expansion order; quota ranking happens in
-/// `relay::order_ready`.
+/// `ordering::order_ready`.
 ///
 /// Direct resolution is deliberately `RouteStrategy::Smart` even though entries are per account
 /// again: these keys are interchangeable routes to ONE model, so ranking them by quota surplus is

@@ -20,8 +20,8 @@ use gpui_kit::component::date_picker::{
 use jiff::civil::Date;
 use jiff::{SignedDuration, Timestamp};
 
-use gateway::http_client::UsageScope;
-use gateway::store::{GatewayKeyRow, OWNER_LOGIN, TrendRow, TrendSplit, UsageWindow, UserRow};
+use crate::gateway_client::UsageScope;
+use cardinal_api::store::{GatewayKeyRow, OWNER_LOGIN, TrendRow, TrendSplit, UsageWindow, UserRow};
 
 use crate::activity::{
     LedgerRevisionChange, LedgerRevisionObserver, UsageReloadAction, UsageReloadEvent,

@@ -1,31 +1,10 @@
+pub use cardinal_api::store::{ProviderInput, ProviderRow, default_auth_scheme};
 use sqlx::PgPool;
 
 use crate::protocol::ProtocolId;
 use crate::upstream::Dns;
 
 use crate::config::{ModelPriceSeed, ProviderSeed};
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
-pub struct ProviderRow {
-    pub id: i64,
-    pub name: String,
-    pub protocol: String,
-    pub base_url: String,
-    pub auth_scheme: String,
-    pub enabled: bool,
-    #[serde(default)]
-    pub dns: Dns,
-}
-
-/// Auth scheme inferred from the protocol when a declaration omits it.
-/// Also consumed by the GUI's provider editor — keep it the single source.
-pub fn default_auth_scheme(protocol: &str) -> &'static str {
-    match protocol {
-        "anthropic_messages" => "x_api_key",
-        "gemini" => "x_goog_api_key",
-        _ => "bearer",
-    }
-}
 
 pub async fn list_providers(pool: &PgPool) -> anyhow::Result<Vec<ProviderRow>> {
     let rows =
@@ -57,24 +36,6 @@ pub async fn get_provider_by_name(
     Ok(row)
 }
 
-#[derive(Debug)]
-pub struct ProviderInput<'a> {
-    pub name: &'a str,
-    pub protocol: &'a str,
-    pub base_url: &'a str,
-    pub auth_scheme: Option<&'a str>,
-    pub enabled: bool,
-    pub dns: Dns,
-}
-
-impl ProviderInput<'_> {
-    pub fn resolved_auth_scheme(&self) -> &str {
-        self.auth_scheme
-            .unwrap_or_else(|| default_auth_scheme(self.protocol))
-    }
-}
-
-/// provider names are direct-address prefixes ("<name>/<model>"), so they must not contain '/'.
 fn validate_provider_name(name: &str) -> anyhow::Result<()> {
     anyhow::ensure!(!name.is_empty(), "provider name must not be empty");
     anyhow::ensure!(

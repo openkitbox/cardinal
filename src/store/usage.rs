@@ -1,5 +1,8 @@
 use crate::store::usage_source::{self, SourcePlan};
 use crate::store::user::OWNER_LOGIN;
+pub use cardinal_api::store::{
+    CallerBinds, CallerFilter, TrendRow, TrendSplit, UsageRow, UsageWindow, hourly_buckets,
+};
 use jiff::{SignedDuration, Timestamp};
 use jiff_sqlx::ToSqlx;
 use sqlx::PgPool;
@@ -15,46 +18,6 @@ use sqlx::PgPool;
 /// calls and history from before loopback access was closed); `Key` = one
 /// gateway key, by id (labels are only unique per user, so a label cannot
 /// name a key); `User` = every key one user owns.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CallerFilter {
-    Null,
-    Key(i64),
-    User(i64),
-}
-
-/// SQL bind values of an optional [`CallerFilter`]: the kind (`NULL` = no
-/// filter) and the id it compares against (a key id or a user id).
-struct CallerBinds {
-    kind: Option<&'static str>,
-    id: Option<i64>,
-}
-
-impl From<Option<CallerFilter>> for CallerBinds {
-    fn from(caller: Option<CallerFilter>) -> Self {
-        let (kind, id) = match caller {
-            None => (None, None),
-            Some(CallerFilter::Null) => (Some("null"), None),
-            Some(CallerFilter::Key(key_id)) => (Some("key"), Some(key_id)),
-            Some(CallerFilter::User(user_id)) => (Some("user"), Some(user_id)),
-        };
-        Self { kind, id }
-    }
-}
-
-/// One day × alias usage aggregate over `gateway_requests`.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
-pub struct UsageRow {
-    /// UTC day, `YYYY-MM-DD`.
-    pub day: String,
-    pub alias: Option<String>,
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-    pub cached_input_tokens: i64,
-    pub requests: i64,
-    pub cost_usd: Option<f64>,
-}
-
-/// Usage aggregated by day × alias over the last `days` days (newest day first).
 pub async fn usage_by_day(
     pool: &PgPool,
     days: i32,
@@ -94,71 +57,6 @@ pub async fn usage_by_day(
 /// Category dimension of the usage trend chart (the GUI's 拆分维度 switch).
 /// The serde names are the wire spelling of the `/api/usage/trend` `split`
 /// query parameter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TrendSplit {
-    /// Route alias (NULL = a direct `provider/model` call).
-    Route,
-    /// Upstream-served model id (`served_model`): lowercased so case variants
-    /// dedupe, and with a leading vendor namespace stripped (`deepseek/x` → `x`)
-    /// so one model under several namespaces is a single category.
-    Model,
-    /// Provider name (joined from `gateway_providers`).
-    Provider,
-    /// Client identity: the UA's name (`agent`) wins, the gateway key falls
-    /// back as `login/label` (labels are only unique per user; a one-user
-    /// scope, and the built-in owner's keys, show the bare label). Rows with
-    /// neither group as NULL (the GUI renders them as 本机).
-    Client,
-    /// User identity: the built-in owner's requests are split by caller key
-    /// (bare label, one series per key, no agent override), while every real
-    /// user's keys aggregate into one series per login (`users.login` joined
-    /// on `user_id`). Rows with no owning user stay NULL; the GUI displays
-    /// NULL as （未归属）.
-    User,
-}
-
-/// One bucket × category aggregate behind the usage trend chart.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
-pub struct TrendRow {
-    /// Bucket label in the caller's local wall clock (the GUI passes its
-    /// offset; the SQL shifts by it): `YYYY-MM-DD`, or `YYYY-MM-DD HH24:00`
-    /// for a sub-day window (hourly buckets).
-    pub bucket: String,
-    /// Category value; NULL alias/model/provider falls back in the GUI.
-    pub category: Option<String>,
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-    pub cached_input_tokens: i64,
-    pub requests: i64,
-    /// Attempts that ended in an error (same convention as [`UsageWindow`]).
-    pub failed: i64,
-    pub cost_usd: Option<f64>,
-    /// Amount debited to users, micro-USD (sum of `charged_microus`; 0 when
-    /// nothing was charged).
-    pub charged_microus: i64,
-    /// Output tokens over successful rows — the per-category speed numerator.
-    pub timed_output: i64,
-    /// Summed wall time of successful rows — the duration card's denominator.
-    pub timed_ms: i64,
-    /// Decode-window milliseconds over successful rows (total_ms - ttft_ms)
-    /// — the per-category speed denominator.
-    pub decode_ms: i64,
-}
-
-/// A window buckets hourly up to this span, else daily (a local calendar day
-/// is 23–25 hours under DST, so a day still reads as hours). Shared by
-/// [`usage_trend`]'s SQL and the GUI's bucket grid so the two always agree.
-pub fn hourly_buckets(since: Timestamp, until: Timestamp) -> bool {
-    until.duration_since(since) <= SignedDuration::from_hours(25)
-}
-
-/// Usage aggregated by bucket × category for the trend chart over the
-/// half-open window `[since, until)`. The bucket and category expressions
-/// come from fixed enum arms — no caller input reaches the SQL text. Bucket
-/// labels are wall-clock-shifted by `local_offset` (`AT TIME ZONE 'UTC'`
-/// drops to the naive UTC reading, the interval shift moves it to local wall
-/// clock); the GUI's bucket grid shifts by the same offset, so labels match.
 pub async fn usage_trend(
     pool: &PgPool,
     since: Timestamp,
@@ -340,31 +238,6 @@ pub async fn usage_trend(
 /// alias split stays with [`UsageRow`]). `cached_input_tokens` is already
 /// contained in `input_tokens` (crate::protocol::usage contract) — never add it
 /// to a total again.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
-pub struct UsageWindow {
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-    pub cached_input_tokens: i64,
-    pub requests: i64,
-    /// Attempts that ended in an error (the ledger's unit is the attempt).
-    pub failed: i64,
-    /// Sum over priced rows; None when no row was priced.
-    pub cost_usd: Option<f64>,
-    /// Amount debited to users, micro-USD (sum of `charged_microus`; 0 when
-    /// nothing was charged).
-    pub charged_microus: i64,
-    /// Successful rows with usage but no known price (not counted in cost).
-    pub unpriced: i64,
-    /// Output tokens over successful rows — the speed card's numerator.
-    pub timed_output: i64,
-    /// Total milliseconds over successful rows — the duration card's denominator.
-    pub timed_ms: i64,
-    /// Decode-window milliseconds over successful rows (total_ms - ttft_ms)
-    /// — the speed card's denominator.
-    pub decode_ms: i64,
-}
-
-/// Aggregate the whole window into one row for the KPI cards.
 pub async fn usage_window(
     pool: &PgPool,
     since: Timestamp,

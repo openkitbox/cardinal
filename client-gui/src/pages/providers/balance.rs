@@ -19,8 +19,8 @@ use gpui::{App, Div, ParentElement, Styled, px, relative};
 use gpui_kit::component::ActiveTheme;
 use jiff::{SignedDuration, Timestamp};
 
-use gateway::quota::{Balance, BalanceStep};
-use gateway::store::BalanceHistoryPoint;
+use cardinal_api::quota::{Balance, BalanceStep};
+use cardinal_api::store::BalanceHistoryPoint;
 
 use super::quota::QuotaBand;
 use super::trend;
@@ -99,7 +99,7 @@ impl BalanceView {
     fn fold(&mut self, probed_at: Timestamp) {
         let amount = self.balance.amount;
         let last = self.segment.last().copied();
-        match gateway::quota::classify(last.map(|(_, previous)| previous), amount) {
+        match cardinal_api::quota::classify(last.map(|(_, previous)| previous), amount) {
             BalanceStep::Opened { topup } => {
                 self.segment.clear();
                 self.segment.push((probed_at, amount));

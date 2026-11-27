@@ -224,7 +224,7 @@ fn status_bar(
         Some(Ok(_)) => (
             cx.theme().danger,
             "未运行".to_string(),
-            gateway::http_client::UNREACHABLE_MESSAGE.to_string(),
+            crate::gateway_client::UNREACHABLE_MESSAGE.to_string(),
         ),
         Some(Err(error)) => (cx.theme().danger, "不可用".to_string(), error.clone()),
     };

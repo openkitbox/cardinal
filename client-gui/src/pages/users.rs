@@ -26,8 +26,8 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme, Disableable as _, Icon, Sizable as _};
 
-use gateway::http_client::{UserCreate, UserUpdate};
-use gateway::store::{GroupRow, UserRow};
+use crate::gateway_client::{UserCreate, UserUpdate};
+use cardinal_api::store::{GroupRow, UserRow};
 
 use crate::fmt::usd_microus;
 use crate::pages::ledger::{BalanceChanged, LedgerPanel};
@@ -482,7 +482,7 @@ impl UsersPage {
             RateMode::Inherit => None,
             RateMode::Override => {
                 let text = editor.rate.read(cx).value();
-                let Some(rate_bp) = gateway::billing::parse_rate(&text) else {
+                let Some(rate_bp) = cardinal_api::billing::parse_rate(&text) else {
                     return Err(rate_error(&text));
                 };
                 Some(rate_bp)
@@ -988,7 +988,7 @@ impl UsersPage {
         let group_rate = editor
             .group
             .and_then(|id| groups.iter().find(|group| group.id == id))
-            .map(|group| gateway::billing::format_rate(group.rate_bp));
+            .map(|group| cardinal_api::billing::format_rate(group.rate_bp));
         let clears = editor.rate_mode == RateMode::Inherit
             && editor
                 .original
@@ -1018,7 +1018,7 @@ impl UsersPage {
             RateMode::Override => {
                 let text = editor.rate.read(cx).value();
                 row = row.child(Input::new(&editor.rate).w(px(120.))).child("×");
-                if !text.trim().is_empty() && gateway::billing::parse_rate(&text).is_none() {
+                if !text.trim().is_empty() && cardinal_api::billing::parse_rate(&text).is_none() {
                     row = row.child(inline_error(rate_error(&text), cx));
                 }
             }
@@ -1064,7 +1064,7 @@ impl UsersPage {
     fn user_row(user: &UserRow, detail_open: bool, cx: &Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let id = user.id;
-        let rate = gateway::billing::format_rate(gateway::billing::effective_rate_bp(
+        let rate = cardinal_api::billing::format_rate(cardinal_api::billing::effective_rate_bp(
             user.rate_bp,
             user.group_rate_bp,
         ));

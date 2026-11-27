@@ -49,15 +49,15 @@ fn resolve_config_path(path: Option<&Path>) -> Option<PathBuf> {
 /// `cardinal-gateway`); a missing/unreadable file yields the defaults with a
 /// stderr note — the GUI must still open so the user can see the gateway is
 /// unreachable.
-fn load_gateway(path: Option<&Path>) -> gateway::config::Config {
+fn load_gateway(path: Option<&Path>) -> gui::load::GatewayClientConfig {
     match path {
-        Some(path) => gateway::config::Config::load(path).unwrap_or_else(|error| {
+        Some(path) => gui::load::GatewayClientConfig::load(path).unwrap_or_else(|error| {
             eprintln!(
                 "warning: failed to load gateway config from {}: {error}; using defaults",
                 path.display()
             );
-            gateway::config::Config::default()
+            gui::load::GatewayClientConfig::default()
         }),
-        None => gateway::config::Config::default(),
+        None => gui::load::GatewayClientConfig::default(),
     }
 }

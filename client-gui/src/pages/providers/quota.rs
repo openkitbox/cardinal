@@ -20,9 +20,9 @@ use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::Button;
 use jiff::{SignedDuration, Timestamp};
 
-use gateway::http_client::{OpenaiResetCredit, OpenaiResetDetails};
-use gateway::quota::{CodexResetSummary, KeyQuota, QuotaWindow};
-use gateway::store::{BalanceHistoryPoint, QuotaHistoryPoint};
+use crate::gateway_client::{OpenaiResetCredit, OpenaiResetDetails};
+use cardinal_api::quota::{CodexResetSummary, KeyQuota, QuotaWindow};
+use cardinal_api::store::{BalanceHistoryPoint, QuotaHistoryPoint};
 
 use super::balance::BalanceView;
 use super::trend;
@@ -117,7 +117,7 @@ pub(super) struct KeyQuotaView {
 }
 
 pub(crate) type CodexResetSummaryView = CodexResetSummary;
-type CodexResetView = gateway::quota::CodexResetDisplay;
+type CodexResetView = cardinal_api::quota::CodexResetDisplay;
 
 impl KeyQuotaView {
     /// Build the view from a reading plus the gateway's recorded samples for

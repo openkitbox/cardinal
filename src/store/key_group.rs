@@ -11,16 +11,8 @@ use sqlx::PgPool;
 /// sync with this value.
 const MAX_NAME_CHARS: usize = 32;
 
+pub use cardinal_api::store::KeyGroupView;
 /// One group with its member key ids (ascending). An empty group has no ids.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct KeyGroupView {
-    pub id: i64,
-    pub name: String,
-    pub key_ids: Vec<i64>,
-}
-
-/// Why a group write failed. The admin layer maps the first two to 400/409,
-/// so they stay distinguishable from storage failures.
 #[derive(Debug, thiserror::Error)]
 pub enum KeyGroupError {
     #[error("invalid group name: {0}")]

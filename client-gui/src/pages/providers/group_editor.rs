@@ -14,8 +14,8 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme, Disableable};
 
-use gateway::http_client::{ClientError, GatewayHttpClient};
-use gateway::store::KeyGroupView;
+use crate::gateway_client::{ClientError, GatewayHttpClient};
+use cardinal_api::store::KeyGroupView;
 
 use super::cards::{editor_field, inline_error};
 use super::groups::{GroupFilter, counts};

@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use gateway::store::{TrendRow, TrendSplit};
+use cardinal_api::store::{TrendRow, TrendSplit};
 use gpui::{
     App, Bounds, Context, Corners, ElementId, Hsla, InteractiveElement, IntoElement, ParentElement,
     Pixels, Point, ShapedLine, SharedString, StatefulInteractiveElement, Styled, TextAlign,
@@ -356,7 +356,7 @@ fn prepare(
 
 /// The window's full bucket grid in local wall clock (the SQL shifts its
 /// labels by the same offset, so rows land by label): hourly for a sub-day
-/// window ([`gateway::store::hourly_buckets`]), else local calendar days from
+/// window ([`cardinal_api::store::hourly_buckets`]), else local calendar days from
 /// the start's date to the date of the window's last instant (`until` is
 /// exclusive). Local midnight/hour boundaries are 0 mod 86400/3600 in the
 /// shifted clock, so plain epoch-stepping produces aligned labels.
@@ -370,7 +370,7 @@ fn bucket_grid(range: ResolvedRange) -> Vec<String> {
                 .to_string()
         })
     };
-    if gateway::store::hourly_buckets(range.since, range.until) {
+    if cardinal_api::store::hourly_buckets(range.since, range.until) {
         let start = shift(range.since) / 3600 * 3600;
         let end = (shift(range.until) - 1).max(start) / 3600 * 3600;
         return (start..=end)

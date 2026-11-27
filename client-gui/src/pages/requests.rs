@@ -19,10 +19,10 @@ use gpui_kit::component::pagination::Pagination;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable};
 
-use gateway::activity::PersistedRequest;
-use gateway::body_log::CapturedBodies;
-use gateway::relay::trace::{DispatchTrace, SkipReason};
-use gateway::store::{GatewayKeyRow, OWNER_LOGIN, RequestFilter, RequestRow, RequestStatus};
+use cardinal_api::activity::PersistedRequest;
+use cardinal_api::store::{GatewayKeyRow, OWNER_LOGIN, RequestFilter, RequestRow, RequestStatus};
+use cardinal_api::trace::{DispatchTrace, SkipReason};
+use cardinal_api::wire::CapturedBodies;
 
 use crate::activity::{
     LedgerReloadAction, LedgerReloadEvent, LedgerReloadState, LedgerRevisionChange,
@@ -100,7 +100,7 @@ fn key_options(keys: &[GatewayKeyRow]) -> Vec<KeyChoice> {
         .collect()
 }
 
-fn project_request(row: gateway::activity::PersistedRequest, id: i64) -> RequestRow {
+fn project_request(row: cardinal_api::activity::PersistedRequest, id: i64) -> RequestRow {
     RequestRow {
         id,
         ts: jiff::Timestamp::now(),
@@ -467,7 +467,7 @@ impl RequestsPage {
 
     /// Keep only real users as 用户 options; the built-in `owner` has no
     /// per-user request rows to select.
-    fn apply_users(&mut self, users: &[gateway::store::UserRow]) {
+    fn apply_users(&mut self, users: &[cardinal_api::store::UserRow]) {
         self.user_options = users
             .iter()
             .filter(|user| user.login != OWNER_LOGIN)
@@ -639,7 +639,7 @@ impl RequestsPage {
     /// request is involved; the batch is projected once, in its display order.
     fn merge_persisted_rows(
         &mut self,
-        rows: Vec<gateway::activity::PersistedRequest>,
+        rows: Vec<cardinal_api::activity::PersistedRequest>,
         cx: &mut Context<Self>,
     ) {
         let filter = self.current_filter();
@@ -1981,7 +1981,7 @@ fn charged_cell(row: &RequestRow) -> gpui::Stateful<Div> {
     let Some((charged, rate_bp)) = billed_charge(row) else {
         return flex_col("—", true).id(("charged-none", row.id as u64));
     };
-    let tip = format!("倍率 {}", gateway::billing::format_rate(rate_bp));
+    let tip = format!("倍率 {}", cardinal_api::billing::format_rate(rate_bp));
     flex_col(usd_microus(charged), true)
         .id(("charged-tip", row.id as u64))
         .tooltip(move |_, cx| {

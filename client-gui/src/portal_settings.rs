@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use gateway::http_client::ClientError;
+use crate::gateway_client::ClientError;
 use serde::{Deserialize, Serialize};
 
 /// Fixed mask used by the Gateway for an already-configured secret.

@@ -47,19 +47,19 @@ use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::component::{Disableable, Icon, Sizable, WindowExt};
 
-use gateway::admin_ops::Bootstrap;
-use gateway::antigravity::ClientKind;
-use gateway::http_client::{
+use crate::gateway_client::{
     AntigravityImportRequest, ClientError, CursorLoginRequest, CursorLoginStart, CursorLoginStatus,
     GatewayHttpClient, KeyUpdate, OpenaiLoginRequest, OpenaiLoginStart, OpenaiLoginStatus,
     OpenaiResetOutcome, OpencodeLoginRequest, OpencodeLoginStart, OpencodeLoginStatus,
     WorkbuddyLoginRequest, WorkbuddyLoginStart, WorkbuddyLoginStatus,
 };
+use cardinal_api::admin::Bootstrap;
+use cardinal_api::catalog::ClientKind;
 
-use gateway::probe::ProbeModel;
-use gateway::quota::KeyQuota;
-use gateway::store::{KeyGroupView, ProviderInput, ProviderKeyView, ProviderRow, RestRow};
-use gateway::upstream::Dns;
+use cardinal_api::catalog::Dns;
+use cardinal_api::catalog::ProbeModel;
+use cardinal_api::quota::KeyQuota;
+use cardinal_api::store::{KeyGroupView, ProviderInput, ProviderKeyView, ProviderRow, RestRow};
 use jiff::Timestamp;
 
 use cards::{CardDrag, ProviderPickerItem, provider_picker_items, provider_picker_selection};
@@ -141,7 +141,8 @@ impl ProvidersData {
             .collect();
         // Daily probe samples per key, for the cards' trend charts (absent on an
         // older gateway — the charts then show the current point alone).
-        let mut histories: HashMap<i64, Vec<gateway::store::QuotaHistoryPoint>> = HashMap::new();
+        let mut histories: HashMap<i64, Vec<cardinal_api::store::QuotaHistoryPoint>> =
+            HashMap::new();
         for point in &document.quota_history {
             histories
                 .entry(point.key_id)
@@ -150,7 +151,7 @@ impl ProvidersData {
         }
         // The current balance segment per key (opener first), for the cards'
         // depletion charts.
-        let mut balance_histories: HashMap<i64, Vec<gateway::store::BalanceHistoryPoint>> =
+        let mut balance_histories: HashMap<i64, Vec<cardinal_api::store::BalanceHistoryPoint>> =
             HashMap::new();
         for point in &document.balance_history {
             balance_histories
@@ -1475,7 +1476,7 @@ impl ProvidersPage {
     fn write<F, Fut>(&mut self, cx: &mut Context<Self>, f: F)
     where
         F: FnOnce(GatewayHttpClient) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Result<(), gateway::http_client::ClientError>>
+        Fut: std::future::Future<Output = Result<(), crate::gateway_client::ClientError>>
             + Send
             + 'static,
     {
@@ -3768,7 +3769,7 @@ async fn cleanup_new_resources(
         // this a conflict and keeps the provider instead of orphaning it.
         match admin.delete_provider_if_empty(provider_id).await {
             Ok(()) => {}
-            Err(gateway::http_client::ClientError::Http { status, .. })
+            Err(crate::gateway_client::ClientError::Http { status, .. })
                 if status.as_u16() == 404 => {}
             Err(error) => provider_error = Some(error.to_string()),
         }
@@ -3788,14 +3789,14 @@ async fn cleanup_new_resources(
 
 fn import_error(
     reason: &str,
-    error: gateway::http_client::ClientError,
+    error: crate::gateway_client::ClientError,
     cleanup_error: Option<String>,
-) -> gateway::http_client::ClientError {
+) -> crate::gateway_client::ClientError {
     let message = match cleanup_error {
         Some(cleanup_error) => format!("{reason}：{error}；{cleanup_error}"),
         None => format!("{reason}：{error}"),
     };
-    gateway::http_client::ClientError::Decode(message)
+    crate::gateway_client::ClientError::Decode(message)
 }
 
 /// Per-account failure text: well-known gateway errors in Chinese, anything
@@ -3820,7 +3821,7 @@ async fn import_kiro_accounts(
     jobs: Vec<(String, kiro_import::ImportItem)>,
     options: ImportOptions,
     progress: tokio::sync::mpsc::UnboundedSender<()>,
-) -> Result<ImportOutcome, gateway::http_client::ClientError> {
+) -> Result<ImportOutcome, crate::gateway_client::ClientError> {
     let ImportOptions {
         group_ids,
         max_concurrency,

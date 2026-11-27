@@ -1,27 +1,5 @@
-use crate::protocol::ProtocolId;
-use jiff::Timestamp;
-use sqlx::PgPool;
+pub use cardinal_api::store::{RequestFilter, RequestRow, RequestStatus};
 
-/// The ledger time and dispatch request id of one request row — the anchor
-/// for locating its captured bodies in the hourly payload files
-/// (`body_log::BodyLog::get_near` keys captures by `req_<uuid>`, not row id:
-/// the ledger writer batches inserts, so the row id is unknown at capture
-/// time).
-pub async fn request_row_anchor(
-    pool: &PgPool,
-    id: i64,
-) -> anyhow::Result<Option<(Timestamp, Option<String>)>> {
-    let row: Option<(jiff_sqlx::Timestamp, Option<String>)> =
-        sqlx::query_as("SELECT ts, request_id FROM gateway_requests WHERE id = $1")
-            .bind(id)
-            .fetch_optional(pool)
-            .await?;
-    Ok(row.map(|(ts, request_id)| (ts.to_jiff(), request_id)))
-}
-
-/// In-memory record of one relay attempt — the write-side shape of a
-/// `gateway_requests` row (owned here so the relay module holds no SQL).
-#[derive(Clone, Debug)]
 pub struct AttemptLog {
     pub protocol: ProtocolId,
     /// The client-facing protocol (None: not recorded — pre-0018 rows keep
@@ -83,6 +61,29 @@ pub struct AttemptLog {
 /// returned ids follow `attempts`. The column order appears three times (the
 /// INSERT target, the SELECT list and the UNNEST alias) and the bind order must
 /// match it: a positional `UNNEST` misaligns silently when they disagree.
+use crate::protocol::ProtocolId;
+use jiff::Timestamp;
+use sqlx::PgPool;
+
+/// The ledger time and dispatch request id of one request row — the anchor
+/// for locating its captured bodies in the hourly payload files
+/// (`body_log::BodyLog::get_near` keys captures by `req_<uuid>`, not row id:
+/// the ledger writer batches inserts, so the row id is unknown at capture
+/// time).
+pub async fn request_row_anchor(
+    pool: &PgPool,
+    id: i64,
+) -> anyhow::Result<Option<(Timestamp, Option<String>)>> {
+    let row: Option<(jiff_sqlx::Timestamp, Option<String>)> =
+        sqlx::query_as("SELECT ts, request_id FROM gateway_requests WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|(ts, request_id)| (ts.to_jiff(), request_id)))
+}
+
+/// In-memory record of one relay attempt — the write-side shape of a
+/// `gateway_requests` row (owned here so the relay module holds no SQL).
 const REQUEST_LOG_INSERT_SQL: &str = "
 INSERT INTO gateway_requests (protocol, client_protocol, effort, alias, provider_id, provider_key_id,
         model, served_model, status, input_tokens, output_tokens, cached_input_tokens,
@@ -246,96 +247,6 @@ fn column<'a, T>(attempts: &'a [AttemptLog], map: impl Fn(&'a AttemptLog) -> T) 
 }
 
 /// One `gateway_requests` row (the request log).
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
-pub struct RequestRow {
-    pub id: i64,
-    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
-    pub ts: Timestamp,
-    pub protocol: String,
-    /// The client-facing protocol (None: rows predating migration 0018).
-    pub client_protocol: Option<String>,
-    /// The reasoning effort the client asked for (None = none named / pre-0019).
-    pub effort: Option<String>,
-    pub alias: Option<String>,
-    pub provider_id: Option<i64>,
-    pub provider_key_id: Option<i64>,
-    pub model: Option<String>,
-    pub served_model: Option<String>,
-    pub status: i32,
-    pub input_tokens: Option<i64>,
-    pub output_tokens: Option<i64>,
-    pub cached_input_tokens: Option<i64>,
-    pub cache_creation_input_tokens: Option<i64>,
-    pub total_ms: Option<i32>,
-    /// Time to first content, ms (0017; NULL = non-streaming / no content).
-    pub ttft_ms: Option<i64>,
-    pub cost_usd: Option<f64>,
-    pub error: Option<String>,
-    /// Who called (the gateway key label; None = in-process caller or a row
-    /// from before loopback access was closed).
-    pub caller_key: Option<String>,
-    /// Which client the request's User-Agent named (None = no User-Agent or an
-    /// in-process call; rows predating 0014).
-    pub agent: Option<String>,
-    /// The dispatch request id (`req_<uuid>`), correlating the row with its
-    /// routing trace (0021; None for earlier rows).
-    pub request_id: Option<String>,
-    /// The serving account's label (LEFT JOIN on provider_key_id; None when the
-    /// request had no key — e.g. a pre-candidate failure — or the key is gone).
-    pub key_label: Option<String>,
-    /// The user owning the caller's gateway key (0013; None = in-process call
-    /// or an unattributed historical row).
-    pub user_id: Option<i64>,
-    /// That user's login (LEFT JOIN on user_id; None when `user_id` is None).
-    pub login: Option<String>,
-    /// The caller's gateway key id (0013; None as for `user_id`).
-    pub gateway_key_id: Option<i64>,
-    /// Amount debited for this attempt, micro-USD (0014; None = not charged).
-    pub charged_microus: Option<i64>,
-    /// The caller's effective rate at request time, basis points (0014; None
-    /// = in-process call or a row predating billing).
-    pub rate_bp: Option<i64>,
-}
-
-/// Which request statuses a listing admits. `Ok` is exactly 2xx; `Error` is
-/// its complement (including nonstandard statuses outside 100..599). `All`
-/// imposes no status restriction.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RequestStatus {
-    #[default]
-    All,
-    Ok,
-    Error,
-}
-
-impl RequestStatus {
-    /// The status arm the listing SQL matches (never caller-supplied text).
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::Ok => "ok",
-            Self::Error => "error",
-        }
-    }
-}
-
-/// Optional predicates for [`list_recent_requests`]. Every `None` field and
-/// [`RequestStatus::All`] means "no restriction"; the zero value is the
-/// unfiltered listing. `since` is inclusive, `until` exclusive.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RequestFilter {
-    pub since: Option<Timestamp>,
-    pub until: Option<Timestamp>,
-    pub user_id: Option<i64>,
-    pub key_id: Option<i64>,
-    pub status: RequestStatus,
-}
-
-/// The most recent requests, newest first. `before_id` paginates: only rows
-/// with `id < before_id` are returned (id order == time order), None = first
-/// page. A page smaller than `limit` means there is no older data. `filter`
-/// narrows the listing on top of the cursor; it never changes the id ordering.
 pub async fn list_recent_requests(
     pool: &PgPool,
     limit: i64,

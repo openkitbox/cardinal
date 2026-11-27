@@ -14,7 +14,7 @@ use gpui::{
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::Button;
 
-use gateway::store::KeyGroupView;
+use cardinal_api::store::KeyGroupView;
 
 use super::ProvidersPage;
 use super::chip::selectable_chip;

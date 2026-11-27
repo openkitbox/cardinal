@@ -19,8 +19,8 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme, Disableable as _, WindowExt as _};
 
-use gateway::http_client::{UserGroupCreate, UserGroupUpdate};
-use gateway::store::GroupRow;
+use crate::gateway_client::{UserGroupCreate, UserGroupUpdate};
+use cardinal_api::store::GroupRow;
 
 use crate::pages::{
     LoadState, card, editor_row, empty_card, error_card, field_label, icon_button, inline_error,
@@ -181,7 +181,7 @@ impl UserGroupsView {
             cx.notify();
             return None;
         }
-        let Some(rate_bp) = gateway::billing::parse_rate(&rate_text) else {
+        let Some(rate_bp) = cardinal_api::billing::parse_rate(&rate_text) else {
             editor.error = Some(rate_error(&rate_text));
             cx.notify();
             return None;
@@ -511,7 +511,7 @@ fn group_table(groups: &[GroupRow], cx: &mut Context<UserGroupsView>) -> Div {
                     gpui::div()
                         .w(px(72.))
                         .text_color(cx.theme().muted_foreground)
-                        .child(gateway::billing::format_rate(group.rate_bp)),
+                        .child(cardinal_api::billing::format_rate(group.rate_bp)),
                 )
                 .child(
                     gpui::div()
@@ -556,7 +556,7 @@ impl Render for UserGroupsView {
 
 /// A rate as the editor text: `format_rate` without the `×`.
 pub(crate) fn rate_text(rate_bp: i64) -> String {
-    let mut text = gateway::billing::format_rate(rate_bp);
+    let mut text = cardinal_api::billing::format_rate(rate_bp);
     text.pop();
     text
 }
@@ -574,7 +574,7 @@ pub(crate) fn rate_error(text: &str) -> String {
     if over_cap {
         format!(
             "倍率不能超过 {}（上限 100×）",
-            gateway::billing::format_rate(gateway::billing::MAX_RATE_BP)
+            cardinal_api::billing::format_rate(cardinal_api::billing::MAX_RATE_BP)
         )
     } else {
         "倍率须为非负小数，最多 4 位小数，如 1 或 1.25（上限 100×）".to_string()

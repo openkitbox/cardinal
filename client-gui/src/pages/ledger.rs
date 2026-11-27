@@ -21,8 +21,8 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme, Disableable as _, WindowExt as _};
 
-use gateway::http_client::ReconcileReport;
-use gateway::store::{CreditKind, EntryRow, GatewayKeyRow, UserRow};
+use crate::gateway_client::ReconcileReport;
+use cardinal_api::store::{CreditKind, EntryRow, GatewayKeyRow, UserRow};
 
 use crate::fmt::{usd_exact, usd_microus};
 use crate::pages::{
@@ -239,7 +239,7 @@ impl LedgerPanel {
         let kind = form.kind;
         let amount_text = form.amount.read(cx).value().trim().to_string();
         let note = form.note.read(cx).value().trim().to_string();
-        let delta = match gateway::billing::credit_amount(kind, &amount_text, &note) {
+        let delta = match cardinal_api::billing::credit_amount(kind, &amount_text, &note) {
             Ok(delta) => delta,
             Err(reason) => {
                 form.error = Some(credit_error_text(reason).to_string());
@@ -584,7 +584,10 @@ impl LedgerPanel {
             detail = detail.child(format!("金额 {}", usd_exact(cost)));
         }
         if let Some(rate_bp) = entry.rate_bp {
-            detail = detail.child(format!("倍率 {}", gateway::billing::format_rate(rate_bp)));
+            detail = detail.child(format!(
+                "倍率 {}",
+                cardinal_api::billing::format_rate(rate_bp)
+            ));
         }
         if !entry.note.is_empty() {
             detail = detail.child(entry.note.clone());

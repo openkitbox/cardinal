@@ -19,8 +19,8 @@ use crate::translation;
 use crate::upstream::transport::{self, StreamReader};
 
 use super::dispatcher::SlotGuard;
+use super::payload::{PAYLOAD_TARGET, truncate_payload};
 use super::prompt_cache::{self, PendingRead};
-use super::{PAYLOAD_TARGET, truncate_payload};
 
 /// Client-facing stream: the pump's frame channel, nothing more.
 ///

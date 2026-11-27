@@ -38,17 +38,22 @@ path = "src/bin/screenshots.rs"
 required-features = ["screenshot-test"]
 
 [dependencies]
-gateway = { path = "..", package = "cardinal" }
+cardinal-api = { path = "../cardinal-api", default-features = false }
 gpui = { package = "gpui-pre", version = "0.3" }
 gpui-kit = "0.11"
 image = { version = "0.25", optional = true }
 dirs = "7"
 tracing = "0.1"
-tokio = { version = "1", features = ["macros", "sync", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "sync", "rt-multi-thread", "time"] }
 clap = { version = "4", features = ["derive"] }
 serde_json = "1"
+# The GUI owns the HTTP client: SSE decoding, error derive, and the stream's
+# byte type are the only client-side deps beyond the shared wire contracts.
+bytes = "1"
+futures-util = "0.3"
+thiserror = "2"
 # Portal settings/providers admin calls (DB-backed card on the settings page).
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "query", "stream"] }
 jiff = { version = "1.0.1", features = ["serde", "tz-system"] }
 uuid = { version = "1", features = ["v4"] }
 # GUI config access: `serde`/`toml` for the `[gui]` section, `toml_edit` for the
@@ -56,9 +61,6 @@ uuid = { version = "1", features = ["v4"] }
 serde = { version = "1", features = ["derive"] }
 toml = "1.1"
 toml_edit = "0.25"
-
-[dev-dependencies]
-gateway = { path = "..", package = "cardinal", features = ["test-support"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

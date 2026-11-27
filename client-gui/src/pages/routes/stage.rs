@@ -19,7 +19,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable};
 
-use gateway::store::{ActiveWindow, ModelSuccessRow, RestRow, RouteRow, RouteStrategy};
+use cardinal_api::store::{ActiveWindow, ModelSuccessRow, RestRow, RouteRow, RouteStrategy};
 
 use super::{RouteAccount, RoutesData, RoutesPage, stats};
 use crate::activity::{client_hue, named_client};
@@ -674,8 +674,8 @@ impl RoutesPage {
                                         .iter()
                                         .map(|rule| {
                                             let effect = match rule.effect {
-                                                gateway::store::RuleEffect::Allow => "允许",
-                                                gateway::store::RuleEffect::Deny => "关闭",
+                                                cardinal_api::store::RuleEffect::Allow => "允许",
+                                                cardinal_api::store::RuleEffect::Deny => "关闭",
                                             };
                                             format!("{effect} {}", describe_window(&rule.window))
                                         })

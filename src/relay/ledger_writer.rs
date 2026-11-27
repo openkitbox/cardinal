@@ -338,7 +338,7 @@ async fn flush(
             PersistedNotification::Batch => {
                 let requests = buffer
                     .iter()
-                    .map(crate::activity::PersistedRequest::from_attempt)
+                    .map(crate::activity::persisted_request_from_attempt)
                     .collect::<Vec<_>>();
                 activity.persisted_batch(requests);
             }

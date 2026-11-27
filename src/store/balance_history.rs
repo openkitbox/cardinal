@@ -1,3 +1,4 @@
+pub use cardinal_api::store::BalanceHistoryPoint;
 use jiff::Timestamp;
 use jiff_sqlx::ToSqlx;
 use sqlx::PgPool;
@@ -5,18 +6,6 @@ use sqlx::PgPool;
 use crate::quota;
 use crate::quota::Balance;
 use crate::quota::BalanceStep;
-
-/// One recorded prepaid balance reading, as the GUI's balance chart reads it.
-/// `opens_segment` marks a segment base (first record or a top-up); `topup`
-/// is the observed increase, a lower bound when spend shared the interval.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct BalanceHistoryPoint {
-    pub key_id: i64,
-    pub amount: f64,
-    pub opens_segment: bool,
-    pub topup: Option<f64>,
-    pub probed_at: Timestamp,
-}
 
 /// Record one balance reading taken from the vendor at `probed_at` if it
 /// differs from the key's latest recorded amount (an unchanged reading

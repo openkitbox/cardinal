@@ -7,7 +7,7 @@
 //! operation is an HTTP call against the loopback admin surface, authorized
 //! with `Authorization: Bearer <gateway_key>` (the same credential the
 //! `admin_auth` hoop expects). Method names follow the pre-split in-process
-//! facade (what remains of it lives in [`crate::admin_ops`]) so the GUI's
+//! facade (what remains of it lives in [`cardinal_api::admin`]) so the GUI's
 //! call sites read unchanged.
 //!
 //! Error contract: transport failures and non-2xx answers both surface as
@@ -30,21 +30,22 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::StreamExt as _;
+use futures_util::StreamExt as _;
 use jiff::{SignedDuration, Timestamp};
 
-use crate::activity::{ActivityEvent, ActivityReceiver};
-use crate::admin_ops::{ConcurrencyView, KeyQuotaRow, KeyQuotaSnapshotRow, KeyView};
-use crate::antigravity::ClientKind;
-use crate::body_log::CapturedBodies;
-use crate::kiro::KiroOAuth;
-use crate::probe::ProbeModel;
-use crate::relay::DispatchTrace;
-use crate::store::{
+use cardinal_api::activity::ActivityEvent;
+use cardinal_api::admin::{ConcurrencyView, KeyQuotaRow, KeyQuotaSnapshotRow, KeyView};
+use cardinal_api::catalog::{ClientKind, ProbeModel};
+use cardinal_api::store::{
     EntryRow, GatewayKeyRow, GroupRow, ModelSuccessRow, ProviderInput, ProviderRow, RequestFilter,
     RequestRow, RequestStatus, RestRow, RouteEntry, RouteRow, RouteStrategy, TrendRow, TrendSplit,
     UsageWindow, UserRow,
 };
+use cardinal_api::trace::DispatchTrace;
+use cardinal_api::wire::{CapturedBodies, KiroOAuth};
+
+/// GUI-local receiver of live activity events from this client's SSE pump.
+pub type ActivityReceiver = tokio::sync::mpsc::Receiver<ActivityEvent>;
 
 /// What the GUI shows when the gateway is not running (spec §8 decision 1).
 /// Single definition shared by the runtime's status plumbing and the admin
@@ -276,7 +277,7 @@ pub struct Credited {
 /// The answer of `GET /api/users/{id}/reconcile`. Defined next to the numbers
 /// it wraps so the handler can serialize it without the server reaching into
 /// the client module; re-exported here because it is also what the GUI reads.
-pub use crate::store::ReconcileReport;
+pub use cardinal_api::store::ReconcileReport;
 
 /// The body of `POST /api/providers/{id}/opencode-login`: the OpenCode account
 /// to start logging in. `key_id` re-authenticates an existing account instead
@@ -626,10 +627,10 @@ impl GatewayHttpClient {
     }
 
     /// Every provider's key at once, credential-free (the shared
-    /// [`crate::store::ProviderKeyView`] shape). One query server-side — the
+    /// [`cardinal_api::store::ProviderKeyView`] shape). One query server-side — the
     /// per-provider fan-out this replaces cost 1 + N requests. The plaintext
     /// credential is NOT here: it stays behind [`Self::reveal_key`].
-    pub async fn bootstrap(&self) -> Result<crate::admin_ops::Bootstrap, ClientError> {
+    pub async fn bootstrap(&self) -> Result<cardinal_api::admin::Bootstrap, ClientError> {
         json(self.get("/api/bootstrap")).await
     }
 
@@ -637,7 +638,7 @@ impl GatewayHttpClient {
     pub async fn provider_keys(
         &self,
         provider_id: i64,
-    ) -> Result<Vec<crate::store::ProviderKeyView>, ClientError> {
+    ) -> Result<Vec<cardinal_api::store::ProviderKeyView>, ClientError> {
         json(self.get(&format!("/api/providers/{provider_id}/keys"))).await
     }
 
@@ -1641,7 +1642,7 @@ impl GatewayHttpClient {
                             return;
                         }
                         failures = 0;
-                        futures::pin_mut!(stream);
+                        futures_util::pin_mut!(stream);
                         while let Some(event) = stream.next().await {
                             match event {
                                 Ok(event) => {
@@ -1678,7 +1679,7 @@ impl GatewayHttpClient {
     async fn activity_events(
         &self,
     ) -> Result<
-        impl futures::Stream<Item = Result<ActivityEvent, ClientError>> + Send + 'static,
+        impl futures_util::Stream<Item = Result<ActivityEvent, ClientError>> + Send + 'static,
         ClientError,
     > {
         // `stream`, not `http`: no total timeout on the never-ending response.
@@ -1690,7 +1691,7 @@ impl GatewayHttpClient {
         // complete several events; the backlog feeds them out one per poll.
         type State = (
             std::pin::Pin<
-                Box<dyn futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>,
+                Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>,
             >,
             SseDecoder,
             std::collections::VecDeque<Result<ActivityEvent, ClientError>>,
@@ -1700,7 +1701,7 @@ impl GatewayHttpClient {
             SseDecoder::new(),
             std::collections::VecDeque::new(),
         );
-        Ok(futures::stream::unfold(
+        Ok(futures_util::stream::unfold(
             state,
             |(mut bytes, mut decoder, mut ready)| async move {
                 loop {

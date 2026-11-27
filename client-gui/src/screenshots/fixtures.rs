@@ -5,9 +5,9 @@
 
 use std::{collections::HashMap, path::PathBuf};
 
-use gateway::{
+use cardinal_api::{
     activity::ActivityEvent,
-    admin_ops::{Bootstrap, KeyQuotaRow},
+    admin::{Bootstrap, KeyQuotaRow},
     store::{GroupRow, RequestRow, TrendRow, UsageWindow, UserRow},
 };
 use jiff::{SignedDuration, Timestamp};

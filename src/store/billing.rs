@@ -24,128 +24,12 @@ macro_rules! entry_columns {
     };
 }
 
+pub use cardinal_api::store::{
+    Charge, CreditKind, EntryRow, KeyReconciliation, Overflowed, ReconcileReport, Reconciliation,
+    SettleReport,
+};
+
 /// One debit to settle: the amount a request costs its user.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Charge {
-    pub user_id: i64,
-    /// The dispatch request id; the idempotency key of the charge.
-    pub request_id: String,
-    /// Amount to debit, positive micro-USD (stored negated).
-    pub amount_microus: i64,
-    /// Provider cost snapshot, micro-USD (None when it could not be converted).
-    pub cost_microus: Option<i64>,
-    /// The caller's effective rate at request time, basis points (`None`
-    /// when the row did not record one; stored as NULL).
-    pub rate_bp: Option<i64>,
-    /// The gateway key the request used (`None` when the row did not record
-    /// one); its `spent_microus` grows with the charge.
-    pub gateway_key_id: Option<i64>,
-}
-
-/// What one [`settle_charges`] call did.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct SettleReport {
-    /// Charges written (and debited).
-    pub settled: usize,
-    /// Charges whose request id was already charged; skipped, no debit.
-    pub duplicates: usize,
-    /// Distinct user ids that no longer exist; their charges were skipped
-    /// (retrying cannot succeed, so the caller drops them).
-    pub unknown_users: Vec<i64>,
-    /// Number of charges skipped because their user no longer exists.
-    pub unknown_charges: usize,
-    /// Charges skipped because negating the amount or applying it to the
-    /// balance would overflow `i64` (retrying cannot succeed).
-    pub overflowed: Vec<Overflowed>,
-}
-
-/// A charge [`settle_charges`] skipped on `i64` overflow.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Overflowed {
-    pub user_id: i64,
-    pub request_id: String,
-}
-
-/// The answer of `GET /api/users/{id}/reconcile`: the stored balances next
-/// to the ledger sums, the request log's charge total next to the ledger's
-/// (`uncollected_microus` is the gap), and the server's verdict on whether
-/// everything agrees.
-///
-/// It lives next to [`Reconciliation`] because both ends of the wire need it:
-/// the handler serializes it and the GUI deserializes it (re-exported as
-/// [`crate::http_client::ReconcileReport`]). Flattening the report means a
-/// field added there reaches the GUI without a second place to edit.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct ReconcileReport {
-    /// The numbers, flattened into the response object.
-    #[serde(flatten)]
-    pub report: Reconciliation,
-    /// [`Reconciliation::is_consistent`] as of the same read.
-    pub consistent: bool,
-}
-
-/// A user's stored balance next to the sum of their ledger entries, the same
-/// check for each of their keys, and the request log's total charge next to
-/// the ledger's; each pair must be equal, and the two totals must agree.
-///
-/// The pairs are written by one transaction ([`settle_charges`]) and therefore
-/// agree by construction; [`Self::uncollected_microus`] is the check that can
-/// actually disagree, because it compares the money the request log says was
-/// owed (`gateway_requests.charged_microus`, written at dispatch) with the
-/// money the ledger took.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Reconciliation {
-    pub balance_microus: i64,
-    pub entries_sum_microus: i64,
-    /// The total the request log says this user should have been charged,
-    /// micro-USD, over settled requests only (positive).
-    pub requests_sum_microus: i64,
-    /// `requests_sum_microus - charged_total`: positive means the ledger did
-    /// not take charges the request log recorded — lost revenue, or money
-    /// still waiting in the writer's retry queue after a failed settlement;
-    /// negative means the ledger charged more than the request rows account
-    /// for.
-    pub uncollected_microus: i64,
-    /// One row per key the user owns, by key id.
-    pub keys: Vec<KeyReconciliation>,
-}
-
-impl Reconciliation {
-    /// Whether every pair the ledger promises agrees: the stored balance with
-    /// its entries, each key's spend with its charge entries, and the charged
-    /// total with the request log. A non-zero [`Self::uncollected_microus`] is
-    /// real money and makes the user inconsistent even when the local pairs
-    /// match.
-    #[must_use]
-    pub fn is_consistent(&self) -> bool {
-        let keys_agree = self
-            .keys
-            .iter()
-            .all(|key| key.spent_microus == key.entries_sum_microus);
-        self.balance_microus == self.entries_sum_microus
-            && keys_agree
-            && self.uncollected_microus == 0
-    }
-}
-
-/// A key's stored spend next to the negated sum of its charge entries.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, sqlx::FromRow,
-)]
-pub struct KeyReconciliation {
-    pub key_id: i64,
-    pub spent_microus: i64,
-    pub entries_sum_microus: i64,
-}
-
-/// Settle `charges` in one transaction: lock the affected users in id order
-/// (a fixed order, so concurrent settlers cannot deadlock), insert one
-/// `charge` entry per new request id in input order, and write each changed
-/// balance back, then add each key's newly inserted charges to its
-/// `spent_microus` (one update per key, in key id order). Duplicates add
-/// nothing. Either the whole batch lands or nothing does. Charges of
-/// missing users, and charges whose arithmetic would overflow, are skipped
-/// and reported instead of failing the batch.
 pub async fn settle_charges(
     pool: &PgPool,
     charges: &[Charge],
@@ -319,46 +203,6 @@ pub async fn reconcile_user(
 }
 
 /// A manual balance change made by an operator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CreditKind {
-    /// Money paid in.
-    Topup,
-    /// A correction in either direction.
-    Adjust,
-}
-
-impl CreditKind {
-    /// The `billing_entries.kind` value.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CreditKind::Topup => "topup",
-            CreditKind::Adjust => "adjust",
-        }
-    }
-}
-
-/// One ledger entry as stored.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
-pub struct EntryRow {
-    pub id: i64,
-    pub user_id: i64,
-    pub kind: String,
-    /// Signed: charges are negative, top-ups positive.
-    pub amount_microus: i64,
-    pub balance_after_microus: i64,
-    pub request_id: Option<String>,
-    pub cost_microus: Option<i64>,
-    pub rate_bp: Option<i64>,
-    /// The key a charge was made through; `None` on other kinds.
-    pub gateway_key_id: Option<i64>,
-    pub note: String,
-    pub operator: Option<String>,
-    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
-    pub created_at: Timestamp,
-}
-
-/// Why a [`credit`] could not be written.
 #[derive(Debug, thiserror::Error)]
 pub enum CreditError {
     #[error("the new balance would overflow")]

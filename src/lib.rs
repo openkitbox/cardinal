@@ -34,7 +34,6 @@ pub mod cursor;
 pub mod db;
 pub mod exposure;
 pub mod gateway;
-pub mod http_client;
 pub mod key_terms;
 pub mod kiro;
 pub mod metering;

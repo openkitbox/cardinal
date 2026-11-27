@@ -2533,7 +2533,7 @@ async fn list_keys(request: &mut Request, depot: &mut Depot, response: &mut Resp
                     let inflight = row
                         .max_concurrency
                         .map(|_| live.get(&(row.id as u64)).copied().unwrap_or(0) as i32);
-                    store::ProviderKeyView::new(row, inflight)
+                    store::provider_key_view(row, inflight)
                 })
                 .collect();
             json_response(response, &views)

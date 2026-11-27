@@ -1,5 +1,5 @@
 [workspace]
-members = ["client-gui"]
+members = ["cardinal-api", "client-gui"]
 resolver = "3"
 
 [package]
@@ -24,6 +24,7 @@ test-support = []
 
 [dependencies]
 anyhow = "1"
+cardinal-api = { path = "cardinal-api" }
 argon2 = "0.6"
 async-stream = "0.3"
 base64 = "0.23"

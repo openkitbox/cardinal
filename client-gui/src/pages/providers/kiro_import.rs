@@ -4,7 +4,7 @@
 //! credential object or `{profileArn, credentials: {...}}`), the IDE export
 //! `{accounts: [{profileArn, credentials: {...}}]}`, or one flat credential
 //! object. The gateway owns the credential format
-//! (`gateway::kiro::parse_import_credentials`); this module only validates for
+//! (`cardinal_api::wire::parse_import_credentials`); this module only validates for
 //! the preview and keeps every account's original JSON element, which is what
 //! the form sends. The rules mirror the server's: a missing `expiresAt` means
 //! 0 (refresh before first use), a missing `region` is us-east-1, and
@@ -13,7 +13,7 @@
 
 use std::fmt;
 
-use gateway::kiro::valid_region;
+use cardinal_api::wire::valid_region;
 use jiff::Timestamp;
 use serde_json::Map;
 use serde_json::Value;

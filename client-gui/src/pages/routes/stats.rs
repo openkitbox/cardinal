@@ -4,7 +4,7 @@
 
 use jiff::Timestamp;
 
-use gateway::store::{RequestRow, RouteEntry, RouteRow};
+use cardinal_api::store::{RequestRow, RouteEntry, RouteRow};
 
 /// Counts shown in the routes summary bar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

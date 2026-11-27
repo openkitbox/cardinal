@@ -18,12 +18,12 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, WindowExt};
 
-use gateway::OpenAiServiceTier;
-use gateway::admin_ops::Bootstrap;
-use gateway::http_client::GatewayHttpClient;
-use gateway::openai_tier::PUBLIC_API_ULTRAFAST_MODELS;
-use gateway::probe::ProbeModel;
-use gateway::store::{
+use crate::gateway_client::GatewayHttpClient;
+use cardinal_api::admin::Bootstrap;
+use cardinal_api::catalog::OpenAiServiceTier;
+use cardinal_api::catalog::PUBLIC_API_ULTRAFAST_MODELS;
+use cardinal_api::catalog::ProbeModel;
+use cardinal_api::store::{
     ModelSuccessRow, ProviderKeyView, ProviderRow, RequestRow, RestRow, RouteEntry, RouteRow,
     RouteStrategy,
 };
@@ -391,7 +391,7 @@ fn route_entries(drafts: &[SelectionDraft]) -> Result<Vec<RouteEntry>, String> {
             ) {
                 (true, true, None) => {
                     // Catch-all (always matches): stored as a whole-day window.
-                    gateway::store::ActiveWindow {
+                    cardinal_api::store::ActiveWindow {
                         start: "00:00".into(),
                         end: "00:00".into(),
                         days: Some(vec![1, 2, 3, 4, 5, 6, 7]),
@@ -399,14 +399,14 @@ fn route_entries(drafts: &[SelectionDraft]) -> Result<Vec<RouteEntry>, String> {
                 }
                 (true, true, days @ Some(_)) => {
                     // Days-only restriction, no time bounds: the full day.
-                    gateway::store::ActiveWindow {
+                    cardinal_api::store::ActiveWindow {
                         start: "00:00".into(),
                         end: "00:00".into(),
                         days: days.clone(),
                     }
                 }
                 (false, false, days) => {
-                    let window = gateway::store::ActiveWindow {
+                    let window = cardinal_api::store::ActiveWindow {
                         start: rule_draft.window_start.clone(),
                         end: rule_draft.window_end.clone(),
                         days: days.clone(),
@@ -424,11 +424,11 @@ fn route_entries(drafts: &[SelectionDraft]) -> Result<Vec<RouteEntry>, String> {
                 }
             };
             let effect = if rule_draft.allow {
-                gateway::store::RuleEffect::Allow
+                cardinal_api::store::RuleEffect::Allow
             } else {
-                gateway::store::RuleEffect::Deny
+                cardinal_api::store::RuleEffect::Deny
             };
-            rules.push(gateway::store::AvailabilityRule { window, effect });
+            rules.push(cardinal_api::store::AvailabilityRule { window, effect });
         }
         let label = if draft.label.is_empty() {
             None
@@ -711,7 +711,7 @@ impl RoutesPage {
                     .recent_requests(
                         RECENT_LIMIT as i64,
                         None,
-                        gateway::store::RequestFilter::default(),
+                        cardinal_api::store::RequestFilter::default(),
                     )
                     .await?;
                 let success = admin.model_success().await?;
@@ -792,7 +792,8 @@ impl RoutesPage {
                             tier_literal(entry.service_tier.unwrap_or_default()).to_owned();
                         for rule in entry.rules() {
                             let mut draft_rule = rule_draft(window, cx);
-                            draft_rule.allow = rule.effect == gateway::store::RuleEffect::Allow;
+                            draft_rule.allow =
+                                rule.effect == cardinal_api::store::RuleEffect::Allow;
                             draft_rule.window_start.update(cx, |input, cx| {
                                 input.set_value(rule.window.start.clone(), window, cx)
                             });
@@ -1329,7 +1330,7 @@ impl RoutesPage {
     fn manage_write<F, Fut>(&mut self, cx: &mut Context<Self>, label: &'static str, f: F)
     where
         F: FnOnce(GatewayHttpClient) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Result<(), gateway::http_client::ClientError>>
+        Fut: std::future::Future<Output = Result<(), crate::gateway_client::ClientError>>
             + Send
             + 'static,
     {

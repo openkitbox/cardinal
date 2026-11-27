@@ -1,3 +1,4 @@
+pub use cardinal_api::store::QuotaHistoryPoint;
 use jiff::Timestamp;
 use jiff_sqlx::ToSqlx;
 use sqlx::PgPool;
@@ -5,16 +6,6 @@ use sqlx::PgPool;
 use crate::quota::KeyQuota;
 
 // ---------- quota history (append-only probe samples for the card trend) ----------
-
-/// One recorded probe reading of one window, as the GUI's trend chart reads
-/// it. Flat rather than grouped: the chart filters by key and window name.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct QuotaHistoryPoint {
-    pub key_id: i64,
-    pub window_name: String,
-    pub used_pct: f64,
-    pub probed_at: Timestamp,
-}
 
 // ---------- quota snapshots (decorative GUI card cache, one row per key) ----------
 

@@ -26,8 +26,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use gateway::activity::ActivityReceiver;
-use gateway::http_client::{GatewayHttpClient, UNREACHABLE_MESSAGE};
+use crate::gateway_client::{ActivityReceiver, GatewayHttpClient, UNREACHABLE_MESSAGE};
 use tokio::sync::watch;
 
 use crate::portal_settings::PortalApi;
@@ -181,7 +180,7 @@ fn probe(handle: &tokio::runtime::Handle, client: GatewayHttpClient, tx: watch::
 /// Spawn the dedicated admin thread, build the single gateway client on it,
 /// and probe the gateway. Never blocks the caller on startup progress: the
 /// outcome lands in the `link` watch channel.
-pub(crate) fn spawn(config: gateway::config::Config) -> GatewayRuntime {
+pub(crate) fn spawn(config: crate::load::GatewayClientConfig) -> GatewayRuntime {
     let chat_url = if config.listen.contains("://") {
         config.listen.clone()
     } else {
@@ -309,7 +308,7 @@ impl GatewayRuntime {
     where
         T: Send + 'static,
         F: FnOnce(GatewayHttpClient) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<T, gateway::http_client::ClientError>> + Send + 'static,
+        Fut: Future<Output = Result<T, crate::gateway_client::ClientError>> + Send + 'static,
     {
         let handle = self.handle.clone();
         let client = self.client.clone();
@@ -340,7 +339,7 @@ impl GatewayRuntime {
     where
         T: Send + 'static,
         F: FnOnce(GatewayHttpClient) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<T, gateway::http_client::ClientError>> + Send + 'static,
+        Fut: Future<Output = Result<T, crate::gateway_client::ClientError>> + Send + 'static,
     {
         let handle = self.handle.clone();
         let client = self.client.clone();
@@ -370,7 +369,7 @@ impl GatewayRuntime {
     where
         T: Send + 'static,
         F: FnOnce(GatewayHttpClient) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<T, gateway::http_client::ClientError>> + Send + 'static,
+        Fut: Future<Output = Result<T, crate::gateway_client::ClientError>> + Send + 'static,
     {
         let state = Self::resolved_link(link, failure).await?;
         let (Some(handle), Some(client)) = (handle, client) else {

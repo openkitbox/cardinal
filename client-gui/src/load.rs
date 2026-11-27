@@ -1,9 +1,60 @@
-//! The GUI's own config-file access: which file is open (for the settings
-//! page's write-back) and the `[gui]` section of it. The gateway-facing
-//! `[gateway]` section is parsed by `gateway::config::Config::load` — this
-//! module is only what the GUI itself needs on top of that.
+//! The GUI's own config-file access: the `[gateway]` subset it needs to reach
+//! the relay, which file is open (for the settings page's write-back), and the
+//! `[gui]` section of it.
 
 use std::path::{Path, PathBuf};
+
+/// The GUI's view of the relay's `[gateway]` section: only the listen address
+/// and admin key it needs to talk to the admin API. Defaults mirror the
+/// gateway's own `Config::default()`, so a missing config still opens the
+/// window with an unreachable status bar instead of failing startup.
+#[derive(Debug, Clone)]
+pub struct GatewayClientConfig {
+    /// Host (and optional scheme) of the gateway's loopback admin API.
+    pub listen: String,
+    /// Seed key sent as the admin bearer token.
+    pub gateway_key: String,
+}
+
+impl Default for GatewayClientConfig {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:8787".to_string(),
+            gateway_key: "cardinal".to_string(),
+        }
+    }
+}
+
+impl GatewayClientConfig {
+    /// Parse the `[gateway]` subset of `path`. Other sections and keys belong
+    /// to the relay; they are ignored here, which lets the GUI start against
+    /// config files written by newer gateway versions.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        #[derive(serde::Deserialize)]
+        struct MainConfig {
+            gateway: Option<GatewaySection>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct GatewaySection {
+            listen: Option<String>,
+            gateway_key: Option<String>,
+        }
+
+        let raw = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+        let main = toml::from_str::<MainConfig>(&raw).map_err(|error| error.to_string())?;
+        let mut config = Self::default();
+        if let Some(section) = main.gateway {
+            if let Some(listen) = section.listen {
+                config.listen = listen;
+            }
+            if let Some(gateway_key) = section.gateway_key {
+                config.gateway_key = gateway_key;
+            }
+        }
+        Ok(config)
+    }
+}
 
 /// The GUI-specific section of the main config file. Unknown fields are
 /// ignored (serde's default for a struct without `deny_unknown_fields`), so
