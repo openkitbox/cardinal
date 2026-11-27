@@ -8,7 +8,7 @@ license = "GPL-3.0-only"
 # cargo-bundle metadata for the local .app build (`task prod`). Icons/SVGs are
 # already embedded via `include_bytes!` in src/assets.rs, so no Resources need
 # to be shipped; config is read from ~/.ox/config.toml at runtime.
-[package.metadata.bundle]
+[package.metadata.bundle.bin.cardinal-gui]
 name = "Cardinal"
 identifier = "com.openkitbox.cardinal-gui"
 icon = ["assets/AppIcon.icns"]
