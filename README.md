@@ -2,7 +2,7 @@
 
 A headless LLM gateway that routes requests across multiple AI providers with failover, quota awareness, and usage metering.
 
-The companion native macOS management dashboard is available in the [Cardinal GUI](https://github.com/openkitbox/cardinal-gui) repository. It connects to a running Cardinal gateway over the HTTP API and SSE activity stream.
+The companion native macOS management dashboard lives in the in-repo [`client-gui/`](client-gui/) crate (package `gui`, binary `cardinal-gui`). It connects to a running Cardinal gateway over the HTTP API and SSE activity stream.
 
 ## Features
 

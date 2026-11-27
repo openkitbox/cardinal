@@ -1,0 +1,67 @@
+[package]
+name = "gui"
+version = "0.1.0"
+edition = "2024"
+description = "Gateway management and monitoring GUI"
+license = "GPL-3.0-only"
+
+# cargo-bundle metadata for the local .app build (`task prod`). Icons/SVGs are
+# already embedded via `include_bytes!` in src/assets.rs, so no Resources need
+# to be shipped; config is read from ~/.ox/config.toml at runtime.
+[package.metadata.bundle]
+name = "Cardinal"
+identifier = "com.openkitbox.cardinal-gui"
+icon = ["assets/AppIcon.icns"]
+version = "0.1.0"
+category = "public.app-category.developer-tools"
+copyright = "GPL-3.0-only"
+
+[package.metadata.bundle.osx]
+minimum_system_version = "12.0"
+
+[lib]
+name = "gui"
+
+# Headless screenshot tool only. Production builds do not pull gpui-kit's
+# test-support or declare the image crate directly (image is already a
+# transitive dependency of gpui-pre); the binary requires this feature.
+[features]
+screenshot-test = ["gpui-kit/test-support", "dep:image"]
+
+[[bin]]
+name = "cardinal-gui"
+path = "src/main.rs"
+
+[[bin]]
+name = "screenshots"
+path = "src/bin/screenshots.rs"
+required-features = ["screenshot-test"]
+
+[dependencies]
+gateway = { path = "..", package = "cardinal" }
+gpui = { package = "gpui-pre", version = "0.3" }
+gpui-kit = "0.11"
+image = { version = "0.25", optional = true }
+dirs = "7"
+tracing = "0.1"
+tokio = { version = "1", features = ["macros", "sync", "rt-multi-thread"] }
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"
+# Portal settings/providers admin calls (DB-backed card on the settings page).
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+jiff = { version = "1.0.1", features = ["serde", "tz-system"] }
+uuid = { version = "1", features = ["v4"] }
+# GUI config access: `serde`/`toml` for the `[gui]` section, `toml_edit` for the
+# comment-preserving write-back the settings page does (load.rs / ui_tz.rs).
+serde = { version = "1", features = ["derive"] }
+toml = "1.1"
+toml_edit = "0.25"
+
+[dev-dependencies]
+gateway = { path = "..", package = "cardinal", features = ["test-support"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSApplication", "NSImage", "NSWorkspace"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSData", "NSNotification", "NSOperation", "block2"] }

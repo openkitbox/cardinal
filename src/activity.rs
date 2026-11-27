@@ -452,7 +452,7 @@ impl Default for ActivitySink {
 /// Where a user-controlled label ends after truncation to the payload budget,
 /// on a char boundary. WIRE CONTRACT, shared at the rule level: this crate's
 /// `clip` cuts a `String` for the wire and the GUI's `clipped()`
-/// (crates/gui/src/activity.rs) borrows the same cut to compare wire values
+/// (client-gui/src/activity.rs) borrows the same cut to compare wire values
 /// against equally-truncated local labels. The GUI must stay allocation-free
 /// there (it runs once per route entry against every live attempt on the
 /// stage's 66ms beat), so the borrow half is not `clip` itself — both sides

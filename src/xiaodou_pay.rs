@@ -10,9 +10,7 @@ use std::collections::HashMap;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use rsa::sha2::Sha256 as RsaSha256;
-use rsa::sha2::digest::Digest as _;
-use rsa::{Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
+use rsa::{Pkcs1v15Sign, PrivateKey, PublicKey};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
@@ -327,7 +325,7 @@ impl std::fmt::Debug for ApiEnvelope {
 
 /// RSA private key used only for request signing; parsed once at the boundary.
 pub struct SigningKey {
-    key: RsaPrivateKey,
+    key: PrivateKey,
 }
 
 impl SigningKey {
@@ -335,8 +333,8 @@ impl SigningKey {
         use rsa::pkcs1::DecodeRsaPrivateKey;
         use rsa::pkcs8::DecodePrivateKey;
 
-        let key = RsaPrivateKey::from_pkcs1_pem(pem)
-            .or_else(|_| RsaPrivateKey::from_pkcs8_pem(pem))
+        let key = PrivateKey::from_pkcs1_pem(pem)
+            .or_else(|_| PrivateKey::from_pkcs8_pem(pem))
             .map_err(|_| ProtocolError::InvalidPrivateKey)?;
         Ok(Self { key })
     }
@@ -346,17 +344,17 @@ impl SigningKey {
     }
 
     pub fn sign(&self, canonical: &str) -> Result<String, ProtocolError> {
-        let digest = RsaSha256::digest(canonical.as_bytes());
+        let digest = Sha256::digest(canonical.as_bytes());
         let signature = self
             .key
-            .sign(Pkcs1v15Sign::new::<RsaSha256>(), &digest)
+            .sign(Pkcs1v15Sign::new::<Sha256>(), &digest)
             .map_err(|_| ProtocolError::SigningFailed)?;
         Ok(BASE64.encode(signature))
     }
 }
 
 struct PlatformPublicKey {
-    public_key: RsaPublicKey,
+    public_key: PublicKey,
 }
 
 /// Platform keys pinned by kid. Never populated from a response or event.
@@ -380,7 +378,7 @@ impl PlatformKeys {
             if fingerprint_public_key_pem(pem) != expected_fingerprint {
                 return Err(ProtocolError::FingerprintMismatch);
             }
-            let public_key = RsaPublicKey::from_public_key_pem(&normalize_pem(pem))
+            let public_key = PublicKey::from_public_key_pem(&normalize_pem(pem))
                 .map_err(|_| ProtocolError::InvalidPublicKey)?;
             by_kid.insert(kid.to_owned(), PlatformPublicKey { public_key });
         }
@@ -399,10 +397,10 @@ impl PlatformKeys {
         let signature = BASE64
             .decode(signature)
             .map_err(|_| VerifyError::InvalidSignatureEncoding)?;
-        let digest = RsaSha256::digest(canonical.as_bytes());
+        let digest = Sha256::digest(canonical.as_bytes());
         entry
             .public_key
-            .verify(Pkcs1v15Sign::new::<RsaSha256>(), &digest, &signature)
+            .verify(Pkcs1v15Sign::new::<Sha256>(), &digest, &signature)
             .map_err(|_| VerifyError::SignatureMismatch)
     }
 }

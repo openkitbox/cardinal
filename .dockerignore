@@ -5,7 +5,13 @@ target/
 .github/
 config.toml
 config.example.toml
+# Legacy GUI checkout/symlink; the in-repo workspace member client-gui/ must
+# stay in the build context for the workspace manifest to resolve.
 cardinal-gui/
+# Local-only GUI config/artifacts must not enter the builder layer.
+client-gui/config.toml
+client-gui/.ox/
+client-gui/target/
 worktrees/
 tmp/
 temp/
