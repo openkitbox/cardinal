@@ -36,7 +36,7 @@ use crate::fmt::usd_microus;
 use crate::pages::usage::UsageRange;
 use crate::pages::{
     LoadState, empty_card, error_card, loading_card, notify_error, notify_success, page_frame,
-    refresh_button, segmented,
+    refresh_button,
 };
 use crate::runtime::GatewayRuntime;
 
@@ -260,6 +260,7 @@ pub struct RequestsPage {
     key_options: Vec<KeyChoice>,
     user_list_open: bool,
     key_list_open: bool,
+    status_list_open: bool,
     /// Bootstrap revision whose key options were last applied.
     seen_bootstrap: u64,
 }
@@ -390,6 +391,7 @@ impl RequestsPage {
             key_options: Vec::new(),
             user_list_open: false,
             key_list_open: false,
+            status_list_open: false,
             seen_bootstrap,
             feed,
         };
@@ -917,6 +919,7 @@ impl RequestsPage {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.user_list_open = !this.user_list_open;
                 this.key_list_open = false;
+                this.status_list_open = false;
                 cx.notify();
             }));
         if !self.user_list_open {
@@ -999,6 +1002,7 @@ impl RequestsPage {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.key_list_open = !this.key_list_open;
                 this.user_list_open = false;
+                this.status_list_open = false;
                 cx.notify();
             }));
         if !self.key_list_open {
@@ -1067,8 +1071,80 @@ impl RequestsPage {
             .into_any_element()
     }
 
-    /// Tab-row actions: period chips, custom range, 用户 / 调用方 dropdowns,
-    /// 状态 segmented and refresh — all in the tab row, no page header.
+    /// The 状态 dropdown: one compact trigger showing the active filter, with
+    /// the three choices in the same deferred overlay style as the other
+    /// filters so the tab row stays narrow.
+    fn status_dropdown(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let label = match self.status_selection {
+            RequestStatus::All => "全部状态",
+            RequestStatus::Ok => "正常",
+            RequestStatus::Error => "错误",
+        };
+        let trigger = Button::new("requests-status-filter")
+            .label(label)
+            .outline()
+            .compact()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.status_list_open = !this.status_list_open;
+                this.user_list_open = false;
+                this.key_list_open = false;
+                cx.notify();
+            }));
+        if !self.status_list_open {
+            return trigger.into_any_element();
+        }
+        let options = [
+            (RequestStatus::All, "全部"),
+            (RequestStatus::Ok, "正常"),
+            (RequestStatus::Error, "错误"),
+        ]
+        .into_iter()
+        .fold(
+            gpui::div()
+                .id("requests-status-list")
+                .flex()
+                .flex_col()
+                .border_1()
+                .rounded_md()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().popover)
+                .shadow_lg(),
+            |list, (status, text)| {
+                list.child(self.filter_option(
+                    gpui::ElementId::Name(format!("requests-status-{status:?}").into()),
+                    text.to_owned(),
+                    self.status_selection == status,
+                    move |page, cx| {
+                        page.status_list_open = false;
+                        if page.status_selection != status {
+                            page.set_status(status, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                ))
+            },
+        );
+        gpui::div()
+            .relative()
+            .child(trigger)
+            .child(
+                gpui::deferred(
+                    gpui::div()
+                        .absolute()
+                        .top(px(24.))
+                        .left(px(0.))
+                        .w(px(120.))
+                        .child(options),
+                )
+                .with_priority(1),
+            )
+            .into_any_element()
+    }
+
+    /// Tab-row actions: period chips, custom range, 用户 / 调用方 / 状态
+    /// dropdowns and refresh — all in the tab row, no page header.
     pub(crate) fn actions(&mut self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let mut actions: Vec<gpui::AnyElement> = UsageRange::PRESETS
             .iter()
@@ -1103,20 +1179,7 @@ impl RequestsPage {
         );
         actions.push(self.user_dropdown(cx));
         actions.push(self.key_dropdown(cx));
-        actions.push(
-            segmented(
-                "requests-status",
-                &[
-                    (RequestStatus::All, "全部"),
-                    (RequestStatus::Ok, "正常"),
-                    (RequestStatus::Error, "错误"),
-                ],
-                self.status_selection,
-                cx,
-                |page, status, cx| page.set_status(status, cx),
-            )
-            .into_any_element(),
-        );
+        actions.push(self.status_dropdown(cx));
         actions.push(
             refresh_button(
                 "requests-refresh",
@@ -1275,7 +1338,7 @@ fn protocol_cell(
     gpui::div()
         .id(("protocol-tip", row_id))
         .flex_none()
-        .w(px(72.))
+        .w(px(52.))
         .px_2()
         .py_1()
         .truncate()
@@ -1291,7 +1354,7 @@ fn protocol_cell(
 fn protocol_header(cx: &App) -> Div {
     gpui::div()
         .flex_none()
-        .w(px(72.))
+        .w(px(52.))
         .px_2()
         .py_2()
         .text_size(px(12.))
@@ -1304,7 +1367,7 @@ fn protocol_header(cx: &App) -> Div {
 fn fixed_col(text: String, cx: &App) -> Div {
     gpui::div()
         .flex_none()
-        .w(px(56.))
+        .w(px(44.))
         .px_2()
         .py_1()
         .truncate()
@@ -1316,7 +1379,7 @@ fn fixed_col(text: String, cx: &App) -> Div {
 fn fixed_header(text: &str, cx: &App) -> Div {
     gpui::div()
         .flex_none()
-        .w(px(56.))
+        .w(px(44.))
         .px_2()
         .py_2()
         .text_size(px(12.))
@@ -1378,7 +1441,7 @@ fn requests_header(cx: &App) -> Div {
         .child(
             gpui::div()
                 .flex_none()
-                .w(px(90.))
+                .w(px(84.))
                 .px_2()
                 .py_2()
                 .text_size(px(12.))
@@ -1394,7 +1457,7 @@ fn requests_header(cx: &App) -> Div {
         .child(status_header(cx))
         .child(ttft_header(cx))
         .child(speed_header(cx))
-        .child(label("Token 入/出", true))
+        .child(token_header(cx))
         .child(hit_rate_header(cx))
         .child(label("金额", true))
         .child(label("扣费", true))
@@ -1416,7 +1479,7 @@ fn request_row(page: &RequestsPage, row: &RequestRow, cx: &mut Context<RequestsP
         .child(
             gpui::div()
                 .flex_none()
-                .w(px(90.))
+                .w(px(84.))
                 .px_2()
                 .py_1()
                 .child(crate::time::format(
@@ -1456,10 +1519,11 @@ fn request_row(page: &RequestsPage, row: &RequestRow, cx: &mut Context<RequestsP
             row.total_ms,
             row.ttft_ms,
         )))
-        .child(flex_col(
-            format!("{}/{}", tokens(row.input_tokens), tokens(row.output_tokens)),
-            true,
-        ))
+        .child(token_cell(format!(
+            "{}/{}",
+            tokens(row.input_tokens),
+            tokens(row.output_tokens)
+        )))
         .child(hit_rate_cell(format_cache_hit_rate(cache_hit_rate(
             row.input_tokens,
             row.cached_input_tokens,
@@ -1833,7 +1897,7 @@ fn status_cell(status: i32) -> Div {
     };
     gpui::div()
         .flex_none()
-        .w(px(48.))
+        .w(px(40.))
         .px_2()
         .py_1()
         .flex()
@@ -1846,7 +1910,7 @@ fn status_cell(status: i32) -> Div {
 fn status_header(cx: &App) -> Div {
     gpui::div()
         .flex_none()
-        .w(px(48.))
+        .w(px(40.))
         .px_2()
         .py_2()
         .text_size(px(12.))
@@ -1860,7 +1924,7 @@ fn status_header(cx: &App) -> Div {
 fn ttft_cell(text: String) -> Div {
     gpui::div()
         .flex_none()
-        .w(px(56.))
+        .w(px(48.))
         .px_2()
         .py_1()
         .flex()
@@ -1872,7 +1936,7 @@ fn ttft_cell(text: String) -> Div {
 fn ttft_header(cx: &App) -> Div {
     gpui::div()
         .flex_none()
-        .w(px(56.))
+        .w(px(48.))
         .px_2()
         .py_2()
         .text_size(px(12.))
@@ -1886,7 +1950,7 @@ fn ttft_header(cx: &App) -> Div {
 fn route_cell(text: String) -> Div {
     gpui::div()
         .flex_none()
-        .w(px(72.))
+        .w(px(64.))
         .px_2()
         .py_1()
         .truncate()
@@ -1897,7 +1961,7 @@ fn route_cell(text: String) -> Div {
 fn route_header(cx: &App) -> Div {
     gpui::div()
         .flex_none()
-        .w(px(72.))
+        .w(px(64.))
         .px_2()
         .py_2()
         .text_size(px(12.))
@@ -1909,7 +1973,7 @@ fn route_header(cx: &App) -> Div {
 fn speed_cell(text: String) -> Div {
     gpui::div()
         .flex_none()
-        .w(px(72.))
+        .w(px(84.))
         .px_2()
         .py_1()
         .flex()
@@ -1921,7 +1985,7 @@ fn speed_cell(text: String) -> Div {
 fn speed_header(cx: &App) -> Div {
     gpui::div()
         .flex_none()
-        .w(px(72.))
+        .w(px(84.))
         .px_2()
         .py_2()
         .text_size(px(12.))
@@ -1931,11 +1995,39 @@ fn speed_header(cx: &App) -> Div {
         .child("速度")
 }
 
+/// Token 入/出 cell — kept at a fixed width so long `1.2M/2.0k` values never
+/// spill into the neighboring speed or 命中 columns.
+fn token_cell(text: String) -> Div {
+    gpui::div()
+        .flex_none()
+        .w(px(96.))
+        .px_2()
+        .py_1()
+        .flex()
+        .justify_end()
+        .truncate()
+        .child(text)
+}
+
+/// The Token 入/出 column's header cell (matching [`token_cell`]).
+fn token_header(cx: &App) -> Div {
+    gpui::div()
+        .flex_none()
+        .w(px(96.))
+        .px_2()
+        .py_2()
+        .text_size(px(12.))
+        .text_color(cx.theme().muted_foreground)
+        .flex()
+        .justify_end()
+        .child("Token 入/出")
+}
+
 /// Cache hit rate cell — one-decimal percentage, fixed narrow right-aligned column.
 fn hit_rate_cell(text: String) -> Div {
     gpui::div()
         .flex_none()
-        .w(px(64.))
+        .w(px(52.))
         .px_2()
         .py_1()
         .flex()
@@ -1947,7 +2039,7 @@ fn hit_rate_cell(text: String) -> Div {
 fn hit_rate_header(cx: &App) -> Div {
     gpui::div()
         .flex_none()
-        .w(px(64.))
+        .w(px(52.))
         .px_2()
         .py_2()
         .text_size(px(12.))
@@ -1961,7 +2053,7 @@ fn hit_rate_header(cx: &App) -> Div {
 fn caller_cell(text: String) -> Div {
     gpui::div()
         .flex_none()
-        .w(px(120.))
+        .w(px(88.))
         .px_2()
         .py_1()
         .truncate()
@@ -1972,7 +2064,7 @@ fn caller_cell(text: String) -> Div {
 fn caller_header(cx: &App) -> Div {
     gpui::div()
         .flex_none()
-        .w(px(120.))
+        .w(px(88.))
         .px_2()
         .py_2()
         .text_size(px(12.))
@@ -1984,7 +2076,7 @@ fn caller_header(cx: &App) -> Div {
 fn user_cell(text: String) -> Div {
     gpui::div()
         .flex_none()
-        .w(px(96.))
+        .w(px(80.))
         .px_2()
         .py_1()
         .truncate()
@@ -1995,7 +2087,7 @@ fn user_cell(text: String) -> Div {
 fn user_header(cx: &App) -> Div {
     gpui::div()
         .flex_none()
-        .w(px(96.))
+        .w(px(80.))
         .px_2()
         .py_2()
         .text_size(px(12.))
