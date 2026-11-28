@@ -4,8 +4,8 @@
 //! mounts wherever a page wants it (the overview page owns it today).
 //!
 //! A row is either a live attempt (client dot, phase + bytes) or a settled one
-//! (timestamp, status · duration · speed). In-flight attempts never sink below
-//! a settled row, however long they run.
+//! (timestamp, status · duration · speed · tokens · 命中). In-flight attempts
+//! never sink below a settled row, however long they run.
 //!
 //! The host page hands in the caller scope its own filter is on
 //! ([`UsageScope`], the same vocabulary the usage queries speak), so the feed
@@ -41,7 +41,7 @@ use super::card;
 const FEED_LIMIT: usize = 17;
 
 /// One row of the 动态 feed: an in-flight attempt (elapsed clock, client dot)
-/// or a finished attempt (timestamp, status · duration · speed).
+/// or a finished attempt (timestamp, status · duration · speed · tokens · 命中).
 pub(crate) enum FeedRow {
     Live(LiveAttempt),
     Settled(SettledAttempt),
@@ -110,7 +110,8 @@ pub(crate) fn has_live_rows(feed: &ActivityFeed, scope: UsageScope) -> bool {
 }
 
 /// The 动态 feed card: in-flight attempts (client dot, phase + bytes) over the
-/// newest settled attempts (timestamp, status · duration · speed), most recent
+/// newest settled attempts (timestamp, status · duration · speed · tokens ·
+/// 命中), most recent
 /// first, the settled rows capped by [`FEED_LIMIT`] and every row filtered to
 /// `scope`'s callers. Renders even when empty — a quiet "暂无请求" line keeps
 /// the section's place in the layout.
@@ -147,9 +148,9 @@ pub(crate) fn feed_card(feed: &Entity<ActivityFeed>, scope: UsageScope, cx: &App
 
 /// One compact line: `HH:MM:SS` · client dot+name · route · 推理 badge ·
 /// 供应商 (`account/model`) · meta · status. In-flight rows show the phase +
-/// bytes, settled rows the duration · speed · tokens with `ok` / `err(429)`
-/// last — the color carries the state (muted = ok, danger = error), no
-/// background blocks.
+/// bytes, settled rows the duration · speed · tokens · 命中 with `ok` /
+/// `err(429)` last — the color carries the state (muted = ok, danger = error),
+/// no background blocks.
 fn feed_row(row: &FeedRow, cx: &App) -> Div {
     let theme = cx.theme();
     match row {
@@ -244,10 +245,11 @@ fn error_label(http_status: Option<u16>) -> Cow<'static, str> {
 
 /// The settled row's meta: `1.2s`, plus ` · 120 t/s` when the ledger carries a
 /// decode window (the same [`crate::fmt::format_speed`] as the 请求 page's 速度
-/// column, so the two agree) and ` · 总/入/出/缓` when it carries tokens, with
-/// the status word (`ok` / `err(429)`) LAST so every row ends on its outcome.
-/// A non-streaming or untimed attempt has no window — the requests page dashes
-/// it, the feed leaves it out.
+/// column, so the two agree), ` · 总/入/出/缓` when it carries tokens, and
+/// ` · 命中 <rate>` with the same shared rate as the 请求 page's 命中 column.
+/// The status word (`ok` / `err(429)`) stays LAST so every row ends on its
+/// outcome. A non-streaming or untimed attempt has no window — the requests
+/// page dashes it, the feed leaves it out.
 fn settled_meta(status: &str, duration: &str, metrics: &EndMetrics) -> String {
     let mut meta = duration.to_owned();
     if crate::fmt::decode_window(metrics.output_tokens, metrics.total_ms, metrics.ttft_ms).is_some()
@@ -262,6 +264,10 @@ fn settled_meta(status: &str, duration: &str, metrics: &EndMetrics) -> String {
     if let Some(tokens) = token_group(metrics) {
         meta.push_str(" · ");
         meta.push_str(&tokens);
+        meta.push_str(" · 缓 ");
+        meta.push_str(&crate::fmt::format_cache_hit_rate(
+            crate::fmt::cache_hit_rate(metrics.input_tokens, metrics.cached_input_tokens),
+        ));
     }
     meta.push_str(" · ");
     meta.push_str(status);

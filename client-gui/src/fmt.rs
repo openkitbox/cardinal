@@ -75,6 +75,30 @@ pub(crate) fn format_cost(cost_usd: Option<f64>) -> String {
     }
 }
 
+/// The share of a request's prompt read from cache, shared by the 请求 list
+/// and the 动态 feed. An unobserved side (or a non-positive input count) is
+/// not a zero-percent hit; it reads `—`. Out-of-range upstream counts are
+/// clamped instead of showing a rate above 100% or below zero.
+#[must_use]
+pub(crate) fn cache_hit_rate(input: Option<i64>, cached: Option<i64>) -> Option<f64> {
+    let input = input?;
+    let cached = cached?;
+    if input <= 0 {
+        return None;
+    }
+    Some((cached as f64 / input as f64).clamp(0.0, 1.0))
+}
+
+/// Format a cache hit rate the same way the overview KPI does: one decimal
+/// percentage (`34.5%`, `0.0%`), or `—` when unobserved.
+#[must_use]
+pub(crate) fn format_cache_hit_rate(rate: Option<f64>) -> String {
+    match rate {
+        Some(rate) => format!("{:.1}%", rate * 100.0),
+        None => "—".to_string(),
+    }
+}
+
 /// Format one request's time to first content (`842ms` / `1.2s`; None or
 /// zero = not timed — non-streaming or contentless — renders as —).
 pub(crate) fn format_ttft(ttft_ms: Option<i64>) -> String {

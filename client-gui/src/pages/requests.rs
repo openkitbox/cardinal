@@ -28,7 +28,9 @@ use crate::activity::{
     LedgerReloadAction, LedgerReloadEvent, LedgerReloadState, LedgerRevisionChange,
     LedgerRevisionObserver,
 };
+use crate::fmt::cache_hit_rate;
 use crate::fmt::effort_badge;
+use crate::fmt::format_cache_hit_rate;
 use crate::fmt::format_cost;
 use crate::fmt::usd_microus;
 use crate::pages::usage::UsageRange;
@@ -1393,6 +1395,7 @@ fn requests_header(cx: &App) -> Div {
         .child(ttft_header(cx))
         .child(speed_header(cx))
         .child(label("Token 入/出", true))
+        .child(hit_rate_header(cx))
         .child(label("金额", true))
         .child(label("扣费", true))
 }
@@ -1457,6 +1460,10 @@ fn request_row(page: &RequestsPage, row: &RequestRow, cx: &mut Context<RequestsP
             format!("{}/{}", tokens(row.input_tokens), tokens(row.output_tokens)),
             true,
         ))
+        .child(hit_rate_cell(format_cache_hit_rate(cache_hit_rate(
+            row.input_tokens,
+            row.cached_input_tokens,
+        ))))
         .child(flex_col(format_cost(row.cost_usd), true))
         .child(charged_cell(row));
     let mut wrapper = gpui::div().flex().flex_col().w_full().child(line);
@@ -1922,6 +1929,32 @@ fn speed_header(cx: &App) -> Div {
         .flex()
         .justify_end()
         .child("速度")
+}
+
+/// Cache hit rate cell — one-decimal percentage, fixed narrow right-aligned column.
+fn hit_rate_cell(text: String) -> Div {
+    gpui::div()
+        .flex_none()
+        .w(px(64.))
+        .px_2()
+        .py_1()
+        .flex()
+        .justify_end()
+        .child(text)
+}
+
+/// The 命中 column's header cell (fixed width, matching the data cells).
+fn hit_rate_header(cx: &App) -> Div {
+    gpui::div()
+        .flex_none()
+        .w(px(64.))
+        .px_2()
+        .py_2()
+        .text_size(px(12.))
+        .text_color(cx.theme().muted_foreground)
+        .flex()
+        .justify_end()
+        .child("命中")
 }
 
 /// Caller cell — client name like "opencode", fixed narrow column.
