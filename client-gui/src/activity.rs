@@ -387,6 +387,8 @@ pub(crate) struct LiveAttempt {
     pub client_model: String,
     /// Route alias when the client hit a route (None = direct provider/model).
     pub route: Option<String>,
+    /// The reasoning effort the client asked for, as pushed with Start.
+    pub effort: Option<String>,
     pub account: Option<String>,
     pub served_model: String,
     /// The caller's identity (gateway key label); None renders as 本机.
@@ -437,6 +439,7 @@ impl LiveAttempt {
             seq: self.seq,
             client_model: self.client_model,
             route: self.route,
+            effort: self.effort,
             account: self.account,
             served_model: self.served_model,
             caller: self.caller,
@@ -464,6 +467,8 @@ pub(crate) struct SettledAttempt {
     pub client_model: String,
     /// Route alias when the client hit a route (None = direct provider/model).
     pub route: Option<String>,
+    /// The reasoning effort inherited from Start — the settled row's badge.
+    pub effort: Option<String>,
     /// Account (key) label; the served model stands in when None.
     pub account: Option<String>,
     pub served_model: String,
@@ -915,6 +920,7 @@ fn apply_to(
                 seq,
                 client_model,
                 route,
+                effort,
                 account,
                 served_model,
                 caller,
@@ -933,6 +939,7 @@ fn apply_to(
                     seq,
                     client_model,
                     route,
+                    effort,
                     account,
                     served_model,
                     caller,
@@ -995,5 +1002,76 @@ fn apply_to(
         // QuotaRefreshed is applied in `apply` (it bumps `quota_rev`); the
         // live/settled state machine has nothing to do for it.
         ActivityEvent::QuotaRefreshed => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, VecDeque};
+
+    use cardinal_api::activity::{ActivityEvent, EndMetrics, EndStatus, StartEvent};
+
+    use super::{LiveAttempt, SettledAttempt, apply_to};
+
+    /// A production-shaped Start: the effort field is the one under test, the
+    /// rest are ordinary values so the event has the shape the publisher sends.
+    fn start(effort: Option<&str>) -> ActivityEvent {
+        ActivityEvent::Start(Box::new(StartEvent {
+            origin: 3,
+            seq: 11,
+            client_model: "k3.1-pro".to_string(),
+            route: Some("k3.1-pro".to_string()),
+            effort: effort.map(str::to_string),
+            account: Some("acct".to_string()),
+            served_model: "hy4-flash-free".to_string(),
+            protocol: "openai_chat".to_string(),
+            client_protocol: None,
+            caller: None,
+            caller_key_id: None,
+            caller_user_id: None,
+            agent: None,
+            key_id: Some(15),
+            stream: true,
+        }))
+    }
+
+    #[test]
+    fn effort_flows_from_start_through_live_into_settled() {
+        for case in [Some("high"), None] {
+            let mut live: HashMap<(u32, u64), LiveAttempt> = HashMap::new();
+            let mut order: Vec<(u32, u64)> = Vec::new();
+            let mut settled: VecDeque<SettledAttempt> = VecDeque::new();
+            let key = (3, 11);
+
+            assert!(apply_to(&mut live, &mut order, &mut settled, start(case)));
+            {
+                let attempt = live.get(&key).expect("Start must insert a live attempt");
+                assert_eq!(
+                    attempt.effort.as_deref(),
+                    case,
+                    "live must keep Start's effort"
+                );
+            }
+
+            assert!(apply_to(
+                &mut live,
+                &mut order,
+                &mut settled,
+                ActivityEvent::End {
+                    origin: key.0,
+                    seq: key.1,
+                    status: EndStatus::Ok,
+                    metrics: EndMetrics::default(),
+                }
+            ));
+            assert!(live.is_empty(), "End must remove the live attempt");
+            assert!(order.is_empty(), "End must drop the live ordering entry");
+            let row = settled.front().expect("End must settle the attempt");
+            assert_eq!(
+                row.effort.as_deref(),
+                case,
+                "settled must keep live's effort"
+            );
+        }
     }
 }

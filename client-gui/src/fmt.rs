@@ -162,6 +162,22 @@ pub(crate) fn account_model(account: Option<&str>, served_model: Option<&str>) -
     }
 }
 
+/// The badge for a known reasoning-effort level (`low` → `L`, `medium` → `M`,
+/// `high` → `H`, `xhigh` → `X`, `max` → `MAX`). The single mapping shared by
+/// the 请求 list and the 动态 feed; None means the level is not one we know,
+/// so the caller shows its own text instead of guessing a badge.
+#[must_use]
+pub(crate) fn effort_badge(level: &str) -> Option<&'static str> {
+    match level {
+        "low" => Some("L"),
+        "medium" => Some("M"),
+        "high" => Some("H"),
+        "xhigh" => Some("X"),
+        "max" => Some("MAX"),
+        _ => None,
+    }
+}
+
 /// Micro-USD per USD.
 const MICROUS_PER_USD: u64 = 1_000_000;
 
@@ -209,4 +225,26 @@ fn dollars(negative: bool, whole: u64, fraction_digits: &str) -> String {
     };
     let sign = if negative { "-" } else { "" };
     format!("{sign}${whole}.{fraction}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effort_badge;
+
+    #[test]
+    fn effort_badges_cover_the_known_levels_only() {
+        let cases = [
+            ("low", Some("L")),
+            ("medium", Some("M")),
+            ("high", Some("H")),
+            ("xhigh", Some("X")),
+            ("max", Some("MAX")),
+            ("High", None),
+            ("custom", None),
+            ("", None),
+        ];
+        for &(level, expected) in &cases {
+            assert_eq!(effort_badge(level), expected, "badge for {level:?}");
+        }
+    }
 }

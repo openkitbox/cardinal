@@ -28,6 +28,7 @@ use crate::activity::{
     LedgerReloadAction, LedgerReloadEvent, LedgerReloadState, LedgerRevisionChange,
     LedgerRevisionObserver,
 };
+use crate::fmt::effort_badge;
 use crate::fmt::format_cost;
 use crate::fmt::usd_microus;
 use crate::pages::usage::UsageRange;
@@ -1326,19 +1327,22 @@ fn fixed_header(text: &str, cx: &App) -> Div {
 /// color-stepped so the expensive levels stand out first, exact word on
 /// hover. `None` renders the plain dash (no effort named).
 fn effort_cell(effort: Option<&str>, row_id: u64, cx: &App) -> gpui::Stateful<Div> {
-    let Some(effort) = effort else {
+    let Some(level) = effort else {
         return fixed_col("—".into(), cx).id(("effort-none", row_id));
     };
-    let (badge, color, full) = match effort {
-        "max" => ("MAX", cx.theme().danger, "max"),
-        "xhigh" => ("X", cx.theme().warning, "xhigh"),
-        "high" => ("H", cx.theme().foreground, "high"),
-        "medium" => ("M", cx.theme().accent, "medium"),
-        "low" => ("L", cx.theme().muted_foreground, "low"),
+    let color = match level {
+        "max" => cx.theme().danger,
+        "xhigh" => cx.theme().warning,
+        "high" => cx.theme().foreground,
+        "medium" => cx.theme().accent,
         // Unknown future level: verbatim text, neutral color.
-        other => (other, cx.theme().muted_foreground, other),
+        _ => cx.theme().muted_foreground,
     };
-    let tip = format!("推理强度：{full}");
+    let badge = match effort_badge(level) {
+        Some(badge) => badge,
+        None => level,
+    };
+    let tip = format!("推理强度：{level}");
     fixed_col(badge.to_string(), cx)
         .id(("effort-tip", row_id))
         .text_color(color)

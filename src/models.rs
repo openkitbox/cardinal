@@ -7,7 +7,19 @@
 //! it just carries no derived attributes. An entry whose account is gone (key
 //! deleted, disabled or archived) contributes nothing instead of voiding the
 //! route, exactly as dispatch skips it. A declared context window on the route
-//! always wins over derivation.
+//! always wins over derivation. So does a declared efforts list, `Some([])`
+//! being an explicit "no variants" that suppresses derivation altogether.
+//!
+//! When the route declares no levels, a member model with no levels of its own
+//! may borrow the levels declared under the ROUTE ALIAS in other servable key
+//! snapshots: member ids are upstream names, the alias is the advertised id.
+//! Several alias snapshots intersect before lending anything; a member that
+//! declares its own levels keeps them. Order always follows the first
+//! contributing list. Paused entries contribute neither as members nor as
+//! borrow sources.
+
+use std::borrow::Cow;
+use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
@@ -31,7 +43,8 @@ use crate::store::{KeyModels, RouteRow};
 ///   reasoning variants, in fixed order otherwise), else the intersection of
 ///   the members that DECLARE effort levels (a member whose list is silent is
 ///   treated as unconstrained, not as a veto), in the first declaring member's
-///   order, only when non-empty.
+///   order, only when non-empty. A silent member can borrow levels declared
+///   under the route alias by other key snapshots; see [`route_efforts`].
 ///
 /// A resolving entry contributes the model its own account serves. An entry
 /// whose account is not in `keys` (deleted, disabled, archived) contributes
@@ -81,45 +94,80 @@ pub fn route_model_object(route: &RouteRow, keys: &[KeyModels], chat_capable: bo
         // regardless of what each provider's /models snapshot reports.
         object["modalities"] = json!({ "input": ["text", "image"] });
     }
-    // 路由层固定档位是对外契约:Some(list) 直接广告(顺序即展示顺序),
-    // Some([]) 显式无变体,None 才走成员快照交集(沉默成员不否决)。
-    // 声明档位的广告不依赖成员快照可得,故空路由/缺快照也能列出变体。
-    match &route.efforts {
-        Some(efforts) => {
-            if !efforts.is_empty() {
-                object["reasoning"] = true.into();
-                object["supported_reasoning_levels"] = efforts
-                    .iter()
-                    .map(|effort| json!({ "effort": effort }))
-                    .collect();
-            }
-        }
-        None => {
-            if let Some(members) = &members {
-                // Snapshots may predate the probe-side normalization: canonicalize on the
-                // way in so the advertised levels always match the request-side vocabulary.
-                // A member that declares nothing is not a veto — most vendors' model lists
-                // carry no effort block at all, while dispatch clamps/normalizes per
-                // candidate anyway.
-                let declared: Vec<Vec<String>> = members
-                    .iter()
-                    .map(|model| {
-                        crate::translation::ir::Effort::canonical_levels(&model.effort_levels)
-                    })
-                    .filter(|levels| !levels.is_empty())
-                    .collect();
-                let efforts = intersection(declared.iter().map(Vec::as_slice));
-                if !efforts.is_empty() {
-                    object["reasoning"] = true.into();
-                    object["supported_reasoning_levels"] = efforts
-                        .into_iter()
-                        .map(|effort| json!({ "effort": effort }))
-                        .collect();
-                }
-            }
-        }
+    // 声明档位不依赖成员快照可得(空路由/缺快照也能广告);
+    // 其余情形的全部规则由 route_efforts 单一所有者决定。
+    let efforts = route_efforts(route, keys);
+    if !efforts.is_empty() {
+        object["reasoning"] = true.into();
+        object["supported_reasoning_levels"] = efforts
+            .into_iter()
+            .map(|effort| json!({ "effort": effort }))
+            .collect();
     }
     object
+}
+
+/// The levels a route advertises, in display order. Pure: both `/v1/models`
+/// and the admin bootstrap derive from the same function.
+///
+/// `Some(list)` is fixed (including `Some([])` = no variants) and never reads
+/// snapshots. Otherwise each member's declared levels are canonicalized, and a
+/// member whose snapshot is silent borrows the intersection of levels declared
+/// under the route alias by other non-paused keys' snapshots. A silent member
+/// with no alias snapshot remains unconstrained rather than vetoing the route.
+#[must_use]
+pub fn route_efforts(route: &RouteRow, keys: &[KeyModels]) -> Vec<String> {
+    if let Some(efforts) = &route.efforts {
+        return efforts.clone();
+    }
+    let Some(members) = resolve_members(route, keys) else {
+        return Vec::new();
+    };
+    let borrowed = borrowed_alias_efforts(route, keys);
+    // Snapshots may predate probe-side normalization; canonicalize the levels
+    // that actually contribute. Borrowed levels are already canonical, so a
+    // silent member reuses that one list without copying it again.
+    let declared: Vec<Cow<'_, [String]>> = members
+        .iter()
+        .map(|model| {
+            if model.effort_levels.is_empty() {
+                Cow::Borrowed(borrowed.as_slice())
+            } else {
+                Cow::Owned(crate::translation::ir::Effort::canonical_levels(
+                    &model.effort_levels,
+                ))
+            }
+        })
+        .filter(|levels| !levels.is_empty())
+        .collect();
+    intersection(declared.iter().map(Cow::as_ref))
+}
+
+/// Levels declared under the route alias by servable keys, intersected in
+/// snapshot order. A key known only through paused entries is not a live route
+/// candidate, so its snapshot cannot lend levels either.
+fn borrowed_alias_efforts(route: &RouteRow, keys: &[KeyModels]) -> Vec<String> {
+    let mut paused_only: HashSet<i64> = route
+        .entries
+        .iter()
+        .filter(|entry| entry.paused)
+        .map(|entry| entry.key_id)
+        .collect();
+    for entry in &route.entries {
+        if !entry.paused {
+            paused_only.remove(&entry.key_id);
+        }
+    }
+    let lists: Vec<Vec<String>> = keys
+        .iter()
+        .filter(|key| !paused_only.contains(&key.id))
+        .filter_map(|key| key.models.as_ref())
+        .flatten()
+        .filter(|model| model.id == route.alias && !model.effort_levels.is_empty())
+        .map(|model| crate::translation::ir::Effort::canonical_levels(&model.effort_levels))
+        .filter(|levels| !levels.is_empty())
+        .collect();
+    intersection(lists.iter().map(Vec::as_slice))
 }
 
 /// The Gemini `/v1beta/models` object for one route:
@@ -225,4 +273,200 @@ fn intersection<'a>(lists: impl Iterator<Item = &'a [String]>) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{RouteEntry, RouteStrategy};
+
+    fn model(id: &str, levels: &[&str]) -> ProbeModel {
+        ProbeModel {
+            id: id.to_owned(),
+            rate_multiplier: None,
+            context: None,
+            max_output: None,
+            input_modalities: Vec::new(),
+            effort_levels: levels.iter().map(|name| (*name).to_owned()).collect(),
+            default_effort: None,
+            service_tiers: Vec::new(),
+        }
+    }
+
+    fn key(id: i64, models: Vec<ProbeModel>) -> KeyModels {
+        KeyModels {
+            id,
+            models: Some(models),
+            allowed_models: None,
+        }
+    }
+
+    fn entry(key_id: i64, model: &str, paused: bool) -> RouteEntry {
+        RouteEntry {
+            key_id,
+            model: model.to_owned(),
+            weight: 100,
+            label: None,
+            max_concurrency: None,
+            rules: Vec::new(),
+            active_window: None,
+            paused,
+            service_tier: None,
+        }
+    }
+
+    fn route(alias: &str, entries: Vec<RouteEntry>, efforts: Option<Vec<String>>) -> RouteRow {
+        RouteRow {
+            incarnation: 1,
+            alias: alias.to_owned(),
+            entries,
+            context_window: None,
+            strategy: RouteStrategy::Ordered,
+            note: None,
+            efforts,
+        }
+    }
+
+    fn names(levels: &[&str]) -> Vec<String> {
+        levels.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn production_shape_borrows_alias_levels_for_silent_members() {
+        let route = route(
+            "k3.1-pro",
+            (1..=4)
+                .map(|id| entry(id, "hy4-flash-free", false))
+                .collect(),
+            None,
+        );
+        let keys: Vec<KeyModels> = (1..=4)
+            .map(|id| key(id, vec![model("hy4-flash-free", &[])]))
+            .chain([key(11, vec![model("k3.1-pro", &["low", "high", "max"])])])
+            .collect();
+
+        assert_eq!(route_efforts(&route, &keys), names(&["low", "high", "max"]));
+        let object = route_model_object(&route, &keys, true);
+        assert_eq!(object["reasoning"], true);
+        assert_eq!(
+            object["supported_reasoning_levels"],
+            serde_json::json!([
+                { "effort": "low" },
+                { "effort": "high" },
+                { "effort": "max" },
+            ])
+        );
+    }
+
+    #[test]
+    fn multiple_alias_snapshots_intersect_before_lending() {
+        let route = route("k3.1-pro", vec![entry(1, "hy4-flash-free", false)], None);
+        let keys = [
+            key(1, vec![model("hy4-flash-free", &[])]),
+            key(11, vec![model("k3.1-pro", &["low", "high", "max"])]),
+            key(12, vec![model("k3.1-pro", &["max", "high"])]),
+        ];
+
+        assert_eq!(route_efforts(&route, &keys), names(&["high", "max"]));
+    }
+
+    #[test]
+    fn member_levels_intersect_with_borrowed_levels() {
+        let route = route(
+            "k3.1-pro",
+            vec![
+                entry(1, "hy4-flash-free", false),
+                entry(2, "hy4-flash-free", false),
+            ],
+            None,
+        );
+        let keys = [
+            key(1, vec![model("hy4-flash-free", &["low", "high"])]),
+            key(2, vec![model("hy4-flash-free", &[])]),
+            key(11, vec![model("k3.1-pro", &["high", "max"])]),
+        ];
+
+        assert_eq!(route_efforts(&route, &keys), names(&["high"]));
+    }
+
+    #[test]
+    fn no_alias_snapshot_leaves_member_levels_unchanged() {
+        let route = route("k3.1-pro", vec![entry(1, "hy4-flash-free", false)], None);
+        let keys = [
+            key(1, vec![model("hy4-flash-free", &["low", "high"])]),
+            key(11, vec![model("other-model", &["max"])]),
+        ];
+
+        assert_eq!(route_efforts(&route, &keys), names(&["low", "high"]));
+    }
+
+    #[test]
+    fn declared_empty_levels_suppress_borrowing() {
+        let route = route(
+            "k3.1-pro",
+            vec![entry(1, "hy4-flash-free", false)],
+            Some(Vec::new()),
+        );
+        let keys = [
+            key(1, vec![model("hy4-flash-free", &[])]),
+            key(11, vec![model("k3.1-pro", &["low", "high", "max"])]),
+        ];
+
+        assert!(route_efforts(&route, &keys).is_empty());
+        let object = route_model_object(&route, &keys, true);
+        assert!(object.get("reasoning").is_none());
+        assert!(object.get("supported_reasoning_levels").is_none());
+    }
+
+    #[test]
+    fn declared_route_levels_win_over_snapshots() {
+        let route = route(
+            "k3.1-pro",
+            vec![entry(1, "hy4-flash-free", false)],
+            Some(names(&["max", "low"])),
+        );
+        let keys = [
+            key(1, vec![model("hy4-flash-free", &["high"])]),
+            key(11, vec![model("k3.1-pro", &["low"])]),
+        ];
+
+        assert_eq!(route_efforts(&route, &keys), names(&["max", "low"]));
+    }
+
+    #[test]
+    fn paused_entries_are_neither_members_nor_borrow_sources() {
+        let route = route(
+            "k3.1-pro",
+            vec![
+                entry(1, "hy4-flash-free", false),
+                entry(2, "k3.1-pro", true),
+            ],
+            None,
+        );
+        let keys = [
+            key(1, vec![model("hy4-flash-free", &[])]),
+            key(2, vec![model("k3.1-pro", &["low"])]),
+            key(11, vec![model("k3.1-pro", &["low", "high", "max"])]),
+        ];
+
+        assert_eq!(route_efforts(&route, &keys), names(&["low", "high", "max"]));
+    }
+
+    #[test]
+    fn paused_only_borrow_source_cannot_lend() {
+        let route = route(
+            "k3.1-pro",
+            vec![
+                entry(1, "hy4-flash-free", false),
+                entry(2, "k3.1-pro", true),
+            ],
+            None,
+        );
+        let keys = [
+            key(1, vec![model("hy4-flash-free", &[])]),
+            key(2, vec![model("k3.1-pro", &["low", "high", "max"])]),
+        ];
+
+        assert!(route_efforts(&route, &keys).is_empty());
+    }
 }

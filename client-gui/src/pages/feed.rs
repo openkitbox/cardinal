@@ -145,11 +145,11 @@ pub(crate) fn feed_card(feed: &Entity<ActivityFeed>, scope: UsageScope, cx: &App
     card(cx).p_3().child(body)
 }
 
-/// One compact line: `HH:MM:SS` · client dot+name · route · 供应商
-/// (`account/model`) · meta · status. In-flight rows show the phase + bytes,
-/// settled rows the duration · speed · tokens with `ok` / `err(429)` last —
-/// the color carries the state (muted = ok, danger = error), no background
-/// blocks.
+/// One compact line: `HH:MM:SS` · client dot+name · route · 推理 badge ·
+/// 供应商 (`account/model`) · meta · status. In-flight rows show the phase +
+/// bytes, settled rows the duration · speed · tokens with `ok` / `err(429)`
+/// last — the color carries the state (muted = ok, danger = error), no
+/// background blocks.
 fn feed_row(row: &FeedRow, cx: &App) -> Div {
     let theme = cx.theme();
     match row {
@@ -173,6 +173,7 @@ fn feed_row(row: &FeedRow, cx: &App) -> Div {
                     dot,
                     name,
                     route: route_of(&attempt.client_model, attempt.route.as_deref()),
+                    effort: effort_text(attempt.effort.as_deref()),
                     landing: crate::fmt::account_model(
                         attempt.account.as_deref(),
                         Some(attempt.served_model.as_str()),
@@ -199,6 +200,7 @@ fn feed_row(row: &FeedRow, cx: &App) -> Div {
                     dot,
                     name,
                     route: route_of(&attempt.client_model, attempt.route.as_deref()),
+                    effort: effort_text(attempt.effort.as_deref()),
                     landing: crate::fmt::account_model(
                         attempt.account.as_deref(),
                         Some(attempt.served_model.as_str()),
@@ -215,6 +217,20 @@ fn feed_row(row: &FeedRow, cx: &App) -> Div {
 /// model id the client sent (a direct call, `provider/model`).
 fn route_of(client_model: &str, route: Option<&str>) -> String {
     route.unwrap_or(client_model).to_string()
+}
+
+/// The feed's 推理 text: the shared badge for a known level, `—` when the
+/// client named none, and the level verbatim for a future one. GPUI text
+/// elements own their strings, so the known badges and the dash borrow the
+/// shared `'static` mapping; only an unknown level is copied at this boundary.
+fn effort_text(effort: Option<&str>) -> Cow<'static, str> {
+    match effort {
+        Some(level) => match crate::fmt::effort_badge(level) {
+            Some(badge) => Cow::Borrowed(badge),
+            None => Cow::Owned(level.to_owned()),
+        },
+        None => Cow::Borrowed("—"),
+    }
 }
 
 /// A failed row's status word: `err(429)` with the row's HTTP status, a bare
@@ -278,6 +294,9 @@ struct FeedLine {
     dot: Hsla,
     name: String,
     route: String,
+    /// The 推理 badge, mapped exactly like the 请求 page's 推理 column
+    /// ([`crate::fmt::effort_badge`]) — `—` when the client named no effort.
+    effort: Cow<'static, str>,
     /// The 供应商 cell: the account the attempt landed on and the upstream
     /// model it served (`cc/deepseek-v4.1-flash`) — rendered by the shared
     /// [`crate::fmt::account_model`], so the feed and the 请求 list agree.
@@ -334,6 +353,17 @@ fn feed_line(theme: &Theme, line: FeedLine) -> Div {
                 .px(px(5.))
                 .child(line.route),
         )
+        .child(
+            gpui::div()
+                .min_w(px(24.))
+                .max_w(px(96.))
+                .flex_shrink_0()
+                .truncate()
+                .px(px(4.))
+                .text_size(px(11.))
+                .text_color(theme.muted_foreground)
+                .child(line.effort),
+        )
         // The 供应商 cell — the account landed on and the upstream model served
         // (`cc/deepseek-v4.1-flash`) — takes the line's slack, so the meta sits
         // flush at the line's end. Ellipsized, never wrapped: a namespaced id is
@@ -389,5 +419,23 @@ fn humanize_ms(ms: i32) -> String {
         format!("{:.1}s", ms as f64 / 1000.)
     } else {
         format!("{ms}ms")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::effort_text;
+
+    #[test]
+    fn effort_text_borrows_badges_and_owns_only_unknown_levels() {
+        assert!(matches!(effort_text(None), Cow::Borrowed("—")));
+        assert!(matches!(effort_text(Some("high")), Cow::Borrowed("H")));
+        assert!(matches!(effort_text(Some("max")), Cow::Borrowed("MAX")));
+        assert!(matches!(
+            effort_text(Some("ultra")),
+            Cow::Owned(ref level) if level == "ultra"
+        ));
     }
 }

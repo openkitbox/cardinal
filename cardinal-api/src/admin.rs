@@ -1,5 +1,7 @@
 //! Admin-plane response contracts shared with the GUI.
 
+use std::collections::HashMap;
+
 use crate::store;
 
 use crate::catalog::ProbeModel;
@@ -86,6 +88,11 @@ pub struct Bootstrap {
     /// Every provider key across all providers, credential-free.
     pub keys: Vec<store::ProviderKeyView>,
     pub routes: Vec<store::RouteRow>,
+    /// Reasoning levels each route actually advertises, keyed by route alias.
+    /// Derived once by the gateway from the same pure function as `/v1/models`;
+    /// the GUI only renders it. Older gateways omit the field.
+    #[serde(default)]
+    pub route_efforts: HashMap<String, Vec<String>>,
     pub rests: Vec<store::RestRow>,
     /// The stored vendor quota readings (instant; the live probe is `/api/quotas`).
     pub quota_snapshots: Vec<KeyQuotaSnapshotRow>,

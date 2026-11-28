@@ -1133,10 +1133,25 @@ impl Admin {
                 store::provider_key_view(row, inflight)
             })
             .collect();
+        let key_models = self.route_cache.all_key_models();
+        // Only chat routes carry reasoning levels; retrieval routes are listed
+        // bare in /v1/models too. Both cache reads degrade to an empty table
+        // when the cache is unreadable, so a derived view never fails bootstrap.
+        let route_efforts: std::collections::HashMap<String, Vec<String>> = self
+            .route_cache
+            .routes_with_kind()
+            .into_iter()
+            .filter(|(_, chat_capable)| *chat_capable)
+            .filter_map(|(route, _)| {
+                let efforts = crate::models::route_efforts(&route, &key_models);
+                (!efforts.is_empty()).then_some((route.alias, efforts))
+            })
+            .collect();
         Ok(Bootstrap {
             providers,
             keys,
             routes: store::list_routes(&self.pool).await?,
+            route_efforts,
             rests: store::list_rests(&self.pool).await?,
             quota_snapshots: self.quota_snapshots().await,
             quota_history: store::list_quota_history(&self.pool).await?,
