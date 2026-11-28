@@ -445,6 +445,7 @@ fn single_window(
         balance: None,
         plan: None,
         details: Vec::new(),
+        active_until: None,
         codex_resets: None,
     }
 }

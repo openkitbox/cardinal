@@ -1149,6 +1149,24 @@ impl ProvidersPage {
                 if let Some(balance) = &quota.balance {
                     this = this.child(balance_row(balance, quota.probed_at, cx));
                 }
+                // A Codex subscription date is one short line, not a meter:
+                // render it only when the probe actually reported one, and let
+                // the text keep its own width instead of spanning the card.
+                if let Some(active_until) = quota.active_until {
+                    let expiry = trend::display_datetime(active_until)
+                        .strftime("%Y-%m-%d %H:%M")
+                        .to_string();
+                    this = this.child(
+                        gpui::div().flex().justify_start().child(
+                            gpui::div()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .text_size(px(11.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("订阅有效至 {expiry}")),
+                        ),
+                    );
+                }
                 if key.auth_kind == "openai_oauth" {
                     let summary = quota
                         .codex_resets

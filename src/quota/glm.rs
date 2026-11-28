@@ -79,6 +79,7 @@ pub(super) fn parse_glm_quota(body: &str) -> Option<KeyQuota> {
         balance: None,
         plan: None,
         details: Vec::new(),
+        active_until: None,
         codex_resets: None,
     })
 }

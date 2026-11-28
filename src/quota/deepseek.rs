@@ -37,6 +37,7 @@ pub(super) fn parse_deepseek_balance(body: &str) -> Option<KeyQuota> {
         }),
         plan: None,
         details: Vec::new(),
+        active_until: None,
         codex_resets: None,
     })
 }

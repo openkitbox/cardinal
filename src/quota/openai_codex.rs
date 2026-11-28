@@ -23,6 +23,7 @@ use super::key_quota::{CodexResetDisplay, CodexResetSummary};
 use crate::upstream::OpenaiBearer;
 
 const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const SUBSCRIPTIONS_URL: &str = "https://chatgpt.com/backend-api/subscriptions";
 const RESET_DETAILS_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 const RESET_CONSUME_URL: &str =
     "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume";
@@ -87,6 +88,7 @@ pub(crate) fn parse_codex_usage(body: &[u8], now: Timestamp) -> Option<KeyQuota>
             balance: None,
             plan: None,
             details: Vec::new(),
+            active_until: None,
             codex_resets: None,
         });
     }
@@ -112,6 +114,7 @@ pub(crate) fn parse_codex_usage(body: &[u8], now: Timestamp) -> Option<KeyQuota>
         balance: None,
         plan: None,
         details: Vec::new(),
+        active_until: None,
         codex_resets: None,
     })
 }
@@ -154,6 +157,8 @@ pub async fn fetch_openai_codex_quota(
         );
         return None;
     };
+    quota.active_until =
+        fetch_codex_active_until(bearer, key_id, transport, dns, proxy, version).await;
     match fetch_openai_codex_resets(bearer, transport, dns, proxy, version).await {
         Ok(details) => {
             quota.codex_resets = Some(CodexResetSummary {
@@ -175,6 +180,46 @@ pub async fn fetch_openai_codex_quota(
         Err(error) => tracing::warn!(key_id, %error, "Codex reset-credit probe unavailable"),
     }
     Some(quota)
+}
+
+/// Best-effort subscription validity read. Failures leave the usage reading
+/// intact and only produce fixed-text warnings: no upstream body, account id
+/// or bearer is ever logged.
+async fn fetch_codex_active_until(
+    bearer: &OpenaiBearer,
+    key_id: i64,
+    transport: &crate::upstream::transport::Transport,
+    dns: crate::upstream::Dns,
+    proxy: Option<&crate::upstream::ProxySpec>,
+    version: &str,
+) -> Option<Timestamp> {
+    let Ok(mut url) = reqwest::Url::parse(SUBSCRIPTIONS_URL) else {
+        tracing::warn!(key_id, "Codex subscription probe: invalid endpoint");
+        return None;
+    };
+    url.query_pairs_mut()
+        .append_pair("account_id", &bearer.account_id);
+    let (status, body) =
+        match crate::probe::codex_get(url.as_str(), bearer, transport, dns, proxy, version).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                tracing::warn!(key_id, "Codex subscription probe: request failed");
+                return None;
+            }
+        };
+    if !(200..300).contains(&status) {
+        tracing::warn!(
+            key_id,
+            status,
+            "Codex subscription probe: upstream rejected the call"
+        );
+        return None;
+    }
+    let active_until = parse_codex_active_until(body.as_bytes());
+    if active_until.is_none() {
+        tracing::warn!(key_id, "Codex subscription probe: invalid active_until");
+    }
+    active_until
 }
 
 /// Fetch reset-credit details for an authenticated Codex account.
@@ -387,4 +432,11 @@ fn credits_fund_overage(root: &Value) -> bool {
     funded
         && flag("credits", "overage_limit_reached") != Some(true)
         && flag("spend_control", "reached") != Some(true)
+}
+
+/// Read only the top-level `active_until`: `will_renew` and entitlement dates
+/// describe a possible renewal, not how long the subscription remains valid.
+fn parse_codex_active_until(body: &[u8]) -> Option<Timestamp> {
+    let root: Value = serde_json::from_slice(body).ok()?;
+    date_field(&root, "active_until")
 }

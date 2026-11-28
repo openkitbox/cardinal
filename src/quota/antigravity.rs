@@ -52,6 +52,7 @@ pub async fn fetch_antigravity_quota(
         balance: None,
         plan: project.tier,
         details: Vec::new(),
+        active_until: None,
         codex_resets: None,
     })
 }

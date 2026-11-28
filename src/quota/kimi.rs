@@ -29,6 +29,7 @@ pub(super) fn parse_kimi_balance(body: &str) -> Option<KeyQuota> {
         }),
         plan: None,
         details: Vec::new(),
+        active_until: None,
         codex_resets: None,
     })
 }
@@ -200,6 +201,7 @@ pub(super) fn parse_kimi_code_usages(body: &str) -> Option<KeyQuota> {
             balance: None,
             plan: None,
             details: Vec::new(),
+            active_until: None,
             codex_resets: None,
         })
     }

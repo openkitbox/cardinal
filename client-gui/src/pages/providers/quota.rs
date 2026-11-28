@@ -112,6 +112,10 @@ pub(super) struct KeyQuotaView {
     pub(super) plan: Option<String>,
     /// Display-ready info lines (plan, expiry, usage counters).
     pub(super) details: Vec<String>,
+    /// When a Codex subscription is valid until. A refresh replaces this with
+    /// its own reading instead of keeping the previous value; `None` hides the
+    /// card line entirely.
+    pub(super) active_until: Option<Timestamp>,
     /// When this reading was probed (snapshot time; a live refresh stamps now).
     pub(super) probed_at: Timestamp,
 }
@@ -136,6 +140,7 @@ impl KeyQuotaView {
             codex_resets,
             plan,
             details,
+            active_until,
         } = quota;
         let mut by_window: std::collections::HashMap<&str, Vec<(Timestamp, f64)>> =
             std::collections::HashMap::new();
@@ -163,6 +168,7 @@ impl KeyQuotaView {
             codex_resets,
             plan,
             details,
+            active_until,
             probed_at,
         }
     }
@@ -177,6 +183,7 @@ impl KeyQuotaView {
             codex_resets,
             plan,
             details,
+            active_until,
         } = quota;
         let mut histories: std::collections::HashMap<String, Vec<(Timestamp, f64)>> = self
             .windows
@@ -201,6 +208,7 @@ impl KeyQuotaView {
             codex_resets,
             plan,
             details,
+            active_until,
             probed_at,
         }
     }
