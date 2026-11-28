@@ -2,6 +2,23 @@
 members = ["cardinal-api", "client-gui"]
 resolver = "3"
 
+[workspace.dependencies]
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+dirs = "7"
+jiff = { version = "1", features = ["serde"] }
+jiff-sqlx = { version = "1.0.0", features = ["postgres", "serde"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "query", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.9.0", default-features = false, features = ["postgres", "json", "macros"] }
+thiserror = "2"
+tokio = { version = "1", features = ["time"] }
+toml = "1.1"
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
 [package]
 name = "cardinal"
 version = "0.1.0"
@@ -23,18 +40,18 @@ path = "src/bin/main.rs"
 test-support = []
 
 [dependencies]
-anyhow = "1"
+anyhow = { workspace = true }
 cardinal-api = { path = "cardinal-api" }
 argon2 = "0.6"
 async-stream = "0.3"
 base64 = "0.23"
-bytes = "1"
-jiff = { version = "1", features = ["serde"] }
-jiff-sqlx = { version = "1.0.0", features = ["postgres", "serde"] }
-clap = { version = "4", features = ["derive"] }
+bytes = { workspace = true }
+jiff = { workspace = true }
+jiff-sqlx = { workspace = true }
+clap = { workspace = true }
 crc32fast = "1"
 dashmap = "6"
-dirs = "7"
+dirs = { workspace = true }
 futures = "0.3"
 getrandom = "0.4"
 hex = "0.4"
@@ -47,7 +64,7 @@ nanoid = "0.5"
 regex = "1"
 # Xiaodou RSA2 request/response/webhook signatures (PKCS#1 v1.5 with SHA-256).
 rsa = { version = "0.10", features = ["pkcs1v15"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form", "stream", "query", "http2", "socks"] }
+reqwest = { workspace = true, features = ["form", "http2", "socks"] }
 # mimalloc as the global allocator: frees pages back to the OS ~1s after a
 # burst (glibc retains them for the process lifetime). `no_thp` makes it
 # prctl(PR_SET_THP_DISABLE) itself — under a THP=[always] kernel (Debian 13)
@@ -56,16 +73,16 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "j
 rustfs-mimalloc = { version = "0.7", features = ["no_thp"] }
 salvo = { version = "1.0.1", features = ["server", "http1", "http2", "server-handle", "rustls", "affix-state", "sse", "logging"] }
 secrecy = "0.10"
-serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde = { workspace = true, features = ["rc"] }
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_yaml = "0.9.34"
 sha2 = "0.11"
-sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "json", "uuid", "migrate", "macros"] }
-thiserror = "2"
-tokio = { version = "1", features = ["full", "time"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "uuid", "migrate"] }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
-toml = "1.1"
-tracing = "0.1"
+toml = { workspace = true }
+tracing = { workspace = true }
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter", "time", "local-time"] }
-uuid = { version = "1", features = ["v4", "v5", "serde"] }
+uuid = { workspace = true, features = ["v5", "serde"] }
