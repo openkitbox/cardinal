@@ -43,6 +43,9 @@ pub struct AppState {
     pub activity: crate::activity::ActivitySink,
     /// In-memory quota snapshots for Smart ordering.
     pub smart_cache: relay::SmartCache,
+    /// In-memory session-affinity hints for candidate ordering. Process-local:
+    /// replicas keep independent pins, and a restart drops them.
+    pub sticky: relay::StickyPins,
     /// Per-alias round-robin cursors for Rotate ordering.
     pub rotate_cursors: relay::RotateCursors,
     /// In-memory route/provider/key cache.
@@ -210,7 +213,30 @@ async fn relay_endpoint(
             return;
         }
     };
-    relay_dispatch(response, depot, protocol, body, caller_agent(request)).await;
+    relay_dispatch(
+        response,
+        depot,
+        protocol,
+        body,
+        caller_agent(request),
+        caller_session(request),
+    )
+    .await;
+}
+
+/// Which session the client claims; None when no usable header is present.
+/// This is routing metadata only: never forwarded upstream, logged or returned.
+fn caller_session(request: &Request) -> Option<String> {
+    let pick = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|id| relay::session_id_valid(id))
+            .map(str::to_owned)
+    };
+    pick("x-session-id").or_else(|| pick("x-conversation-id"))
 }
 
 /// Which client the request's User-Agent names; None
@@ -233,6 +259,7 @@ async fn relay_dispatch(
     protocol: ProtocolId,
     body: Value,
     agent: Option<String>,
+    session: Option<String>,
 ) {
     // The principal the gateway_auth hoop verified, moved out of the depot
     // (nothing after this handler reads it). Always present on the /v1 and
@@ -246,6 +273,7 @@ async fn relay_dispatch(
         payload_log: state.payload_log,
         principal,
         agent,
+        session,
     };
 
     let observability = relay::Observability {
@@ -270,6 +298,7 @@ async fn relay_dispatch(
         cursor_usage: &state.cursor_usage,
         trace_ring: &state.trace_ring,
         smart_cache: &state.smart_cache,
+        sticky: &state.sticky,
         rotate_cursors: &state.rotate_cursors,
         route_cache: &state.route_cache,
         rest_cache: &state.rest_cache,
@@ -410,6 +439,7 @@ async fn embeddings(request: &mut Request, response: &mut Response, depot: &mut 
         ProtocolId::OpenAiEmbeddings,
         body,
         caller_agent(request),
+        caller_session(request),
     )
     .await;
 }
@@ -521,6 +551,7 @@ async fn gemini_generate(request: &mut Request, response: &mut Response, depot: 
         ProtocolId::Gemini,
         body,
         caller_agent(request),
+        caller_session(request),
     )
     .await;
 }

@@ -25,6 +25,7 @@ mod route_cache;
 mod run;
 mod smart;
 pub mod smart_cache;
+mod sticky;
 mod streaming;
 pub mod trace;
 mod trace_build;
@@ -47,6 +48,8 @@ pub use rotate::RotateCursors;
 pub use route_cache::RouteCache;
 pub use smart::SmartVerdict;
 pub use smart_cache::SmartCache;
+pub(crate) use sticky::session_id_valid;
+pub use sticky::{Pin, StickyPins};
 pub use trace::{CandidateTrace, DispatchTrace, SkipReason, TraceRing};
 // Constructing a public RelayRequest requires naming this type — re-export it
 // so downstream callers (and tests) don't need their own `llm` dependency.

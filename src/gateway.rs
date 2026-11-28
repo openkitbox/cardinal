@@ -519,6 +519,7 @@ impl Gateway {
             body_log: core.body_log.clone(),
             activity: core.activity.clone(),
             smart_cache: core.smart_cache.clone(),
+            sticky: relay::StickyPins::default(),
             rotate_cursors: core.rotate_cursors.clone(),
             route_cache: core.route_cache.clone(),
             rest_cache: core.rest_cache.clone(),

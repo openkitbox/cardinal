@@ -32,6 +32,7 @@ use super::streaming::{
 use super::ordering::order_ready;
 use super::prepare::ClientIr;
 use super::resolution::{Resolution, resolve};
+use super::sticky::{PinState, promote, session_key};
 use super::trace_build::{TraceInputs, build_trace};
 use super::{CandidateCaps, DispatchEvent, DispatchRequest, LedgerWriter, ProtocolId, SlotKey};
 use super::{capabilities, dispatcher, failover, prompt_cache, trace};
@@ -192,6 +193,7 @@ pub async fn dispatch_at(
         antigravity_tokens,
         trace_ring,
         smart_cache,
+        sticky,
         rotate_cursors,
         route_cache,
         rest_cache,
@@ -354,6 +356,17 @@ pub async fn dispatch_at(
             };
         }
     };
+    // Session affinity is a preference, never a routing authority: the key is
+    // looked up once here and only reorders candidates already judged ready.
+    let sticky_caller = principal.map_or_else(|| "local".to_owned(), |p| p.key_id.to_string());
+    let sticky_scope = alias.as_deref().unwrap_or(model.as_str());
+    let pin_key = session_key(
+        sticky_scope,
+        &sticky_caller,
+        request.session.as_deref(),
+        &request.body,
+    );
+    let pin = sticky.get(&pin_key);
     if secret_skipped > 0 {
         tracing::warn!(
             model = model.as_str(),
@@ -477,6 +490,35 @@ pub async fn dispatch_at(
         "verdict reasons must be position-aligned with the ready list: {} reasons for {} ready",
         reasons.len(),
         ready.len()
+    );
+    // A pinned upstream is hoisted only while it is still in the ready set and
+    // its quota is not exhausted. Resting candidates are partitioned behind
+    // ready long before this point, so a pinned resting entry reads as gone.
+    let pinned_exhausted = pin.as_ref().is_some_and(|pin| {
+        let now = jiff::Timestamp::now();
+        smart_cache.with_snapshots(|snapshots| {
+            snapshots.get(&pin.key_id).is_some_and(|quota| {
+                quota.windows.iter().any(|window| {
+                    window.used_pct >= 100.0 && window.resets_at.is_none_or(|reset| reset > now)
+                })
+            })
+        })
+    });
+    let state = if pinned_exhausted {
+        PinState::Spent
+    } else {
+        PinState::Ready
+    };
+    let (ready, reasons, sticky_why) = promote(ready, reasons, pin.as_ref(), state);
+    tracing::debug!(
+        route = alias.as_deref().unwrap_or(""),
+        session_source = if request.session.is_some() {
+            "header"
+        } else {
+            "seed"
+        },
+        sticky_why,
+        "session affinity candidate order"
     );
     // Rest-first invariant: rest overrides strategy order BY CONSTRUCTION —
     // the partition above ran BEFORE this ordering, so a resting candidate can
@@ -1136,6 +1178,7 @@ pub async fn dispatch_at(
                     // (other (key, model) rows stand — they are about other models).
                     failover.failures().clear(key_id);
                     let _ = rest_cache.clear_for_model(key_id, target_model).await;
+                    sticky.record(&pin_key, key_id, target_model, candidate.service_tier);
                     // Queue the attempt rows for the batched ledger write — the
                     // request path no longer blocks on the INSERT (the Persisted
                     // activity event fires from the flush task, per batch).
@@ -1156,6 +1199,9 @@ pub async fn dispatch_at(
                     usage_rx,
                     cursor,
                 }) => {
+                    // The stream commit point: the upstream accepted and the client
+                    // will receive frames, so this attempt is the session's winner.
+                    sticky.record(&pin_key, key_id, target_model, candidate.service_tier);
                     let (finalize_tx, finalize_rx) = tokio::sync::oneshot::channel();
                     // Streaming post-processing: after the pump ends, take usage → account → clear the rest → queue the ledger rows, all in a background task,
                     // so neither the HTTP nor the in-process entry has to duplicate this.
@@ -1503,6 +1549,12 @@ pub async fn dispatch_at(
             )
         })
     };
+    // Only a real failed attempt invalidates the pin. A 429 from the user's
+    // concurrency cap or an unserved/unpriced route says nothing about the
+    // remembered upstream, so keep the hint for the next request.
+    if !attempts.is_empty() {
+        sticky.clear(&pin_key);
+    }
     ledger.push(attempts);
     match outcome {
         Some((status, message, retry_after_secs)) => {

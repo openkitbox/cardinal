@@ -32,6 +32,9 @@ pub struct RelayRequest {
     /// Which client the request's User-Agent names; None
     /// when the header is absent or the call is in-process.
     pub agent: Option<String>,
+    /// Optional client-claimed session id; routing metadata only, never
+    /// forwarded upstream, logged or echoed.
+    pub session: Option<String>,
 }
 /// Final result of dispatch. The HTTP handler renders it into a response.
 pub enum DispatchOutcome {
@@ -177,6 +180,9 @@ pub struct DispatchDeps<'a> {
     /// In-memory quota snapshots for Smart ordering — no PG read on the
     /// request path.
     pub smart_cache: &'a smart_cache::SmartCache,
+    /// In-memory session-affinity hints: the last upstream that succeeded for a
+    /// session. A preference only; it never bypasses slots, caps or quotas.
+    pub sticky: &'a super::sticky::StickyPins,
     /// Per-alias round-robin cursors for Rotate ordering — one atomic
     /// increment on the request path, no lock, no allocation.
     pub rotate_cursors: &'a rotate::RotateCursors,
