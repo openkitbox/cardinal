@@ -16,6 +16,7 @@
 pub mod anthropic_messages;
 pub mod cursor;
 pub mod effort_clamp;
+pub mod effort_dial;
 pub mod gemini;
 pub mod ir;
 pub mod kiro;

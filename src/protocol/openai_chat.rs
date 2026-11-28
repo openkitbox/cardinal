@@ -43,7 +43,7 @@ impl ChatDialect {
         omit_reasoning_sampling: false,
     };
 
-    /// WorkBuddy's chat endpoint (see the module doc of `relay::capabilities::workbuddy`).
+    /// WorkBuddy's chat endpoint (see the module doc of `crate::capabilities::workbuddy`).
     pub const WORKBUDDY: Self = Self {
         system_first: true,
         developer_as_system: true,

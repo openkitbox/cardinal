@@ -1,7 +1,7 @@
 use jiff::SignedDuration;
 use jiff::Timestamp;
 
-use crate::relay::capabilities::workbuddy::host_build_from_value;
+use crate::capabilities::workbuddy::host_build_from_value;
 
 /// Persisted WorkBuddy OAuth credentials and account identity.
 #[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]

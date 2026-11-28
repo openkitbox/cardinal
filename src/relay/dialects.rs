@@ -15,7 +15,7 @@
 use crate::protocol::ProtocolId;
 use serde_json::Value;
 
-use super::capabilities;
+use crate::capabilities;
 
 /// The upstream speaks GLM (Zhipu). The provider NAME is user-chosen (e.g.
 /// "智谱") so it cannot be relied on alone — the wire endpoint is the factual

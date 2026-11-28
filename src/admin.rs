@@ -283,7 +283,7 @@ pub(crate) fn admin_from_state(state: &crate::api::AppState) -> crate::admin_ops
 /// Save-time endpoint validation: same source as the send-time policy (`Transport`'s limits);
 /// obviously invalid or internal base_urls are rejected before persistence.
 /// Hardcoded-capability vendors additionally keep their base_url contract
-/// (version root, never a protocol leaf — see relay::capabilities).
+/// (version root, never a protocol leaf — see `crate::capabilities`).
 fn validate_base_url(depot: &Depot, name: &str, base_url: &str, response: &mut Response) -> bool {
     // TODO: same as state_pool; change the hot-path expect to returning 500 later.
     let state = depot
@@ -291,7 +291,7 @@ fn validate_base_url(depot: &Depot, name: &str, base_url: &str, response: &mut R
         .expect("app state injected");
     let allow_private = state.transport.limits().allow_private_destinations;
     let result = crate::upstream::transport::validate_saved_endpoint(base_url, allow_private)
-        .and_then(|()| crate::relay::capabilities::validate_base_url(name, base_url));
+        .and_then(|()| crate::capabilities::validate_base_url(name, base_url));
     match result {
         Ok(()) => true,
         Err(error) => {

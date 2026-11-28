@@ -165,7 +165,7 @@ impl Core {
         // the relay's version-root contract fails startup loudly rather than
         // double-appending a protocol leaf into an upstream 404 at relay time.
         for provider in &config.providers {
-            crate::relay::capabilities::validate_base_url(&provider.name, &provider.base_url)?;
+            crate::capabilities::validate_base_url(&provider.name, &provider.base_url)?;
         }
         store::seed_from_config(&pool, &config.providers, &config.prices).await?;
         // Existing rows (GUI/admin-created) predate the version-root contract: a
@@ -173,7 +173,7 @@ impl Core {
         // per offender; DB rows must never block startup.
         for provider in store::list_providers(&pool).await? {
             if let Err(error) =
-                crate::relay::capabilities::validate_base_url(&provider.name, &provider.base_url)
+                crate::capabilities::validate_base_url(&provider.name, &provider.base_url)
             {
                 tracing::warn!(provider = %provider.name, base_url = %provider.base_url, %error, "stored provider violates the base_url contract; fix it in the GUI");
             }
@@ -317,7 +317,7 @@ struct QuotaTokens {
 /// did get, so there is no error to propagate — a bad round simply retries on
 /// the next tick. Rounds are sequential (the join set drains before the next
 /// tick), so concurrent probes can never build up, and the prober touches no
-/// request-path lock: relay dispatch reads snapshots from the database.
+/// request-path lock: relay dispatch reads quota snapshots from SmartCache (the database is the persistent source).
 /// `cancel` ends the loop between ticks at shutdown, before the pool closes.
 ///
 /// A round that produced readings announces
@@ -470,7 +470,7 @@ impl Gateway {
             // syncs prices; tests build routers directly and never fetch.
             crate::prices::start(core.pool.clone(), core.price_cache.clone());
             // Vendor-quota prober: keeps the snapshots the Smart route strategy ranks
-            // by fresh (relay dispatch reads them from the database per request).
+            // by fresh (relay dispatch reads them from SmartCache per request).
             let prober_handle = tokio::spawn(quota_prober(
                 core.pool.clone(),
                 core.smart_cache.clone(),

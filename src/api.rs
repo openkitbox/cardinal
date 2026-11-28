@@ -718,26 +718,6 @@ fn refused_key(key: Option<&str>) -> String {
     }
 }
 
-/// Why a matched key still may not call: the key is disabled, its owning
-/// user is disabled, or the key has expired at `now`. `None` = admitted.
-/// Messages name the key by its label, never by its value. Shared with the
-/// user usage surface (`user_usage`), which admits the same keys.
-pub(crate) fn refusal(principal: &Principal, now: jiff::Timestamp) -> Option<String> {
-    if !principal.key_enabled {
-        return Some(format!("the API key '{}' is disabled", principal.key_label));
-    }
-    if !principal.user_enabled {
-        return Some("the account owning this API key is disabled".to_owned());
-    }
-    if principal
-        .key_expires_at
-        .is_some_and(|expires_at| expires_at <= now)
-    {
-        return Some(format!("the API key '{}' has expired", principal.key_label));
-    }
-    None
-}
-
 /// Turn the request away with 401 and log why (the access Logger already
 /// logs the request line).
 fn refuse(request: &Request, response: &mut Response, ctrl: &mut FlowCtrl, reason: String) {
@@ -761,7 +741,7 @@ fn refuse(request: &Request, response: &mut Response, ctrl: &mut FlowCtrl, reaso
 /// Every request needs a gateway key: there is no loopback or self-naming
 /// fallback, so an unmatched or absent key is a 401 wherever it comes from.
 /// A matched key is still refused (401) when it or its user is disabled or
-/// the key has expired ([`refusal`]). A DB failure is not an auth failure:
+/// the key has expired ([`crate::billing::admission::refusal`]). A DB failure is not an auth failure:
 /// 503, so monitoring can tell the two apart.
 #[handler]
 async fn gateway_auth(
@@ -807,7 +787,7 @@ async fn gateway_auth(
         refuse(request, response, ctrl, reason);
         return;
     };
-    if let Some(reason) = refusal(&principal, jiff::Timestamp::now()) {
+    if let Some(reason) = crate::billing::admission::refusal(&principal, jiff::Timestamp::now()) {
         refuse(request, response, ctrl, reason);
         return;
     }

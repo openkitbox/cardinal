@@ -13,7 +13,7 @@
 use anyhow::Context as _;
 pub use cardinal_api::catalog::{ProbeModel, deserialize_rate_multiplier};
 
-use crate::relay::capabilities::{Build, WorkbuddyCredential, workbuddy_headers};
+use crate::capabilities::{Build, WorkbuddyCredential, workbuddy_headers};
 use crate::upstream::ProxySpec;
 use crate::upstream::codex_version::CodexClientVersion;
 
@@ -642,7 +642,7 @@ pub async fn fetch_workbuddy_models(
         .and_then(|url| url.host_str().map(str::to_owned))
         .ok_or_else(|| anyhow::anyhow!("WorkBuddy endpoint is invalid"))?;
     anyhow::ensure!(
-        crate::relay::capabilities::workbuddy::host_allowed(build, &host),
+        crate::capabilities::workbuddy::host_allowed(build, &host),
         "WorkBuddy endpoint host is not allowed"
     );
     let headers = workbuddy_headers(build, credential, None);

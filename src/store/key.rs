@@ -1070,7 +1070,7 @@ async fn insert_key_row(
             "auth_kind \"openai_oauth\" requires a provider with protocol \"openai_responses\" (got {protocol:?})"
         ),
         AuthKind::WorkbuddyOauth => {
-            let (vendor, _) = crate::relay::capabilities::provider_kind(&provider_name);
+            let (vendor, _) = crate::capabilities::provider_kind(&provider_name);
             anyhow::ensure!(
                 vendor == "workbuddy"
                     && matches!(protocol.as_str(), "openai_chat" | "anthropic_messages"),

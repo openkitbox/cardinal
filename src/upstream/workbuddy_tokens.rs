@@ -12,7 +12,7 @@ use jiff::Timestamp;
 use sqlx::PgPool;
 use tokio::sync::Mutex;
 
-use crate::relay::capabilities::workbuddy::{Build, normalize_credential_origin};
+use crate::capabilities::workbuddy::{Build, normalize_credential_origin};
 use crate::store;
 use crate::upstream::ProxySpec;
 use crate::workbuddy::WorkbuddyOAuth;

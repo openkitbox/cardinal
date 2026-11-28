@@ -18,11 +18,13 @@ use super::prepare::{ClientIr, PreparedBody, WireTweaks, chat_dialect, prepare_t
 use super::streaming::{CursorHandle, RelayOutcome, StreamPump};
 
 use super::{PromptCache, ProtocolId};
-use super::{capabilities, failover, optional, prompt_cache};
+use super::{failover, optional, prompt_cache};
+use crate::capabilities;
 use crate::credentials::KeyCredential;
 use crate::openai_tier::OpenAiServiceTier;
 use crate::protocol::{self, ProtocolError, TargetView};
 use crate::translation;
+use crate::translation::effort_dial::EffortDial;
 use crate::translation::ir::Effort;
 use crate::upstream::ProxySpec;
 use crate::upstream::antigravity_tokens::AntigravityTokens;
@@ -191,7 +193,7 @@ pub(super) struct AttemptContext<'a> {
     /// 路由层固定 effort 档位;`None` = 直连或 legacy 路由(快照 clamp)。
     pub(super) route_efforts: Option<&'a [Effort]>,
     /// 当前候选 (provider, model family) 的 effort 方言。
-    pub(super) dial: capabilities::EffortDial,
+    pub(super) dial: EffortDial,
     /// Kiro only: this candidate's token plumbing. `None` for every non-Kiro
     /// protocol, which therefore never touches the token manager or PG.
     pub(super) kiro: Option<KiroDeps<'a>>,

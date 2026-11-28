@@ -3,9 +3,11 @@
 use super::ProtocolId;
 use super::dialects::{ChatFixups, fill_missing_reasoning, join_split_tool_call_turns};
 
-use super::{capabilities, prompt_cache};
+use super::prompt_cache;
+use crate::capabilities;
 use crate::protocol::{self, ProtocolError, TargetView};
 use crate::translation;
+use crate::translation::effort_dial::EffortDial;
 use crate::translation::ir::Effort;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -27,7 +29,7 @@ pub(super) struct WireTweaks<'a> {
     /// 路由层固定 effort 档位;`None` = legacy(快照 clamp)。
     pub(super) route_efforts: Option<&'a [Effort]>,
     /// 当前候选的 effort 方言。
-    pub(super) dial: capabilities::EffortDial,
+    pub(super) dial: EffortDial,
     /// Chat wire dialect for vendor-specific passthrough and translation.
     pub(super) chat_dialect: protocol::openai_chat::ChatDialect,
     /// Kiro only: the KAS body's `profileArn` — the live bundle's account

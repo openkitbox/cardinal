@@ -8,9 +8,9 @@ use crate::upstream::Dns;
 use crate::upstream::ProxySpec;
 use crate::upstream::transport::Transport;
 
-use crate::relay::capabilities::workbuddy::Build;
-use crate::relay::capabilities::workbuddy::validate_base_origin;
-use crate::relay::capabilities::workbuddy::validate_login_url;
+use crate::capabilities::workbuddy::Build;
+use crate::capabilities::workbuddy::validate_base_origin;
+use crate::capabilities::workbuddy::validate_login_url;
 
 use super::oauth::WorkbuddyOAuth;
 
@@ -241,7 +241,7 @@ impl Client {
         current: &WorkbuddyOAuth,
         proxy: Option<&ProxySpec>,
     ) -> Result<WorkbuddyOAuth, WorkbuddyError> {
-        let build = crate::relay::capabilities::workbuddy::host_build_from_value(base)
+        let build = crate::capabilities::workbuddy::host_build_from_value(base)
             .ok_or_else(|| invalid_host("WorkBuddy base URL"))?;
         if !validate_base_origin(build, base) {
             return Err(invalid_host("WorkBuddy base URL"));
@@ -250,7 +250,7 @@ impl Client {
             .domain
             .as_deref()
             .map(|domain| {
-                crate::relay::capabilities::workbuddy::normalize_credential_origin(build, domain)
+                crate::capabilities::workbuddy::normalize_credential_origin(build, domain)
                     .ok_or_else(|| invalid_host("stored OAuth domain"))
             })
             .transpose()?;
@@ -494,7 +494,7 @@ fn token_from(
         Build::for_platform(build.platform).ok_or_else(|| invalid_host("WorkBuddy build"))?;
     let domain = optional_text(data, "domain")
         .map(|domain| {
-            crate::relay::capabilities::workbuddy::normalize_credential_origin(selected, &domain)
+            crate::capabilities::workbuddy::normalize_credential_origin(selected, &domain)
                 .ok_or_else(|| invalid_host("OAuth domain"))
         })
         .transpose()?;
@@ -538,7 +538,7 @@ fn merge_refresh(
         .as_deref()
         .or(current_domain)
         .and_then(|domain| {
-            crate::relay::capabilities::workbuddy::normalize_credential_origin(build, domain)
+            crate::capabilities::workbuddy::normalize_credential_origin(build, domain)
         });
     if domain.is_none() {
         return Err(invalid_host("OAuth domain"));

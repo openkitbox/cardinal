@@ -27,6 +27,7 @@ pub mod api;
 mod auth_limits;
 pub mod billing;
 pub mod body_log;
+pub mod capabilities;
 pub mod client;
 pub mod config;
 pub mod credentials;

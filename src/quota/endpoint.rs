@@ -132,68 +132,66 @@ pub(super) fn sort_windows(windows: &mut [QuotaWindow]) {
 /// The quota endpoint for a provider row, or `None` when the name has no
 /// quota source or the base_url is not a valid http(s) URL.
 fn quota_endpoint(provider_name: &str, base_url: &str) -> Option<Endpoint> {
-    let origin = crate::relay::capabilities::origin_of(base_url)?;
-    Some(
-        match crate::relay::capabilities::provider_kind(provider_name) {
-            ("glm", _) => Endpoint {
-                url: format!("{origin}/api/monitor/usage/quota/limit"),
-                bare_auth: true,
-                speculative: false,
-                parse: parse_glm_quota,
-            },
-            ("deepseek", _) => Endpoint {
-                url: format!("{origin}/user/balance"),
-                bare_auth: false,
-                speculative: false,
-                parse: parse_deepseek_balance,
-            },
-            ("kimi", false) => Endpoint {
-                url: format!("{origin}/v1/users/me/balance"),
-                bare_auth: false,
-                speculative: false,
-                parse: parse_kimi_balance,
-            },
-            ("kimi", true) => Endpoint {
-                url: format!("{origin}/coding/v1/usages"),
-                bare_auth: false,
-                speculative: false,
-                parse: parse_kimi_code_usages,
-            },
-            // OpenCode Go only: Zen (`/zen`) is pay-as-you-go and has no quota
-            // windows.
-            ("opencode", _) => {
-                let base = base_url.trim_end_matches('/');
-                if !(base.ends_with("/zen/go") || base.contains("/zen/go/")) {
-                    return None;
-                }
-                Endpoint {
-                    url: format!("{origin}/zen/go/v1/usage"),
-                    bare_auth: false,
-                    speculative: false,
-                    parse: parse_opencode_go_quota,
-                }
-            }
-            // Command Code: a plan key (Studio / sign-in) reports its 5-hour and
-            // weekly windows plus the dollars left on the month's credits; a
-            // pay-as-you-go key has no windows (and only ever a balance).
-            ("commandcode", _) => Endpoint {
-                url: format!("{origin}/alpha/billing/credits"),
-                bare_auth: false,
-                speculative: false,
-                parse: parse_commandcode_quota,
-            },
-            // Official vendor APIs expose no per-key balance.
-            ("anthropic" | "openai" | "gemini" | "kiro" | "workbuddy", _) => return None,
-            // Any other (custom) name: many third-party relays run sub2api,
-            // whose `/v1/usage` reports the key's wallet / quota / plan.
-            _ => Endpoint {
-                url: format!("{origin}/v1/usage"),
-                bare_auth: false,
-                speculative: true,
-                parse: parse_sub2api_usage,
-            },
+    let origin = crate::capabilities::origin_of(base_url)?;
+    Some(match crate::capabilities::provider_kind(provider_name) {
+        ("glm", _) => Endpoint {
+            url: format!("{origin}/api/monitor/usage/quota/limit"),
+            bare_auth: true,
+            speculative: false,
+            parse: parse_glm_quota,
         },
-    )
+        ("deepseek", _) => Endpoint {
+            url: format!("{origin}/user/balance"),
+            bare_auth: false,
+            speculative: false,
+            parse: parse_deepseek_balance,
+        },
+        ("kimi", false) => Endpoint {
+            url: format!("{origin}/v1/users/me/balance"),
+            bare_auth: false,
+            speculative: false,
+            parse: parse_kimi_balance,
+        },
+        ("kimi", true) => Endpoint {
+            url: format!("{origin}/coding/v1/usages"),
+            bare_auth: false,
+            speculative: false,
+            parse: parse_kimi_code_usages,
+        },
+        // OpenCode Go only: Zen (`/zen`) is pay-as-you-go and has no quota
+        // windows.
+        ("opencode", _) => {
+            let base = base_url.trim_end_matches('/');
+            if !(base.ends_with("/zen/go") || base.contains("/zen/go/")) {
+                return None;
+            }
+            Endpoint {
+                url: format!("{origin}/zen/go/v1/usage"),
+                bare_auth: false,
+                speculative: false,
+                parse: parse_opencode_go_quota,
+            }
+        }
+        // Command Code: a plan key (Studio / sign-in) reports its 5-hour and
+        // weekly windows plus the dollars left on the month's credits; a
+        // pay-as-you-go key has no windows (and only ever a balance).
+        ("commandcode", _) => Endpoint {
+            url: format!("{origin}/alpha/billing/credits"),
+            bare_auth: false,
+            speculative: false,
+            parse: parse_commandcode_quota,
+        },
+        // Official vendor APIs expose no per-key balance.
+        ("anthropic" | "openai" | "gemini" | "kiro" | "workbuddy", _) => return None,
+        // Any other (custom) name: many third-party relays run sub2api,
+        // whose `/v1/usage` reports the key's wallet / quota / plan.
+        _ => Endpoint {
+            url: format!("{origin}/v1/usage"),
+            bare_auth: false,
+            speculative: true,
+            parse: parse_sub2api_usage,
+        },
+    })
 }
 
 /// Read a response body with a hard byte cap (mirrors `probe::read_bounded` —

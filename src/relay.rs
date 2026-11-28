@@ -5,7 +5,6 @@
 mod attempt;
 mod attempt_log;
 mod candidates;
-pub mod capabilities;
 mod dialects;
 mod dispatch;
 pub mod dispatcher;

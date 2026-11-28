@@ -312,7 +312,7 @@ pub fn resolve_key_credential<'a>(
             Ok(KeyCredential::OpenaiOauth(oauth))
         }
         AuthKind::WorkbuddyOauth => {
-            let (vendor, _) = crate::relay::capabilities::provider_kind(provider_name);
+            let (vendor, _) = crate::capabilities::provider_kind(provider_name);
             anyhow::ensure!(
                 vendor == "workbuddy" && matches!(protocol, "openai_chat" | "anthropic_messages"),
                 "auth_kind \"workbuddy_oauth\" requires a WorkBuddy provider with protocol \"openai_chat\" or \"anthropic_messages\" (got provider {provider_name:?}, protocol {protocol:?})"

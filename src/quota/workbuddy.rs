@@ -29,12 +29,12 @@ use super::QuotaWindow;
 use super::endpoint::MAX_BODY;
 use super::endpoint::PROBE_TIMEOUT;
 
+use crate::capabilities::Build;
+use crate::capabilities::WorkbuddyCredential;
+use crate::capabilities::workbuddy::host_allowed;
+use crate::capabilities::workbuddy_headers;
 use crate::protocol::Prepared;
 use crate::protocol::ProtocolId;
-use crate::relay::capabilities::Build;
-use crate::relay::capabilities::WorkbuddyCredential;
-use crate::relay::capabilities::workbuddy::host_allowed;
-use crate::relay::capabilities::workbuddy_headers;
 use crate::store;
 use crate::store::ProviderKeyRow;
 use crate::upstream::Dns;

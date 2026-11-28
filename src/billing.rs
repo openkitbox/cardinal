@@ -20,9 +20,11 @@
 //! no stored "estimated" flag: a charge on estimated usage is recognisable
 //! from the ledger row's upstream `protocol` (`'kiro'` or `'cursor'`).
 //!
-//! Division of labour with `api::refusal`: authentication decides whether an
+//! Division of labour with `billing::admission::refusal`: authentication decides whether an
 //! identity is valid (key/user enabled, not expired); [`admit`] decides
 //! whether a valid identity may spend on the requested model.
+
+pub(crate) mod admission;
 
 use crate::metering::UsageCertainty;
 use crate::protocol::ProtocolId;

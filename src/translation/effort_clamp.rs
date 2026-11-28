@@ -6,13 +6,13 @@
 //!
 //! Shaping walks two vocabulary layers: the route's configured level list
 //! (authoritative once set, legacy snapshot otherwise) and the vendor
-//! dialect's measured accepted set ([`crate::relay::capabilities::EffortDial`]),
+//! dialect's measured accepted set ([`crate::translation::effort_dial::EffortDial`]),
 //! which also encodes how the explicit-off state reaches the wire.
 
 use serde_json::Value;
 
+use super::effort_dial::{Accepted, EffortDial, OffPolicy};
 use crate::protocol::ProtocolId;
-use crate::relay::capabilities::{Accepted, EffortDial, OffPolicy};
 use crate::translation::ir::Effort;
 
 /// Where a planned rewrite lands in the wire body.

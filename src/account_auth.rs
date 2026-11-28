@@ -1172,7 +1172,7 @@ async fn ordinary_key_login(request: &mut Request, depot: &Depot) -> AuthResult<
             AuthError::Unavailable
         })?
         .ok_or(AuthError::Unauthorized)?;
-    if crate::api::refusal(&principal, Timestamp::now()).is_some() {
+    if crate::billing::admission::refusal(&principal, Timestamp::now()).is_some() {
         return Err(AuthError::Unauthorized);
     }
     issue_session(

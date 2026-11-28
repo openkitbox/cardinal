@@ -101,7 +101,7 @@ fn bearer_token(value: &str) -> Option<&str> {
 
 /// Resolve the usage scope of a raw authenticated key without accepting client
 /// input. The admin key is refused, as is a key the relay hoop would refuse
-/// (disabled key or user, expired key — [`crate::api::refusal`]).
+/// (disabled key or user, expired key — [`crate::billing::admission::refusal`]).
 fn user_scope(
     token: &str,
     principal: &Principal,
@@ -111,7 +111,7 @@ fn user_scope(
     if is_admin_key(token, admin_key) {
         return Err("admin key is not valid for user usage".to_owned());
     }
-    match crate::api::refusal(principal, now) {
+    match crate::billing::admission::refusal(principal, now) {
         Some(reason) => Err(reason),
         None => Ok(UserScope::key(principal)),
     }

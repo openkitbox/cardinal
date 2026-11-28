@@ -1,7 +1,8 @@
 //! Pure policy decisions: service tiers, reasoning effort, retry and call budgets.
 
 use super::ProtocolId;
-use super::{capabilities, failover};
+use super::failover;
+use crate::capabilities;
 use crate::openai_tier::OpenAiServiceTier;
 use crate::protocol;
 use crate::translation::ir::Effort;

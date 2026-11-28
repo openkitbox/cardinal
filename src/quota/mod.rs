@@ -1,7 +1,7 @@
 //! Vendor quota / balance probing (admin plane), a sibling of [`crate::probe`].
 //!
-//! Hardcoded BY PROVIDER NAME (the `relay::capabilities` convention): names
-//! are normalized by `relay::capabilities::provider_kind` — the vendor is the
+//! Hardcoded BY PROVIDER NAME (the `capabilities` convention): names
+//! are normalized by `crate::capabilities::provider_kind` — the vendor is the
 //! first '-'-segment, a "code" segment marks the Coding Plan variant, and a
 //! region suffix ("-intl") only changes the base_url host, never the quota
 //! knowledge. "glm" (either variant) exposes plan quota windows, "deepseek"
