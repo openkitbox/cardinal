@@ -21,8 +21,8 @@ use super::payload::{
     PAYLOAD_TARGET, RequestCapture, push_capture, render_payload_bounded, truncate_payload,
 };
 use super::policy::{
-    CODEX_FAILED_TERMINAL_RETRY_DELAY, MAX_RETRY_PAUSE, call_budget,
-    codex_failed_terminal_retry_eligible, extract_effort, service_tier_allowed,
+    MAX_RETRY_PAUSE, call_budget, codex_failed_terminal_retry_delay, extract_effort,
+    service_tier_allowed,
 };
 
 use super::streaming::{
@@ -874,8 +874,7 @@ pub async fn dispatch_at(
         // account: Rate ×3 anywhere) run inside this loop; the dispatcher slot
         // guard is held across them.
         let mut retried = 0u32;
-        let mut fresh_connection = false;
-        let mut failed_terminal_retried = false;
+        let mut codex_failed_terminal_retries = 0;
         // Zhipu GLM passthrough fixup: the 5.x always-thinking models reject
         // `thinking: {"type": "disabled"}` (HTTP 400, code 1210 — "该模型始终思考，
         // 不支持关闭思考；请使用 low、high 或 max"). The field never reaches the
@@ -1050,7 +1049,7 @@ pub async fn dispatch_at(
                     &mut client_ir,
                     &request_id,
                     deadline,
-                    fresh_connection,
+                    codex_failed_terminal_retries != 0,
                 )
                 .await;
                 watchdog.disarm();
@@ -1343,23 +1342,24 @@ pub async fn dispatch_at(
                     // is safe to replay on the same candidate. Keep this outside
                     // the generic failover taxonomy: it neither cools the key nor
                     // transfers the request, and each try retains its own row.
-                    if codex_failed_terminal_retry_eligible(
+                    if let Some(delay) = codex_failed_terminal_retry_delay(
                         codex,
                         request.stream,
-                        failed_terminal_retried,
+                        codex_failed_terminal_retries,
                         &error,
                         deadline.saturating_duration_since(std::time::Instant::now()),
                     ) {
-                        failed_terminal_retried = true;
-                        fresh_connection = true;
+                        codex_failed_terminal_retries += 1;
                         tracing::info!(
                             request_id = %request_id,
                             provider = provider.name.as_str(),
                             key = candidate.key.label.as_str(),
                             model = target_model,
-                            "Codex stream failed before commit; retrying once on a fresh connection"
+                            retry = codex_failed_terminal_retries,
+                            delay_ms = delay.as_millis() as u64,
+                            "Codex stream failed before commit; retrying on a fresh connection"
                         );
-                        tokio::time::sleep(CODEX_FAILED_TERMINAL_RETRY_DELAY).await;
+                        tokio::time::sleep(delay).await;
                         continue;
                     }
                     // The client disappeared: record the row for the ledger and stop —

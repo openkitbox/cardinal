@@ -135,30 +135,33 @@ pub fn extract_effort(protocol: ProtocolId, body: &Value) -> Option<String> {
 /// In-place retries of the last candidate never pause longer than this.
 pub(super) const MAX_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(8);
 
-/// Codex can emit a pre-commit failed terminal while the connection itself is
-/// still unhealthy. Give the same request one fresh-connection retry.
-pub(super) const CODEX_FAILED_TERMINAL_RETRY_DELAY: std::time::Duration =
-    std::time::Duration::from_secs(1);
+/// Back off between pre-commit Codex failures. Dispatch has not exposed the
+/// stream to the client, so it can replay on the same candidate with a fresh
+/// connection. The schedule bounds the number of replays.
+const CODEX_FAILED_TERMINAL_RETRY_DELAYS: [std::time::Duration; 2] = [
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+];
 
-/// Whether a failed streaming Codex attempt has enough budget for its one
-/// fresh-connection replay. Keeping this decision pure makes the narrow retry
-/// contract explicit and leaves the dispatch loop responsible only for waiting
-/// and carrying the retry state.
-pub(super) fn codex_failed_terminal_retry_eligible(
+#[must_use]
+pub(super) fn codex_failed_terminal_retry_delay(
     is_codex: bool,
     is_streaming: bool,
-    already_retried: bool,
+    retries: usize,
     error: &failover::AttemptError,
     remaining: std::time::Duration,
-) -> bool {
-    is_codex
-        && is_streaming
-        && !already_retried
-        && remaining >= CODEX_FAILED_TERMINAL_RETRY_DELAY
-        && matches!(
+) -> Option<std::time::Duration> {
+    if !is_codex
+        || !is_streaming
+        || !matches!(
             error,
             failover::AttemptError::UpstreamTerminal(protocol::Terminal::Failed)
         )
+    {
+        return None;
+    }
+    let delay = *CODEX_FAILED_TERMINAL_RETRY_DELAYS.get(retries)?;
+    (delay < remaining).then_some(delay)
 }
 
 /// Whole-call budget for a retrieval request. The transport's `total` is an
