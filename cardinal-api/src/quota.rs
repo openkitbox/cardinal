@@ -83,8 +83,8 @@ pub struct KeyQuota {
     /// upstream credit ids stay in the short-lived admin action response.
     #[serde(default)]
     pub codex_resets: Option<CodexResetSummary>,
-    /// When a ChatGPT subscription is valid until, as reported by the Codex
-    /// backend. Not a renewal promise: the vendor may not auto-renew it.
+    /// When the current subscription is valid until, as reported by the
+    /// vendor (Codex or OpenCode Go OAuth). Not a renewal or quota reset date.
     #[serde(default)]
     pub active_until: Option<Timestamp>,
 }

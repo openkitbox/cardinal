@@ -189,14 +189,15 @@ impl Core {
         let smart_cache = relay::SmartCache::new();
         // Seed the cache from PG so a restart does not wait for the first probe
         // round — Smart routes fall back to stored order only until this load.
+        let seed_started_at = jiff::Timestamp::now();
         match store::list_quota_snapshots(&pool).await {
             Ok(rows) => {
-                let snapshots: std::collections::HashMap<i64, crate::quota::KeyQuota> = rows
-                    .into_iter()
-                    .map(|(key_id, quota, _)| (key_id, quota))
-                    .collect();
-                if !snapshots.is_empty() {
-                    smart_cache.refresh(snapshots);
+                if !rows.is_empty() {
+                    let snapshots: std::collections::HashMap<_, _> = rows
+                        .into_iter()
+                        .map(|(key_id, quota, probed_at)| (key_id, (quota, probed_at)))
+                        .collect();
+                    smart_cache.refresh(seed_started_at, snapshots);
                 }
             }
             Err(error) => {

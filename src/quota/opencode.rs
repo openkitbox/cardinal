@@ -1,5 +1,18 @@
+use std::time::Instant;
+
+use jiff::Timestamp;
+use serde_json::Value;
+
+use crate::opencode::OpencodeOAuth;
+use crate::opencode::is_opencode_console_url;
+use crate::upstream::Dns;
+use crate::upstream::ProxySpec;
+use crate::upstream::transport::Transport;
+
 use super::KeyQuota;
 use super::QuotaWindow;
+use super::endpoint::MAX_BODY;
+use super::endpoint::PROBE_TIMEOUT;
 
 /// OpenCode Go plan usage (`/zen/go/v1/usage`):
 /// `{"usage":{"rolling":{"status":"ok","percent":37,"resetsAt":"<RFC3339>"},
@@ -59,4 +72,66 @@ pub(super) fn parse_opencode_go_quota(body: &str) -> Option<KeyQuota> {
             codex_resets: None,
         })
     }
+}
+
+/// Read the validity of the current Go subscription, not its renewal date or
+/// a usage reset. A missing result must not discard the account's usage.
+pub(crate) async fn fetch_opencode_go_active_until(
+    bundle: &OpencodeOAuth,
+    dns: Dns,
+    transport: &Transport,
+    proxy: Option<&ProxySpec>,
+    refresh_deadline: Instant,
+) -> Option<Timestamp> {
+    let deadline = subscription_deadline(Instant::now(), refresh_deadline)?;
+    if !is_opencode_console_url(&bundle.server) {
+        tracing::warn!("OpenCode Go subscription probe: invalid console URL");
+        return None;
+    }
+    // The guard normalizes the stored URL; never append a path to its raw text.
+    let url = "https://opencode.ai/console/api/go/status";
+    let mut headers = vec![("authorization", format!("Bearer {}", bundle.access_token))];
+    if let Some(org_id) = &bundle.org_id {
+        headers.push(("x-opencode-org-id", org_id.clone()));
+    }
+    // The transport's opening timeout alone does not cover DNS/proxy setup.
+    let body = tokio::time::timeout_at(deadline.into(), async {
+        let response = transport
+            .send_get_with_headers_with_proxy(url, dns, &headers, &[], proxy, deadline)
+            .await
+            .map_err(|_| "request failed")?;
+        if !response.status().is_success() {
+            return Err("unexpected HTTP status");
+        }
+        transport
+            .read_body(response, MAX_BODY, deadline)
+            .await
+            .map_err(|_| "unreadable response")
+    })
+    .await;
+    match body {
+        Ok(Ok(body)) => parse_opencode_subscription(&body),
+        Ok(Err(reason)) => {
+            tracing::debug!(reason, "OpenCode Go subscription probe failed");
+            None
+        }
+        Err(_) => {
+            tracing::debug!("OpenCode Go subscription probe timed out");
+            None
+        }
+    }
+}
+
+fn subscription_deadline(now: Instant, refresh_deadline: Instant) -> Option<Instant> {
+    (now < refresh_deadline).then(|| refresh_deadline.min(now + PROBE_TIMEOUT))
+}
+
+fn parse_opencode_subscription(body: &[u8]) -> Option<Timestamp> {
+    let response: Value = serde_json::from_slice(body).ok()?;
+    response
+        .get("access")?
+        .get("endsAt")?
+        .as_str()?
+        .parse()
+        .ok()
 }

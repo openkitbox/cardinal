@@ -58,6 +58,8 @@ pub struct ConcurrencyView {
 pub struct KeyQuotaRow {
     pub key_id: i64,
     pub quota: KeyQuota,
+    /// When the gateway sampled the vendor reading, not when it published it.
+    pub fetched_at: jiff::Timestamp,
 }
 
 /// One key's stored quota snapshot ([`Admin::quota_snapshots`]): the last

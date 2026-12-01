@@ -129,6 +129,15 @@ pub(super) fn sort_windows(windows: &mut [QuotaWindow]) {
     windows.sort_by_key(|window| window.period_minutes.unwrap_or(i64::MAX));
 }
 
+/// Whether a provider row uses Go rather than pay-as-you-go Zen.
+pub(crate) fn is_opencode_go(provider_name: &str, base_url: &str) -> bool {
+    crate::capabilities::provider_kind(provider_name).0 == "opencode"
+        && reqwest::Url::parse(base_url.trim()).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.path().trim_end_matches('/') == "/zen/go"
+        })
+}
+
 /// The quota endpoint for a provider row, or `None` when the name has no
 /// quota source or the base_url is not a valid http(s) URL.
 fn quota_endpoint(provider_name: &str, base_url: &str) -> Option<Endpoint> {
@@ -160,18 +169,13 @@ fn quota_endpoint(provider_name: &str, base_url: &str) -> Option<Endpoint> {
         },
         // OpenCode Go only: Zen (`/zen`) is pay-as-you-go and has no quota
         // windows.
-        ("opencode", _) => {
-            let base = base_url.trim_end_matches('/');
-            if !(base.ends_with("/zen/go") || base.contains("/zen/go/")) {
-                return None;
-            }
-            Endpoint {
-                url: format!("{origin}/zen/go/v1/usage"),
-                bare_auth: false,
-                speculative: false,
-                parse: parse_opencode_go_quota,
-            }
-        }
+        ("opencode", _) if is_opencode_go(provider_name, base_url) => Endpoint {
+            url: format!("{origin}/zen/go/v1/usage"),
+            bare_auth: false,
+            speculative: false,
+            parse: parse_opencode_go_quota,
+        },
+        ("opencode", _) => return None,
         // Command Code: a plan key (Studio / sign-in) reports its 5-hour and
         // weekly windows plus the dollars left on the month's credits; a
         // pay-as-you-go key has no windows (and only ever a balance).

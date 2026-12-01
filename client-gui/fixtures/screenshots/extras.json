@@ -50,6 +50,7 @@
   "quotas": [
     {
       "key_id": 10,
+      "fetched_at": "2026-11-17T00:06:00Z",
       "quota": {
         "windows": [
           {
@@ -77,6 +78,7 @@
     },
     {
       "key_id": 12,
+      "fetched_at": "2026-11-17T00:06:00Z",
       "quota": {
         "windows": [
           {

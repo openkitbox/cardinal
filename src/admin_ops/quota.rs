@@ -7,6 +7,8 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 
 use sqlx::PgPool;
 
@@ -21,6 +23,9 @@ use crate::store;
 /// stay bounded — a table-wide DELETE per round would be exactly the write
 /// amplification this gate exists to remove.
 const QUOTA_HISTORY_PRUNE_INTERVAL_MS: i64 = 60 * 60 * 1000;
+/// Leave room in the GUI's 30-second request budget for the normal usage read
+/// (up to 8 seconds) and response handling. Only the optional read is capped.
+const OPENCODE_SUBSCRIPTION_BUDGET: Duration = Duration::from_secs(18);
 
 /// Low-frequency gate for the quota-history prune: the instant (unix millis)
 /// from which the next prune may run. This is scheduling, not data — the rows,
@@ -255,26 +260,48 @@ pub(super) async fn probe_key_reading(
         QuotaSource::Cursor(tokens) => {
             quota::fetch_cursor_quota(pool, tokens, key, provider_dns, proxy).await
         }
-        QuotaSource::Opencode(tokens) => match tokens.resolve(pool, key_id, proxy).await {
-            Ok(bundle) => {
-                quota::fetch_quota(
-                    &provider.name,
-                    &provider.base_url,
-                    &bundle.access_token,
-                    bundle.org_id.as_deref(),
-                    provider_dns,
-                    transport,
-                    proxy,
-                )
-                .await
+        QuotaSource::Opencode(tokens) => {
+            let deadline = Instant::now() + OPENCODE_SUBSCRIPTION_BUDGET;
+            match tokens.resolve(pool, key_id, proxy).await {
+                Ok(bundle) => {
+                    // Read subscription first so it cannot delay publication of
+                    // a usage sample once that sample has been taken.
+                    let active_until = if quota::is_opencode_go(&provider.name, &provider.base_url)
+                    {
+                        quota::fetch_opencode_go_active_until(
+                            &bundle,
+                            provider_dns,
+                            transport,
+                            proxy,
+                            deadline,
+                        )
+                        .await
+                    } else {
+                        None
+                    };
+                    let mut reading = quota::fetch_quota(
+                        &provider.name,
+                        &provider.base_url,
+                        &bundle.access_token,
+                        bundle.org_id.as_deref(),
+                        provider_dns,
+                        transport,
+                        proxy,
+                    )
+                    .await;
+                    if let Some(quota) = reading.as_mut() {
+                        quota.active_until = active_until;
+                    }
+                    reading
+                }
+                Err(error) => {
+                    // Quota is decorative: a credential-plane failure
+                    // only costs this round's reading.
+                    tracing::warn!(key_id, error = %error, "quota probe: OpenCode bearer unavailable");
+                    None
+                }
             }
-            Err(error) => {
-                // Quota is decorative: a credential-plane failure
-                // only costs this round's reading.
-                tracing::warn!(key_id, error = %error, "quota probe: OpenCode bearer unavailable");
-                None
-            }
-        },
+        }
         QuotaSource::Openai {
             tokens,
             codex_version,
@@ -356,6 +383,7 @@ pub async fn probe_all_quotas(
     transport: &crate::upstream::transport::Transport,
     tokens: &QuotaProbeTokens,
 ) -> Vec<KeyQuotaRow> {
+    let started_at = jiff::Timestamp::now();
     let providers = match store::list_providers(pool).await {
         Ok(providers) => providers,
         Err(error) => {
@@ -416,7 +444,11 @@ pub async fn probe_all_quotas(
         match joined {
             Ok((key_id, probed_at, Some(quota))) => {
                 persist_quota_reading(pool, key_id, probed_at, &quota).await;
-                quotas.push(KeyQuotaRow { key_id, quota });
+                quotas.push(KeyQuotaRow {
+                    key_id,
+                    quota,
+                    fetched_at: probed_at,
+                });
             }
             Ok((key_id, _, None)) => tracing::debug!(key_id, "quota probe: no reading"),
             Err(error) => tracing::warn!(%error, "quota probe task panicked"),
@@ -439,11 +471,11 @@ pub async fn probe_all_quotas(
     // Feed the in-memory cache so Smart routes see the fresh readings on the
     // very next dispatch — no PG round-trip on the request path.
     if let Some(cache) = smart_cache {
-        let snapshots: std::collections::HashMap<i64, crate::quota::KeyQuota> = quotas
+        let snapshots: std::collections::HashMap<_, _> = quotas
             .iter()
-            .map(|row| (row.key_id, row.quota.clone()))
+            .map(|row| (row.key_id, (row.quota.clone(), row.fetched_at)))
             .collect();
-        cache.refresh(snapshots);
+        cache.refresh(started_at, snapshots);
     }
     quotas
 }

@@ -814,23 +814,28 @@ fn begin_key_refresh(refreshing: &mut HashSet<i64>, key_exists: bool, key_id: i6
     key_exists && refreshing.insert(key_id)
 }
 
-/// Merge one freshly probed reading into its one card. `now` is taken once at
-/// the call boundary so every window of this reading shares a stamp; an
-/// existing view keeps its recorded history via [`KeyQuotaView::live`]. Pure
-/// over the card slice: `false` means the key left the list before the probe
-/// landed and nothing changed.
+/// Merge a newer reading using its server sample time, keeping the card's
+/// recorded history via [`KeyQuotaView::live`]. An absent card or an equal or
+/// older reading leaves the view unchanged.
 fn merge_key_quota(
     cards: &mut [KeyCardData],
     key_id: i64,
     quota: KeyQuota,
-    now: Timestamp,
+    fetched_at: Timestamp,
 ) -> bool {
     let Some(card) = cards.iter_mut().find(|card| card.key.id == key_id) else {
         return false;
     };
+    if card
+        .quota
+        .as_ref()
+        .is_some_and(|previous| previous.probed_at >= fetched_at)
+    {
+        return false;
+    }
     card.quota = Some(match card.quota.take() {
-        Some(previous) => previous.live(quota, now),
-        None => KeyQuotaView::new(quota, now, &[], &[]),
+        Some(previous) => previous.live(quota, fetched_at),
+        None => KeyQuotaView::new(quota, fetched_at, &[], &[]),
     });
     true
 }
@@ -1084,12 +1089,10 @@ impl ProvidersPage {
         .detach();
     }
 
-    /// Probe vendors in the background and merge the fresh readings by key id
-    /// (a fresh reading stamps `now` as its probe time; the probe side also
-    /// persists the snapshot for the next load). Failures are invisible — a key
-    /// without a reading simply renders no meter. Merging is by key id into
-    /// whatever list is loaded when the probe lands, so no generation guard is
-    /// needed.
+    /// Probe vendors in the background and merge newer readings by key id and
+    /// server sample time. The probe also persists snapshots for the next load.
+    /// Missing readings leave the current view alone. Merging is into whatever
+    /// list is loaded when the probe lands, so no generation guard is needed.
     /// Known transient: a reload that started before the probe lands can finish
     /// after it and briefly repaint the older snapshot — the probe already
     /// upserted the reading, so the next reload self-heals. A generation guard
@@ -1105,13 +1108,8 @@ impl ProvidersPage {
                 let (Ok(quotas), LoadState::Loaded(data)) = (result, &mut page.state) else {
                     return;
                 };
-                let quotas: HashMap<i64, KeyQuota> = quotas
-                    .into_iter()
-                    .map(|row| (row.key_id, row.quota))
-                    .collect();
-                let now = crate::time::now();
-                for (key_id, quota) in quotas {
-                    merge_key_quota(&mut data.keys, key_id, quota, now);
+                for row in quotas {
+                    merge_key_quota(&mut data.keys, row.key_id, row.quota, row.fetched_at);
                 }
                 cx.notify();
             })
@@ -1145,7 +1143,7 @@ impl ProvidersPage {
                 match result {
                     Ok(Some(row)) => {
                         if let LoadState::Loaded(data) = &mut page.state {
-                            merge_key_quota(&mut data.keys, key_id, row.quota, crate::time::now());
+                            merge_key_quota(&mut data.keys, row.key_id, row.quota, row.fetched_at);
                         }
                         if let Some(handle) = handle {
                             notify_success(handle, cx, format!("账号 {key_id} 额度已刷新"));

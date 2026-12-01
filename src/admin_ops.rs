@@ -885,6 +885,7 @@ impl Admin {
     /// clients converge on the persisted reading. The table-wide history
     /// prune stays with the full round.
     pub async fn refresh_key_quota(&self, key_id: i64) -> anyhow::Result<Option<KeyQuotaRow>> {
+        let started_at = jiff::Timestamp::now();
         let keys = store::list_keys_by_ids(&self.pool, &[key_id]).await?;
         let Some(mut key) = keys.into_iter().next() else {
             return Err(NoSuchKey(key_id).into());
@@ -926,13 +927,19 @@ impl Admin {
         .await;
         if let Some(quota) = &quota {
             persist_quota_reading(&self.pool, key_id, probed_at, quota).await;
+            self.smart_cache
+                .refresh_one(key_id, probed_at, Some(quota.clone()));
         } else {
             tracing::debug!(key_id, "single-key quota probe: no reading");
+            self.smart_cache.refresh_one(key_id, started_at, None);
         }
-        self.smart_cache.refresh_one(key_id, quota.clone());
         self.invalidate_snapshot().await;
         self.activity.quota_refreshed();
-        Ok(quota.map(|quota| KeyQuotaRow { key_id, quota }))
+        Ok(quota.map(|quota| KeyQuotaRow {
+            key_id,
+            quota,
+            fetched_at: probed_at,
+        }))
     }
 
     /// Stored quota snapshots (key id, last reading, probe time) for the GUI's

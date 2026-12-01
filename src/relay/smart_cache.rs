@@ -6,11 +6,13 @@
 //! persistent store — startup seeds from `gateway_key_quota_snapshots`.
 //!
 //! Ownership: one instance on `Core`, shared with relay via `DispatchDeps`.
-//! The prober writes, relay reads. No ordering logic lives here — this is
-//! a dumb store; `smart::order` stays the single computation site.
+//! The prober writes, relay reads. This cache orders publications by freshness;
+//! `smart::order` alone ranks route candidates.
 
 use std::collections::HashMap;
 use std::sync::RwLock;
+
+use jiff::Timestamp;
 
 use crate::quota::KeyQuota;
 
@@ -18,7 +20,65 @@ use crate::quota::KeyQuota;
 /// dispatch. The RwLock is never held across an await.
 #[derive(Clone, Default)]
 pub struct SmartCache {
-    inner: std::sync::Arc<RwLock<HashMap<i64, KeyQuota>>>,
+    inner: std::sync::Arc<RwLock<Snapshots>>,
+}
+
+#[derive(Default)]
+struct Snapshots {
+    quotas: HashMap<i64, KeyQuota>,
+    // Newest start time among published full rounds. Keys without a newer
+    // timestamp reject writes at or below this floor.
+    deletion_floor: Option<Timestamp>,
+    // Only times newer than the floor: a sample if its quota exists, otherwise
+    // a single-probe failure. Dispatch only borrows the quota map.
+    key_observed_at: HashMap<i64, Timestamp>,
+}
+
+impl Snapshots {
+    fn publish(&mut self, key_id: i64, observed_at: Timestamp, quota: Option<KeyQuota>) {
+        let previous = self
+            .key_observed_at
+            .get(&key_id)
+            .copied()
+            .or(self.deletion_floor);
+        if previous.is_some_and(|previous| previous >= observed_at) {
+            return;
+        }
+        self.key_observed_at.insert(key_id, observed_at);
+        if let Some(quota) = quota {
+            self.quotas.insert(key_id, quota);
+        } else {
+            self.quotas.remove(&key_id);
+        }
+    }
+
+    fn publish_round(
+        &mut self,
+        started_at: Timestamp,
+        readings: HashMap<i64, (KeyQuota, Timestamp)>,
+    ) {
+        let advances_floor = self.deletion_floor.is_none_or(|floor| started_at > floor);
+        if advances_floor {
+            // A missing reading evicts a pre-round snapshot, but not one
+            // sampled after the round began by a concurrent refresh.
+            self.quotas.retain(|key_id, _| {
+                readings.contains_key(key_id)
+                    || self
+                        .key_observed_at
+                        .get(key_id)
+                        .is_some_and(|&sampled_at| sampled_at > started_at)
+            });
+        }
+        for (key_id, (quota, sampled_at)) in readings {
+            self.publish(key_id, sampled_at, Some(quota));
+        }
+        if advances_floor {
+            // Apply the new floor after merging its own readings so startup
+            // can seed historical DB snapshots. The floor now covers old times.
+            self.deletion_floor = Some(started_at);
+            self.key_observed_at.retain(|_, time| *time > started_at);
+        }
+    }
 }
 
 impl SmartCache {
@@ -26,37 +86,28 @@ impl SmartCache {
         Self::default()
     }
 
-    /// Replace all snapshots wholesale. Called once per probe round — NOT
-    /// on the request path.
+    /// Publish a full probe round without replacing newer samples or evicting
+    /// concurrent samples absent from this round. Not on the request path.
     ///
     /// Lock poisoning degrades instead of panicking (consistent with the
     /// other caches): a poisoned write keeps the previous snapshots and logs,
     /// since stale-but-present quota data beats crashing the process.
-    pub fn refresh(&self, snapshots: HashMap<i64, KeyQuota>) {
+    pub fn refresh(&self, started_at: Timestamp, readings: HashMap<i64, (KeyQuota, Timestamp)>) {
         match self.inner.write() {
-            Ok(mut guard) => *guard = snapshots,
+            Ok(mut guard) => guard.publish_round(started_at, readings),
             Err(_) => {
                 tracing::warn!("smart cache lock poisoned on refresh; keeping previous snapshots");
             }
         }
     }
 
-    /// Update one key's snapshot without touching the others. Used by the
-    /// single-key admin refresh, where a wholesale [`Self::refresh`] would
-    /// erase every other key's reading from Smart's view. `None` removes the
-    /// key (no reading), so ordering falls back to stored order for it.
+    /// Update one key with a newer sample, or remove its reading on failure
+    /// only if the attempt started after that reading was sampled.
     ///
     /// Lock poisoning degrades like [`Self::refresh`]: keep the old data.
-    pub fn refresh_one(&self, key_id: i64, quota: Option<KeyQuota>) {
+    pub fn refresh_one(&self, key_id: i64, observed_at: Timestamp, quota: Option<KeyQuota>) {
         match self.inner.write() {
-            Ok(mut guard) => match quota {
-                Some(quota) => {
-                    guard.insert(key_id, quota);
-                }
-                None => {
-                    guard.remove(&key_id);
-                }
-            },
+            Ok(mut guard) => guard.publish(key_id, observed_at, quota),
             Err(_) => {
                 tracing::warn!(
                     key_id,
@@ -78,7 +129,7 @@ impl SmartCache {
         read: impl FnOnce(&HashMap<i64, KeyQuota>) -> Output,
     ) -> Output {
         match self.inner.read() {
-            Ok(guard) => read(&guard),
+            Ok(guard) => read(&guard.quotas),
             Err(_) => {
                 tracing::warn!("smart cache lock poisoned on read; dispatching without quota data");
                 read(&HashMap::new())
