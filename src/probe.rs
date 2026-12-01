@@ -273,9 +273,9 @@ fn normalize_modalities(values: Vec<String>) -> Vec<String> {
 /// skipped, and a Gemini entry whose `supportedGenerationMethods` exists but
 /// lacks `generateContent` (embedding/Imagen/Veo models) is skipped; optional
 /// attributes (context window, output cap, extra input modalities, effort
-/// levels) are kept when the list carries them, under either naming (see
-/// [`ProbeModel`]). Display names (`name`/`display_name`/`label`) are ignored
-/// — callers show the id only.
+/// levels) are kept when the list carries them, under either naming (including
+/// models.dev v2 `capabilities.reasoning.effort`; see [`ProbeModel`]). Display
+/// names (`name`/`display_name`/`label`) are ignored — callers show the id only.
 fn parse_models(body: &str) -> anyhow::Result<Vec<ProbeModel>> {
     #[derive(serde::Deserialize)]
     struct List {
@@ -314,12 +314,14 @@ fn parse_models(body: &str) -> anyhow::Result<Vec<ProbeModel>> {
         think_efforts: Option<EffortBlock>,
         /// Kimi's alternate spelling: `reasoning.effort.valid` + `default`.
         reasoning: Option<Reasoning>,
+        /// models.dev v2 catalog shape: `capabilities.reasoning.effort`.
+        capabilities: Option<Capabilities>,
     }
     #[derive(serde::Deserialize)]
     struct Modalities {
         input: Vec<String>,
     }
-    #[derive(serde::Deserialize)]
+    #[derive(Default, serde::Deserialize)]
     struct EffortBlock {
         #[serde(default)]
         supported_levels: Vec<String>,
@@ -337,6 +339,15 @@ fn parse_models(body: &str) -> anyhow::Result<Vec<ProbeModel>> {
     #[derive(serde::Deserialize)]
     struct Reasoning {
         effort: Option<EffortBlock>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Capabilities {
+        reasoning: Option<ReasoningCapabilities>,
+    }
+    #[derive(serde::Deserialize)]
+    struct ReasoningCapabilities {
+        #[serde(default)]
+        effort: Vec<String>,
     }
     fn token_count(value: serde_json::Value) -> Option<u64> {
         match value {
@@ -393,10 +404,20 @@ fn parse_models(body: &str) -> anyhow::Result<Vec<ProbeModel>> {
                 input_modalities.push("image".into());
             }
             // Vendors publish the same effort data under different names:
-            // DeepSeek `effort.supported_levels`, Kimi `think_efforts.valid_efforts`
+            // models.dev v2 `capabilities.reasoning.effort`, DeepSeek
+            // `effort.supported_levels`, Kimi `think_efforts.valid_efforts`
             // or `reasoning.effort.valid`. Take the first block that actually
             // lists levels, and its matching default.
+            let v2_effort = entry
+                .capabilities
+                .and_then(|capabilities| capabilities.reasoning)
+                .filter(|reasoning| !reasoning.effort.is_empty())
+                .map(|reasoning| EffortBlock {
+                    supported_levels: reasoning.effort,
+                    ..Default::default()
+                });
             let effort = [
+                v2_effort,
                 entry.effort,
                 entry.think_efforts,
                 entry.reasoning.and_then(|reasoning| reasoning.effort),

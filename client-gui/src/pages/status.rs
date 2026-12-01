@@ -6,7 +6,10 @@
 
 use std::time::Duration;
 
-use gpui::{AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, Window};
+use gpui::{
+    AppContext as _, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    Styled, Window, px,
+};
 use gpui_kit::base::{Presence, Transition};
 use gpui_kit::component::tab::{Tab, TabBar};
 
@@ -177,6 +180,12 @@ impl StatusPage {
     }
 }
 
+/// The header is app-owned (no native titlebar drag), so its blank spans move
+/// the window. Both spans need a real height to be hit-testable.
+fn start_window_drag(_: &gpui::MouseDownEvent, window: &mut Window, _: &mut gpui::App) {
+    window.start_window_move();
+}
+
 impl Render for StatusPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.state.read(cx).status_tab;
@@ -213,12 +222,19 @@ impl Render for StatusPage {
             .overflow_hidden()
             .child(
                 gpui::div()
-                    .px_6()
+                    .pr_6()
                     .pt_4()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_4()
+                    .child(
+                        gpui::div()
+                            .w(px(80.))
+                            .h_full()
+                            .flex_none()
+                            .on_mouse_down(gpui::MouseButton::Left, start_window_drag),
+                    )
                     .child(
                         TabBar::new("status-tabs")
                             .underline()
@@ -233,8 +249,14 @@ impl Render for StatusPage {
                     )
                     .child(
                         gpui::div()
-                            .flex()
                             .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .on_mouse_down(gpui::MouseButton::Left, start_window_drag),
+                    )
+                    .child(
+                        gpui::div()
+                            .flex()
                             .min_w_0()
                             .justify_end()
                             .items_center()

@@ -287,9 +287,22 @@ pub fn run(configs: Configs) {
             let bounds = gpui::Bounds::centered(None, size(px(1160.), px(1020.)), cx);
             // Fixed-size window: the layout (300px cards, sidebar) is designed for this
             // exact size, so edge-drag resizing and the zoom button are disabled.
+            // Full-size content: the native titlebar is transparent, so the tab
+            // row is the window's only header. Keep AppKit's traffic lights and
+            // place them on that row, left of the first tab (x 16..68; the
+            // header leaves an 80px span plus a 16px gap before the tabs).
+            // y 24 centers the 12px buttons on the tab labels.
             let options = gpui::WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 is_resizable: true,
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: None,
+                    appears_transparent: true,
+                    traffic_light_position: Some(gpui::point(gpui::px(16.), gpui::px(24.))),
+                }),
+                // The tab row now lives inside AppKit's title region, so it
+                // must own its clicks; the row's blank spans drag the window.
+                app_owns_titlebar_drag: true,
                 ..Default::default()
             };
             open_window(options, cx, |window, cx| {

@@ -2186,48 +2186,6 @@ impl RoutesPage {
             }
         }
     }
-
-    /// Append the gateway-derived reasoning levels to the stage card. The
-    /// picker's model chips mark a model as「推理」; these chips name what the
-    /// route actually supports, in the gateway's canonical spelling, with no
-    /// second derivation in the GUI.
-    fn stage_card_with_efforts(&self, card: Div, data: &RoutesData, cx: &App) -> Div {
-        let border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
-        let chips: Vec<Div> = data
-            .routes
-            .iter()
-            .filter_map(|route| {
-                let efforts = data.route_efforts.get(&route.alias)?;
-                (!efforts.is_empty()).then(|| {
-                    gpui::div()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(border)
-                        .px_2()
-                        .py_0p5()
-                        .text_size(px(11.))
-                        .child(format!("{} · {}", route.alias, efforts.join(" / ")))
-                })
-            })
-            .collect();
-        if chips.is_empty() {
-            return card;
-        }
-        card.child(
-            gpui::div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .px(px(16.))
-                .pb(px(10.))
-                .text_size(px(11.))
-                .text_color(muted)
-                .child("推理档位")
-                .children(chips),
-        )
-    }
 }
 
 impl Render for RoutesPage {
@@ -2238,9 +2196,7 @@ impl Render for RoutesPage {
             LoadState::Loading => frame.child(loading_card(cx)),
             LoadState::Failed(error) => frame.child(error_card(error, cx)),
             LoadState::Loaded(data) => {
-                let stage = self
-                    .stage_card(data, cx)
-                    .map(|card| self.stage_card_with_efforts(card, data, cx));
+                let stage = self.stage_card(data, cx);
                 let frame = frame
                     // The card renders even with no requests yet: the client
                     // chain shows a placeholder and route groups show their

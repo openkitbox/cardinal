@@ -558,6 +558,7 @@ struct StageModel {
 struct StageGroupInputs<'a> {
     route: &'a RouteRow,
     section: &'a StageSection,
+    efforts: &'a [String],
     manage: bool,
     pulse: f32,
     now: Timestamp,
@@ -1139,17 +1140,23 @@ impl RoutesPage {
                     .bg(theme.border),
             );
         for (route, section) in data.routes.iter().zip(model.sections.iter()) {
-            right = right.child(self.stage_group(
-                StageGroupInputs {
-                    route,
-                    section,
-                    manage,
-                    pulse,
-                    now: model.now,
-                    tz: &tz,
-                },
-                cx,
-            ));
+            right = right.child(
+                self.stage_group(
+                    StageGroupInputs {
+                        route,
+                        section,
+                        efforts: data
+                            .route_efforts
+                            .get(&route.alias)
+                            .map_or(&[][..], Vec::as_slice),
+                        manage,
+                        pulse,
+                        now: model.now,
+                        tz: &tz,
+                    },
+                    cx,
+                ),
+            );
         }
 
         Some(
@@ -1174,6 +1181,7 @@ impl RoutesPage {
         let StageGroupInputs {
             route,
             section,
+            efforts,
             manage,
             pulse,
             now,
@@ -1185,18 +1193,6 @@ impl RoutesPage {
         let collapsed = self.collapsed.iter().any(|alias| alias == &route.alias);
         let shares = stats::weighted_shares(&route.entries);
         let summary = group_summary(route, section, now, tz);
-        let strategy_color: Hsla = match route.strategy {
-            RouteStrategy::Smart => gpui::rgb(0x0969da).into(),
-            RouteStrategy::Weighted => gpui::rgb(0x8250df).into(),
-            RouteStrategy::Rotate => gpui::rgb(0x0f766e).into(),
-            RouteStrategy::Ordered => theme.muted_foreground,
-        };
-        let strategy_label = match route.strategy {
-            RouteStrategy::Smart => "智能",
-            RouteStrategy::Weighted => "加权",
-            RouteStrategy::Rotate => "交替",
-            RouteStrategy::Ordered => "顺序",
-        };
         let short: String = route
             .alias
             .chars()
@@ -1236,24 +1232,12 @@ impl RoutesPage {
                     .text_color(theme.foreground)
                     .child(route.alias.clone()),
             )
-            .child(Tag::secondary().child(format!("{} 项", section.accounts.len())))
             .when_some(section.context_window, |this, window| {
-                this.child(
-                    Tag::secondary()
-                        .child(format!("上下文 {}", crate::fmt::humanize_count(window))),
-                )
+                this.child(Tag::secondary().child(crate::fmt::humanize_count(window)))
             })
-            .child(
-                gpui::div()
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(strategy_color)
-                    .px(px(6.))
-                    .py(px(1.))
-                    .text_size(px(10.))
-                    .text_color(strategy_color)
-                    .child(strategy_label),
-            )
+            .when(!efforts.is_empty(), |this| {
+                this.child(Tag::secondary().child(efforts.join(" / ")))
+            })
             .child(gpui::div().flex_1())
             .child(
                 gpui::div()
