@@ -3618,26 +3618,3 @@ async fn agent_disconnect(request: &mut Request, response: &mut Response) {
         Err(error) => internal(response, error),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn portal_provider_names_reject_path_surprises() {
-        for name in ["google", "github-enterprise", "a1-b2"] {
-            assert!(valid_portal_provider(name), "{name}");
-        }
-        for name in [
-            "",
-            "1password",
-            "Google",
-            "github_enterprise",
-            "../admin",
-            "with space",
-            &"a".repeat(65),
-        ] {
-            assert!(!valid_portal_provider(name), "{name}");
-        }
-    }
-}

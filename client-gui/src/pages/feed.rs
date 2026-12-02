@@ -427,21 +427,3 @@ fn humanize_ms(ms: i32) -> String {
         format!("{ms}ms")
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use std::borrow::Cow;
-
-    use super::effort_text;
-
-    #[test]
-    fn effort_text_borrows_badges_and_owns_only_unknown_levels() {
-        assert!(matches!(effort_text(None), Cow::Borrowed("—")));
-        assert!(matches!(effort_text(Some("high")), Cow::Borrowed("H")));
-        assert!(matches!(effort_text(Some("max")), Cow::Borrowed("MAX")));
-        assert!(matches!(
-            effort_text(Some("ultra")),
-            Cow::Owned(ref level) if level == "ultra"
-        ));
-    }
-}

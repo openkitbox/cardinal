@@ -150,6 +150,8 @@ impl KeyQuotaView {
                 .or_default()
                 .push((point.probed_at, point.used_pct));
         }
+        // A non-finite amount (vendor garbage) is no reading at all.
+        let reading = balance.filter(|balance| balance.amount.is_finite());
         Self {
             windows: windows
                 .into_iter()
@@ -161,10 +163,7 @@ impl KeyQuotaView {
                     QuotaWindowView::new(window, history)
                 })
                 .collect(),
-            // A non-finite amount (vendor garbage) is no reading at all.
-            balance: balance
-                .filter(|balance| balance.amount.is_finite())
-                .map(|balance| BalanceView::new(balance, balance_history, probed_at)),
+            balance: reading.map(|balance| BalanceView::new(balance, balance_history, probed_at)),
             codex_resets,
             plan,
             details,
@@ -191,6 +190,8 @@ impl KeyQuotaView {
             .map(|window| (window.name, window.history))
             .collect();
         let reading = balance.filter(|balance| balance.amount.is_finite());
+        // The live endpoint returns no balance series, so a replaced reading
+        // starts a fresh segment; a missing one clears the view.
         let balance = match (self.balance, reading) {
             (Some(previous), Some(balance)) => Some(previous.live(balance, probed_at)),
             (None, Some(balance)) => Some(BalanceView::new(balance, &[], probed_at)),
@@ -211,6 +212,26 @@ impl KeyQuotaView {
             active_until,
             probed_at,
         }
+    }
+}
+
+/// One-line digest of a key's quota for the compact list table: every probed
+/// window as `name used%`, plus the balance amount when the vendor reports a
+/// prepaid balance. Pure over the view model and built only at this render
+/// boundary; the meters, trend charts and reset actions stay in the card view.
+pub(super) fn quota_summary(quota: &KeyQuotaView) -> String {
+    let mut parts: Vec<String> = quota
+        .windows
+        .iter()
+        .map(|window| format!("{} {:.0}%", window.name, window.used_pct))
+        .collect();
+    if let Some(text) = quota.balance.as_ref().map(BalanceView::balance_text) {
+        parts.push(format!("余额 {text}"));
+    }
+    if parts.is_empty() {
+        "—".to_string()
+    } else {
+        parts.join(" · ")
     }
 }
 

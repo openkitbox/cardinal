@@ -38,6 +38,8 @@ enum SceneAction {
     NewKeyForm,
     AntigravityForm,
     EditKeyForm,
+    ListView,
+    ListEditKeyForm,
     SettingsPage(usize),
 }
 
@@ -56,6 +58,11 @@ const SCENES: &[Scene] = &[
         action: SceneAction::None,
     },
     Scene {
+        name: "providers-list",
+        tab: StatusTab::Providers,
+        action: SceneAction::ListView,
+    },
+    Scene {
         name: "providers-form-new",
         tab: StatusTab::Providers,
         action: SceneAction::NewKeyForm,
@@ -69,6 +76,11 @@ const SCENES: &[Scene] = &[
         name: "providers-form-edit",
         tab: StatusTab::Providers,
         action: SceneAction::EditKeyForm,
+    },
+    Scene {
+        name: "providers-list-edit",
+        tab: StatusTab::Providers,
+        action: SceneAction::ListEditKeyForm,
     },
     Scene {
         name: "routes",
@@ -191,6 +203,17 @@ pub(crate) fn run() -> Result<(), String> {
                 status_page.update(app_cx, |page, cx| {
                     page.activate_tab_for_screenshot(scene.tab, cx)
                 });
+                if scene.tab == StatusTab::Providers {
+                    // The headless app is reused across scenes, so a list scene
+                    // would otherwise leave the following scenes in list mode.
+                    let providers = status_page.read(app_cx).providers_entity();
+                    providers.update(app_cx, |page, cx| {
+                        page.set_cards_view_for_screenshot(cx);
+                        if matches!(scene.action, SceneAction::ListEditKeyForm) {
+                            page.clear_key_form_for_screenshot(cx);
+                        }
+                    });
+                }
                 window.render_frame(app_cx);
             })
             .map_err(|e| format!("select tab for {}: {e:#}", scene.name))?;
@@ -251,6 +274,24 @@ pub(crate) fn run() -> Result<(), String> {
                                 )
                             });
                         }
+                        SceneAction::ListView => {
+                            let providers = status_page.read(app_cx).providers_entity();
+                            providers.update(app_cx, |page, cx| {
+                                page.set_list_view_for_screenshot(cx);
+                            });
+                        }
+                        SceneAction::ListEditKeyForm => {
+                            let providers = status_page.read(app_cx).providers_entity();
+                            providers.update(app_cx, |page, cx| {
+                                page.open_key_editor_for_screenshot(
+                                    edit_target.provider_id,
+                                    edit_target.key_id,
+                                    window,
+                                    cx,
+                                );
+                                page.set_list_view_for_screenshot(cx);
+                            });
+                        }
                         SceneAction::SettingsPage(page_ix) => {
                             let settings = status_page.read(app_cx).settings_entity();
                             settings.update(app_cx, |page, cx| {
@@ -291,7 +332,10 @@ pub(crate) fn run() -> Result<(), String> {
         // its credential must not silently produce an empty form. The wait
         // above already gates on the response landing; this keeps the check
         // explicit at the capture boundary.
-        if matches!(scene.action, SceneAction::EditKeyForm) {
+        if matches!(
+            scene.action,
+            SceneAction::EditKeyForm | SceneAction::ListEditKeyForm
+        ) {
             let seen = server.seen_paths();
             let fresh = &seen[requests_before..];
             if !fresh.contains(&edit_target.reveal_path) {
@@ -383,6 +427,10 @@ fn form_open(
             // The reveal response must have landed, not just been requested:
             // the form shows the placeholder until `api_key` is filled in.
             SceneAction::EditKeyForm => page.editor_key_revealed_for_screenshot(),
+            SceneAction::ListView => page.is_list_view_for_screenshot(),
+            SceneAction::ListEditKeyForm => {
+                page.is_list_view_for_screenshot() && page.editor_key_revealed_for_screenshot()
+            }
         }
     })
     .unwrap_or(false)

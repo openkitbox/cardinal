@@ -4,6 +4,7 @@
 //! account, whatever the filter. Pure rendering; all behavior lives in
 //! `super` (the page impl).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
@@ -38,7 +39,7 @@ use super::chip::selectable_chip;
 use super::groups::{group_chips, group_tags};
 use super::kiro_import;
 use super::order::DropSide;
-use super::quota::{codex_reset_row, quota_row};
+use super::quota::{codex_reset_row, quota_row, quota_summary};
 use super::trend;
 use super::{
     AccountLoginForm, AntigravityImportForm, CredentialMode, FormSource, KeyCardData, KeyEditor,
@@ -52,6 +53,20 @@ use crate::pages::{LoadState, card};
 /// Sized for exactly 4 cards per row in the fixed 1380px window:
 /// (1380 − sidebar 220 − page padding 2×24 − 3× gap 20) / 4 = 263.
 const KEY_CARD_WIDTH: f32 = 268.;
+
+/// Fixed column widths of the compact account table. The 977px of cells plus
+/// eight 12px gaps stay inside the fixed window's ~1112px content area (1380 −
+/// sidebar 220 − page padding 48), so no column stretches and long values
+/// ellipsize in place.
+const LIST_COL_ACCOUNT: f32 = 165.;
+const LIST_COL_PROVIDER: f32 = 95.;
+const LIST_COL_IDENTITY: f32 = 175.;
+const LIST_COL_GROUP: f32 = 105.;
+const LIST_COL_CONCURRENCY: f32 = 72.;
+const LIST_COL_QUOTA: f32 = 175.;
+const LIST_COL_STATUS: f32 = 80.;
+const LIST_COL_PROBE: f32 = 70.;
+const LIST_COL_ACTION: f32 = 40.;
 
 /// Width of the add-form Provider trigger; the dropdown menu is pinned to it
 /// so opening the picker does not stretch across the whole card.
@@ -1277,6 +1292,194 @@ impl ProvidersPage {
                 }
             })
             .when_some(grip, |this, grip| this.child(grip))
+    }
+
+    /// The compact list form of the account tab: one fixed-width table row per
+    /// visible account, in the same global order as the card grid. Editing an
+    /// account lifts its existing editor card above the table and leaves that
+    /// account's row out, so a 268px vertical form never distorts a row. The
+    /// table is read-only: no drag/drop wiring and no write path of its own.
+    pub(super) fn key_list(
+        &self,
+        cards: &[&KeyCardData],
+        rests: &HashMap<i64, Vec<RestRow>>,
+        groups: &[KeyGroupView],
+        now: Timestamp,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let editing = self.key_editor.as_ref();
+        let mut list = gpui::div().flex().flex_col().gap_4();
+        if let Some(editor) = editing
+            && let Some(&card_data) = cards.iter().find(|card| card.key.id == editor.key_id)
+        {
+            list = list.child(self.key_editor_card(editor, card_data, groups, cx));
+        }
+        let mut table = gpui::div().flex().flex_col().child(Self::list_header(cx));
+        for &card_data in cards {
+            if editing.is_some_and(|editor| editor.key_id == card_data.key.id) {
+                continue;
+            }
+            let card_rests = rests
+                .get(&card_data.key.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            table = table.child(self.key_list_row(card_data, card_rests, groups, now, cx));
+        }
+        list.child(table)
+    }
+
+    /// One table row. Every cell keeps its column width so all nine columns
+    /// align across rows; long values ellipsize instead of widening a column.
+    fn key_list_row(
+        &self,
+        card_data: &KeyCardData,
+        rests: &[RestRow],
+        groups: &[KeyGroupView],
+        now: Timestamp,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let key = &card_data.key;
+        let provider = &card_data.provider;
+        let spec = spec_for(&provider.name);
+        let live = live_rests(rests, now);
+        let plan = account_plan(
+            key,
+            card_data
+                .quota
+                .as_ref()
+                .and_then(|quota| quota.plan.as_deref()),
+        );
+        let provider_name = match spec {
+            Some(spec) => spec.display.to_string(),
+            None => provider.name.clone(),
+        };
+        let account = gpui::div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(provider_icon_for(provider, spec, 16., cx))
+            .child(
+                gpui::div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(key.label.clone()),
+            );
+        let mut status = gpui::div().flex().items_center().gap_1().child(
+            gpui::div()
+                .text_size(px(12.))
+                .child(if key.enabled { "启用" } else { "停用" }),
+        );
+        if key.archived_at.is_some() {
+            status = status.child(archived_badge(cx));
+        }
+        if !live.is_empty() {
+            status = status.child(Tag::warning().child(format!("冷却 {}", live.len())));
+        }
+        let identity = account_row(key, self.revealed_accounts.contains(&key.id), plan, cx);
+        let probe = card_data
+            .quota
+            .as_ref()
+            .map(|quota| probe_age_label(quota.probed_at, cx));
+        let summary = card_data
+            .quota
+            .as_ref()
+            .map(quota_summary)
+            .unwrap_or_default();
+
+        gpui::div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .py_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(Self::list_cell(LIST_COL_ACCOUNT, account))
+            .child(Self::list_cell(
+                LIST_COL_PROVIDER,
+                gpui::div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(12.))
+                    .child(provider_name),
+            ))
+            .child(Self::list_cell(
+                LIST_COL_IDENTITY,
+                gpui::div().children(identity),
+            ))
+            .child(Self::list_cell(
+                LIST_COL_GROUP,
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .children(group_tags(key.id, groups, cx)),
+            ))
+            .child(Self::list_cell(LIST_COL_CONCURRENCY, concurrency_tag(key)))
+            .child(Self::list_cell(
+                LIST_COL_QUOTA,
+                gpui::div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(11.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(summary),
+            ))
+            .child(Self::list_cell(LIST_COL_STATUS, status))
+            .child(Self::list_cell(LIST_COL_PROBE, gpui::div().children(probe)))
+            .child(Self::list_cell(
+                LIST_COL_ACTION,
+                key_menu_button(provider, key, cx.weak_entity()),
+            ))
+    }
+
+    /// The table header: the same fixed widths as the rows, dimmed and ruled
+    /// off from the data. The action column has no caption (only the ⋯ menu).
+    fn list_header(cx: &App) -> Div {
+        let header = |width: f32, label: &'static str| {
+            Self::list_cell(
+                width,
+                gpui::div()
+                    .text_size(px(11.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label),
+            )
+        };
+        gpui::div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .pb_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(header(LIST_COL_ACCOUNT, "账号"))
+            .child(header(LIST_COL_PROVIDER, "供应商"))
+            .child(header(LIST_COL_IDENTITY, "登录身份 / 计划"))
+            .child(header(LIST_COL_GROUP, "分组"))
+            .child(header(LIST_COL_CONCURRENCY, "并发"))
+            .child(header(LIST_COL_QUOTA, "额度摘要"))
+            .child(header(LIST_COL_STATUS, "状态"))
+            .child(header(LIST_COL_PROBE, "探针时间"))
+            .child(header(LIST_COL_ACTION, "操作"))
+    }
+
+    /// One fixed-width cell. `overflow_hidden` keeps a long label inside its
+    /// column instead of pushing the following columns out of the viewport.
+    fn list_cell(width: f32, content: impl IntoElement) -> Div {
+        gpui::div()
+            .w(px(width))
+            .flex_shrink_0()
+            .min_w_0()
+            .overflow_hidden()
+            .child(content)
     }
 
     /// The card's edit mode: label and model inputs, save/cancel. The

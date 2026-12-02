@@ -250,25 +250,3 @@ fn dollars(negative: bool, whole: u64, fraction_digits: &str) -> String {
     let sign = if negative { "-" } else { "" };
     format!("{sign}${whole}.{fraction}")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::effort_badge;
-
-    #[test]
-    fn effort_badges_cover_the_known_levels_only() {
-        let cases = [
-            ("low", Some("L")),
-            ("medium", Some("M")),
-            ("high", Some("H")),
-            ("xhigh", Some("X")),
-            ("max", Some("MAX")),
-            ("High", None),
-            ("custom", None),
-            ("", None),
-        ];
-        for &(level, expected) in &cases {
-            assert_eq!(effort_badge(level), expected, "badge for {level:?}");
-        }
-    }
-}

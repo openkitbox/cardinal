@@ -94,6 +94,12 @@ impl BalanceView {
         self
     }
 
+    /// Derive the display text from the authoritative reading at the render
+    /// boundary rather than storing a second copy of it.
+    pub(super) fn balance_text(&self) -> String {
+        self.balance.to_string()
+    }
+
     /// Fold the current reading into the segment with the gateway's rule: an
     /// increase opens a new segment, a decrease extends it.
     fn fold(&mut self, probed_at: Timestamp) {

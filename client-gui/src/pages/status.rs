@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use gpui::{
     AppContext as _, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    Styled, Window, px,
+    Styled, Window, prelude::FluentBuilder as _, px,
 };
 use gpui_kit::base::{Presence, Transition};
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -201,6 +201,11 @@ impl Render for StatusPage {
             StatusTab::Keys => self.keys.update(cx, |page, cx| page.actions(cx)),
             StatusTab::Settings => Vec::new(),
         };
+        // The card/list switch belongs to the account tab's tab row, between
+        // the seven tabs and the right-aligned actions. Built before the tree
+        // so the page entity is borrowed once, like `actions` above.
+        let view_switch = (tab == StatusTab::Providers)
+            .then(|| self.providers.update(cx, |page, cx| page.view_switch(cx)));
         let content = match tab {
             StatusTab::Providers => self.providers.clone().into_any_element(),
             StatusTab::Routes => self.routes.clone().into_any_element(),
@@ -247,6 +252,7 @@ impl Render for StatusPage {
                             .children(StatusTab::ALL.map(|tab| Tab::new().label(tab.label())))
                             .font_weight(gpui::FontWeight::SEMIBOLD),
                     )
+                    .when_some(view_switch, |this, switch| this.child(switch))
                     .child(
                         gpui::div()
                             .flex_1()

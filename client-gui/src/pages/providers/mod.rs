@@ -16,7 +16,9 @@
 //! Layout: page state + behavior here; `catalog` = the provider catalog and
 //! variant resolution (pure data/logic), `quota` = quota view models,
 //! `balance` = the prepaid balance meter + depletion chart, `cards` = the card
-//! rendering.
+//! and list renderings. The account tab offers two display modes — a card grid
+//! (the default) and a compact table — held as local view state; both read the
+//! same filter and global order.
 
 mod balance;
 mod cards;
@@ -73,7 +75,7 @@ use quota::{KeyQuotaView, earliest_codex_reset_details};
 
 use crate::pages::{
     LoadState, empty_card, error_card, loading_card, notify_error, notify_success, page_frame,
-    refresh_button,
+    refresh_button, segmented,
 };
 use crate::runtime::GatewayRuntime;
 
@@ -758,6 +760,14 @@ pub(super) struct KeyDrag {
     target: Option<(i64, order::DropSide)>,
 }
 
+/// How the account tab presents its accounts. Local view state like
+/// [`GroupFilter`]: never persisted, a fresh page starts on cards.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AccountView {
+    Cards,
+    List,
+}
+
 /// Upstream API keys, one card each.
 pub struct ProvidersPage {
     state: LoadState<ProvidersData>,
@@ -768,6 +778,8 @@ pub struct ProvidersPage {
     key_editor: Option<KeyEditor>,
     /// Which accounts the 分组 dropdown admits (local view state).
     group_filter: GroupFilter,
+    /// Which display mode the account tab uses. Local view state; not persisted.
+    view: AccountView,
     /// The 分组 dropdown list is open.
     group_list_open: bool,
     /// The 新建分组 card (mutually exclusive with `group_manager`).
@@ -863,6 +875,29 @@ impl ProvidersPage {
         self.open_key_editor(provider_id, key_id, window, cx);
     }
 
+    /// Switch the local display mode to the account list for capture.
+    pub(crate) fn set_list_view_for_screenshot(&mut self, cx: &mut Context<Self>) {
+        self.set_view(AccountView::List, cx);
+    }
+
+    /// Restore the default cards mode so one scene's view choice cannot leak
+    /// into the next scene captured by the same headless app.
+    pub(crate) fn set_cards_view_for_screenshot(&mut self, cx: &mut Context<Self>) {
+        self.set_view(AccountView::Cards, cx);
+    }
+
+    /// Drop a transient add-key form left by an earlier scene so the next
+    /// scene captures a clean page. Screenshot-only; production is unchanged.
+    pub(crate) fn clear_key_form_for_screenshot(&mut self, cx: &mut Context<Self>) {
+        self.key_form = None;
+        cx.notify();
+    }
+
+    /// True once the account list view is active.
+    pub(crate) fn is_list_view_for_screenshot(&self) -> bool {
+        self.view == AccountView::List
+    }
+
     /// Readiness observed by the screenshot tool: the bootstrap has been
     /// applied and a form action has actually taken effect.
     pub(crate) fn is_loaded_for_screenshot(&self) -> bool {
@@ -917,6 +952,28 @@ impl ProvidersPage {
         self.active = active;
     }
 
+    /// The 卡片/列表 switch rendered by the Status container right after the
+    /// status tabs while the account tab is active. A click changes local view
+    /// state only: no reload, no change to filtering or ordering.
+    pub(crate) fn view_switch(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        segmented(
+            "providers-view",
+            &[(AccountView::Cards, "卡片"), (AccountView::List, "列表")],
+            self.view,
+            cx,
+            |page, view, cx| page.set_view(view, cx),
+        )
+        .into_any_element()
+    }
+
+    fn set_view(&mut self, view: AccountView, cx: &mut Context<Self>) {
+        if self.view == view {
+            return;
+        }
+        self.view = view;
+        cx.notify();
+    }
+
     pub fn new(feed: gpui::Entity<crate::activity::ActivityFeed>, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             state: LoadState::Loading,
@@ -925,6 +982,7 @@ impl ProvidersPage {
             key_form: None,
             key_editor: None,
             group_filter: GroupFilter::All,
+            view: AccountView::Cards,
             group_list_open: false,
             group_create: None,
             group_manager: None,
@@ -3944,25 +4002,36 @@ impl Render for ProvidersPage {
                             this.child(empty_card(title, hint, cx))
                         },
                     )
-                    .child({
-                        let visible = data
-                            .keys
-                            .iter()
-                            .filter(|card_data| visibility.admits(card_data.key.id));
-                        let grid = gpui::div().flex().flex_wrap().gap_5();
-                        grid.children(visible.map(|card_data| {
-                            self.key_card(
-                                card_data,
-                                data.rests
-                                    .get(&card_data.key.id)
-                                    .map(Vec::as_slice)
-                                    .unwrap_or(&[]),
-                                &data.groups,
-                                now,
-                                drag,
-                                cx,
-                            )
-                        }))
+                    .child(match self.view {
+                        AccountView::Cards => {
+                            let visible = data
+                                .keys
+                                .iter()
+                                .filter(|card_data| visibility.admits(card_data.key.id));
+                            let grid = gpui::div().flex().flex_wrap().gap_5();
+                            grid.children(visible.map(|card_data| {
+                                self.key_card(
+                                    card_data,
+                                    data.rests
+                                        .get(&card_data.key.id)
+                                        .map(Vec::as_slice)
+                                        .unwrap_or(&[]),
+                                    &data.groups,
+                                    now,
+                                    drag,
+                                    cx,
+                                )
+                            }))
+                        }
+                        AccountView::List => {
+                            // Same filter and global order as the grid, only borrowed.
+                            let visible: Vec<&KeyCardData> = data
+                                .keys
+                                .iter()
+                                .filter(|card_data| visibility.admits(card_data.key.id))
+                                .collect();
+                            self.key_list(&visible, &data.rests, &data.groups, now, cx)
+                        }
                     })
             }
         }

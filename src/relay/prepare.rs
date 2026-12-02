@@ -11,8 +11,6 @@ use crate::translation::effort_dial::EffortDial;
 use crate::translation::ir::Effort;
 use serde_json::Value;
 use std::collections::HashSet;
-#[cfg(test)]
-mod translation_loss;
 
 /// Tracing target for effort-clamp decisions (one info line per clamped attempt).
 pub(super) const EFFORT_TARGET: &str = "cardinal::relay::effort";

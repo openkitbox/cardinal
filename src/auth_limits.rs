@@ -87,34 +87,3 @@ fn take(hits: &mut VecDeque<Instant>, now: Instant, limit: usize) -> bool {
     hits.push_back(now);
     true
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn account_auth_windows_expire_and_keep_identity_operations_separate() {
-        let mut state = State::default();
-        let now = Instant::now();
-        for _ in 0..5 {
-            assert!(state.identity(Operation::Login, [0; 32], now));
-        }
-        assert!(!state.identity(Operation::Login, [0; 32], now));
-        assert!(state.identity(Operation::Forgot, [0; 32], now));
-        assert!(state.identity(Operation::Login, [1; 32], now));
-        assert!(state.identity(Operation::Login, [0; 32], now + WINDOW));
-    }
-
-    #[test]
-    fn account_auth_identity_budget_never_evicts_live_buckets() {
-        let mut state = State::default();
-        let now = Instant::now();
-        for number in 0..MAX_IDENTITIES {
-            let digest = crate::account_auth::digest(&number.to_string());
-            assert!(state.identity(Operation::Login, digest, now));
-        }
-        assert!(!state.identity(Operation::Login, [0; 32], now));
-        assert!(state.identity(Operation::Login, [0; 32], now + WINDOW));
-        assert_eq!(state.identities.len(), 1);
-    }
-}

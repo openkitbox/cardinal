@@ -32,8 +32,10 @@ client-gui/scripts/screenshot-diff.sh  # 只打印变化的场景名；有变化
 | 场景名（PNG 文件名） | 页面 | Tab | 额外动作 |
 | --- | --- | --- | --- |
 | `providers-cards` | 账号卡片网格（含额度/余额曲线） | 账号 | — |
+| `providers-list` | 账号列表（可见账号、列对齐、额度/余额摘要） | 账号 | 切换到列表视图 |
 | `providers-form-new` | 新建账号表单 | 账号 | 打开新增表单 |
 | `providers-form-edit` | 编辑账号表单 | 账号 | 打开已有账号（key 10）的编辑表单 |
+| `providers-list-edit` | 列表上方的编辑表单 | 账号 | 打开编辑表单并切换到列表视图 |
 | `routes` | 路由表 | 路由 | — |
 | `usage` | 概览（KPI + 趋势图） | 概览 | — |
 | `users` | 用户页 | 用户 | — |
