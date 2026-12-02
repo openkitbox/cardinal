@@ -212,9 +212,13 @@ async fn sync_inner(catalog: &Catalog) -> anyhow::Result<()> {
     };
     let mut db_error = None;
     for model in &models {
-        let Some(cost) = index.find(model) else {
+        let primary = index.find(model);
+        let Some(cost) = primary.or_else(|| model_id_majority_cost(&parsed, model)) else {
             continue;
         };
+        if primary.is_none() {
+            tracing::info!(%model, "catalog price: using model-id majority price");
+        }
         if let Err(error) = catalog
             .price_cache
             .upsert(
@@ -340,6 +344,44 @@ fn is_priced(cost: &CostEntry) -> bool {
 /// table doesn't).
 pub(crate) fn bare(key: &str) -> &str {
     key.rsplit('/').next().unwrap_or(key)
+}
+
+/// Last-resort catalog price for an id the maker-only index cannot resolve:
+/// among every listing whose bare lowercase id is this model, take the most
+/// frequent nonzero price tuple. Free listings do not vote. A tie, a single
+/// listing, or no listings leaves the model unpriced — a guessed rate is worse
+/// than a NULL cost. Only the target id's group is tallied, so no per-listing
+/// key is allocated.
+fn model_id_majority_cost(catalog: &CatalogJson, model: &str) -> Option<CostEntry> {
+    let lowered = model.to_lowercase();
+    let target = bare(&lowered);
+    let mut prices: Vec<(CostEntry, usize)> = Vec::new();
+    for provider in catalog.values() {
+        for (id, entry) in &provider.models {
+            let Some(cost) = entry.cost else { continue };
+            if !is_priced(&cost) || !bare(id).eq_ignore_ascii_case(target) {
+                continue;
+            }
+            match prices.iter_mut().find(|(seen, _)| *seen == cost) {
+                Some((_, count)) => *count += 1,
+                None => prices.push((cost, 1)),
+            }
+        }
+    }
+    let mut best: Option<(CostEntry, usize)> = None;
+    let mut tied = false;
+    for (cost, count) in prices {
+        match best {
+            Some((_, best_count)) if count < best_count => {}
+            Some((_, best_count)) if count == best_count => tied = true,
+            _ => {
+                best = Some((cost, count));
+                tied = false;
+            }
+        }
+    }
+    let (cost, count) = best?;
+    (count >= 2 && !tied).then_some(cost)
 }
 
 /// A one-shot lookup index built from a parsed catalog once per sync, never
