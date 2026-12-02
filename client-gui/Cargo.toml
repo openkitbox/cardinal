@@ -42,7 +42,7 @@ required-features = ["screenshot-test"]
 [dependencies]
 cardinal-api = { path = "../cardinal-api", default-features = false }
 gpui = { package = "gpui-pre", version = "0.3" }
-gpui-kit = "0.11"
+gpui-kit = "0.12"
 image = { version = "0.25", optional = true }
 dirs = { workspace = true }
 tracing = { workspace = true }
