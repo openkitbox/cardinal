@@ -17,7 +17,7 @@ use gpui_kit::component::button::Button;
 use cardinal_api::store::KeyGroupView;
 
 use super::ProvidersPage;
-use super::chip::selectable_chip;
+use super::chip::{account_badge, selectable_chip};
 
 /// Which accounts the page shows. Local view state: not persisted, and a
 /// restart returns to [`GroupFilter::All`].
@@ -269,20 +269,7 @@ pub(super) fn group_tags(key_id: i64, groups: &[KeyGroupView], cx: &App) -> Vec<
     groups
         .iter()
         .filter(|group| group.key_ids.contains(&key_id))
-        .map(|group| {
-            gpui::div()
-                .max_w_full()
-                .overflow_hidden()
-                .text_ellipsis()
-                .whitespace_nowrap()
-                .rounded_md()
-                .border_1()
-                .px_1p5()
-                .text_size(px(10.))
-                .border_color(cx.theme().accent)
-                .text_color(cx.theme().muted_foreground)
-                .child(group.name.clone())
-        })
+        .map(|group| account_badge(group.name.as_str(), cx))
         .collect()
 }
 

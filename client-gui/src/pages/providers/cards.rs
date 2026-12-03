@@ -19,7 +19,6 @@ use gpui_kit::component::combobox::{Caret, Combobox};
 use gpui_kit::component::input::{Input, InputState, Textarea};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::searchable_list::SearchableListItem;
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable};
 use jiff::Timestamp;
 
@@ -35,7 +34,7 @@ use super::catalog::{
     AccountLogin, PROTOCOL_CHOICES, PROVIDER_SPECS, ProviderIcon, ProviderSpec, Region,
     imported_logo, spec_for, variant_of_row, variants_of,
 };
-use super::chip::selectable_chip;
+use super::chip::{account_badge, selectable_chip};
 use super::groups::{group_chips, group_tags};
 use super::kiro_import;
 use super::order::DropSide;
@@ -1104,8 +1103,8 @@ impl ProvidersPage {
                     // Concurrency is the account's, not the model's: the card
                     // carries it once, right after the label, however many
                     // models the account serves.
-                    .child(concurrency_tag(key))
-                    .when(archived, |this| this.child(archived_badge(cx)))
+                    .child(concurrency_tag(key, cx))
+                    .when(archived, |this| this.child(account_badge("已归档", cx)))
                     // The quota reading's probe age lives on the title row
                     // (配额 header row removed — the card is one row shorter).
                     // A single-key probe in flight replaces it with a live hint.
@@ -1374,10 +1373,10 @@ impl ProvidersPage {
                 .child(if key.enabled { "启用" } else { "停用" }),
         );
         if key.archived_at.is_some() {
-            status = status.child(archived_badge(cx));
+            status = status.child(account_badge("已归档", cx));
         }
         if !live.is_empty() {
-            status = status.child(Tag::warning().child(format!("冷却 {}", live.len())));
+            status = status.child(account_badge(format!("冷却 {}", live.len()), cx));
         }
         let identity = account_row(key, self.revealed_accounts.contains(&key.id), plan, cx);
         let probe = card_data
@@ -1420,7 +1419,10 @@ impl ProvidersPage {
                     .gap_1()
                     .children(group_tags(key.id, groups, cx)),
             ))
-            .child(Self::list_cell(LIST_COL_CONCURRENCY, concurrency_tag(key)))
+            .child(Self::list_cell(
+                LIST_COL_CONCURRENCY,
+                gpui::div().flex().child(concurrency_tag(key, cx)),
+            ))
             .child(Self::list_cell(
                 LIST_COL_QUOTA,
                 gpui::div()
@@ -1934,7 +1936,7 @@ fn live_rests(rests: &[RestRow], now: Timestamp) -> Vec<&RestRow> {
     rests.iter().filter(|rest| rest.rest_until > now).collect()
 }
 
-/// The cooldown footer: one warning tag per rest row (a whole-key row omits
+/// The cooldown footer: one badge per rest row (a whole-key row omits
 /// the model; the reason rides the tag's tooltip rather than the row, where a
 /// long upstream message would be truncated into noise) plus the 清除 action
 /// that wakes the whole key. `rests` are the [`live_rests`] at `now`; callers
@@ -1963,21 +1965,18 @@ fn rest_tags(
             None => format!("冷却 · {until} 恢复"),
         };
         let id: ElementId = ("rest-tag", index as u64).into();
-        let element = match rest.reason.as_ref().filter(|reason| !reason.is_empty()) {
-            Some(reason) => {
+        let element = account_badge(tag, cx).id(id).when_some(
+            rest.reason.as_ref().filter(|reason| !reason.is_empty()),
+            |badge, reason| {
                 let reason = reason.clone();
-                gpui::div()
-                    .id(id)
-                    .child(Tag::warning().child(tag))
-                    .tooltip(move |_, cx| {
-                        cx.new(|_| StatusTip {
-                            text: reason.clone(),
-                        })
-                        .into()
+                badge.tooltip(move |_, cx| {
+                    cx.new(|_| StatusTip {
+                        text: reason.clone(),
                     })
-            }
-            None => gpui::div().id(id).child(Tag::warning().child(tag)),
-        };
+                    .into()
+                })
+            },
+        );
         footer = footer.child(element);
     }
     // Spacer pushes the clear button to the right edge of the footer row.
@@ -2236,19 +2235,6 @@ fn key_menu(mut menu: PopupMenu, shown: MenuKey, weak: WeakEntity<ProvidersPage>
         )
 }
 
-/// The 已归档 marker on an account header.
-fn archived_badge(cx: &App) -> Div {
-    gpui::div()
-        .flex_none()
-        .rounded_md()
-        .border_1()
-        .px_1p5()
-        .text_size(px(10.))
-        .border_color(cx.theme().accent)
-        .text_color(cx.theme().muted_foreground)
-        .child("已归档")
-}
-
 /// The quota reading's age, shown on the header row next to the label.
 fn probe_age_label(probed_at: Timestamp, cx: &App) -> Div {
     let secs = (crate::time::now() - probed_at).as_secs().max(0);
@@ -2270,12 +2256,12 @@ fn probe_age_label(probed_at: Timestamp, cx: &App) -> Div {
 /// The account's concurrency occupancy, shown once per card on the header row:
 /// concurrency is a limit on the account, so every model it serves shares the
 /// one figure (a per-model row would print the same tag N times).
-fn concurrency_tag(key: &ProviderKeyView) -> Tag {
+fn concurrency_tag(key: &ProviderKeyView, cx: &App) -> Div {
     let text = match key.max_concurrency {
         Some(max) => format!("并发 {}/{}", key.inflight.unwrap_or(0), max),
         None => "并发 不限".to_string(),
     };
-    Tag::secondary().child(text)
+    account_badge(text, cx)
 }
 
 /// The key card's model rows: one line per whitelisted model (`KEY_MODEL_ROWS`
@@ -2581,7 +2567,7 @@ fn tag_row(
     let mut tags = group_tags(key_id, groups, cx);
     tags.extend(variant_markers(provider, cx));
     if proxy_configured {
-        tags.push(variant_marker("代理", cx));
+        tags.push(account_badge("代理", cx));
     }
     if tags.is_empty() {
         return None;
@@ -2670,7 +2656,7 @@ fn account_row(
                 .flex_wrap()
                 .items_center()
                 .gap_1()
-                .child(Tag::secondary().child(kind.to_string()));
+                .child(account_badge(kind, cx));
             if let Some(account) = key.account.as_deref() {
                 row = row.child(
                     gpui::div()
@@ -2684,10 +2670,10 @@ fn account_row(
                 );
             }
             if let Some(organization) = key.organization.as_deref() {
-                row = row.child(Tag::secondary().child(organization.to_string()));
+                row = row.child(account_badge(organization, cx));
             }
             if let Some(plan) = plan {
-                row = row.child(Tag::secondary().child(plan.to_owned()));
+                row = row.child(account_badge(plan, cx));
             }
             Some(row)
         }
@@ -2720,16 +2706,16 @@ fn oauth_account_row(
     let Some(account) = account else {
         let mut row = gpui::div().flex().items_center().gap_1();
         if !kind.is_empty() {
-            row = row.child(Tag::secondary().child(kind));
+            row = row.child(account_badge(kind, cx));
         }
         if show_organization {
             let Some(organization) = key.organization.as_deref() else {
                 return row;
             };
-            row = row.child(Tag::secondary().child(organization.to_string()));
+            row = row.child(account_badge(organization, cx));
         }
         if let Some(plan) = plan {
-            row = row.child(Tag::secondary().child(plan.to_owned()));
+            row = row.child(account_badge(plan, cx));
         }
         return row;
     };
@@ -2770,12 +2756,10 @@ fn oauth_account_row(
         )
         .when(show_organization, |row| {
             row.when_some(key.organization.as_deref(), |row, organization| {
-                row.child(Tag::secondary().child(organization.to_string()))
+                row.child(account_badge(organization, cx))
             })
         })
-        .when_some(plan, |row, plan| {
-            row.child(Tag::secondary().child(plan.to_owned()))
-        })
+        .when_some(plan, |row, plan| row.child(account_badge(plan, cx)))
 }
 
 /// The variant markers of a catalog variant row (kimi/glm only): 区域
@@ -2785,21 +2769,9 @@ fn variant_markers(provider: &ProviderRow, cx: &App) -> Vec<Div> {
     let Some((region, coding_plan)) = variant_of_row(&provider.name, &provider.base_url) else {
         return Vec::new();
     };
-    let mut markers: Vec<Div> = vec![variant_marker(region.label(), cx)];
+    let mut markers = vec![account_badge(region.label(), cx)];
     if coding_plan {
-        markers.push(variant_marker("Coding Plan", cx));
+        markers.push(account_badge("Coding Plan", cx));
     }
     markers
-}
-
-fn variant_marker(text: &'static str, cx: &App) -> Div {
-    gpui::div()
-        .flex_none()
-        .rounded_md()
-        .border_1()
-        .px_1p5()
-        .text_size(px(10.))
-        .border_color(cx.theme().accent)
-        .text_color(cx.theme().muted_foreground)
-        .child(text)
 }
