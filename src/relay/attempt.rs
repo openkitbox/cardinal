@@ -1258,7 +1258,10 @@ pub(super) async fn attempt_json(
     if observed.terminal != protocol::Terminal::Completed
         && observed.terminal != protocol::Terminal::Incomplete
     {
-        return Err(failover::AttemptError::UpstreamTerminal(observed.terminal));
+        return Err(failover::AttemptError::UpstreamTerminal {
+            terminal: observed.terminal,
+            codex_diagnostic: None,
+        });
     }
     if observed.usage.is_none()
         && let Some(handle) = cursor

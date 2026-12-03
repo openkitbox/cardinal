@@ -9,6 +9,7 @@ use std::ops::ControlFlow;
 
 use tokio_util::sync::CancellationToken;
 
+use crate::protocol::openai_responses::ResponsesFailureDiagnostic;
 use crate::protocol::sse::RawFrame;
 use crate::protocol::wire::WireFrame;
 use crate::protocol::{self, ProtocolId, Terminal};
@@ -186,12 +187,24 @@ pub(super) enum HoldSignal {
     Aborted,
     /// The upstream emitted a terminal failure before the commit point. It must
     /// not fail over as an indistinguishable stream death or become success.
-    UpstreamTerminal(protocol::Terminal),
+    UpstreamTerminal {
+        terminal: Terminal,
+        diagnostic: Option<ResponsesFailureDiagnostic>,
+    },
     /// The client disconnected while the pump was still holding: stop the
     /// dispatch, blame nobody. Defensive and practically unreachable: the
     /// frame channel's receiver is only dropped after the dispatcher sees a
     /// signal, so its sends can never fail while the hold stands.
     ClientGone,
+}
+
+impl HoldSignal {
+    fn upstream_terminal(terminal: Terminal, decoder: &protocol::Decoder) -> Self {
+        Self::UpstreamTerminal {
+            terminal,
+            diagnostic: decoder.responses_failure_diagnostic(),
+        }
+    }
 }
 
 /// Pre-commit buffer cap: past it the hold commits with what it has (memory
@@ -740,7 +753,7 @@ async fn drive_stream(
                                 if hold.is_some() {
                                     signal_hold(
                                         &mut commit_tx,
-                                        HoldSignal::UpstreamTerminal(Terminal::Failed),
+                                        HoldSignal::upstream_terminal(Terminal::Failed, &decoder),
                                     );
                                     return (None, ttft_ms, captured, None);
                                 }
@@ -795,7 +808,7 @@ async fn drive_stream(
                             if hold.is_some() {
                                 signal_hold(
                                     &mut commit_tx,
-                                    HoldSignal::UpstreamTerminal(Terminal::Failed),
+                                    HoldSignal::upstream_terminal(Terminal::Failed, &decoder),
                                 );
                                 return (None, ttft_ms, captured, None);
                             }
@@ -1146,7 +1159,7 @@ async fn drive_stream(
                             if hold.is_some() {
                                 signal_hold(
                                     &mut commit_tx,
-                                    HoldSignal::UpstreamTerminal(terminal_verdict),
+                                    HoldSignal::upstream_terminal(terminal_verdict, &upstream),
                                 );
                                 return (None, ttft_ms, captured, None);
                             }
@@ -1202,7 +1215,7 @@ async fn drive_stream(
                         {
                             signal_hold(
                                 &mut commit_tx,
-                                HoldSignal::UpstreamTerminal(upstream.finish()),
+                                HoldSignal::upstream_terminal(upstream.finish(), &upstream),
                             );
                             return (None, ttft_ms, captured, None);
                         }
@@ -1406,7 +1419,10 @@ async fn drive_stream(
                                     ?verdict,
                                     "translated stream ended after a non-completed terminal before the commit point"
                                 );
-                                signal_hold(&mut commit_tx, HoldSignal::UpstreamTerminal(verdict));
+                                signal_hold(
+                                    &mut commit_tx,
+                                    HoldSignal::upstream_terminal(verdict, &upstream),
+                                );
                                 return (None, ttft_ms, captured, None);
                             } else {
                                 tracing::info!(

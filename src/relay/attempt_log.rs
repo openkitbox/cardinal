@@ -104,7 +104,7 @@ impl AttemptLog {
             total_ms: started.elapsed().as_millis().min(i32::MAX as u128) as i32,
             ttft_ms: None,
             cost_usd: None,
-            error: Some(error.message()),
+            error: Some(error.ledger_message()),
             caller_key: None,
             user_id: None,
             gateway_key_id: None,

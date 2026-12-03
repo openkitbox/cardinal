@@ -17,6 +17,7 @@ use jiff::{SignedDuration, Timestamp};
 use regex::Regex;
 
 use super::optional;
+use crate::protocol::openai_responses::ResponsesFailureDiagnostic;
 use crate::protocol::{ProtocolError, Terminal};
 use crate::upstream::cursor_tokens::CursorTokenError;
 use crate::upstream::kiro_tokens::KiroTokenError;
@@ -52,10 +53,14 @@ pub enum AttemptError {
     /// [`Failure::Other`] — so a pre-commit abort rests and retries exactly
     /// like a mid-read transport error.
     AbortedStream,
-    /// The upstream emitted an explicit terminal failure before the translated
-    /// stream committed. This is an answer from the vendor, not a transport
-    /// failure, so it must not be retried on another candidate.
-    UpstreamTerminal(Terminal),
+    /// The upstream explicitly reported a terminal failure, either before a
+    /// stream committed or in a non-streaming response. This is a vendor
+    /// verdict, not a transport failure, so do not retry on another candidate.
+    UpstreamTerminal {
+        terminal: Terminal,
+        /// Admin ledger only; populated only for pre-commit Codex SSE failures.
+        codex_diagnostic: Option<ResponsesFailureDiagnostic>,
+    },
     /// The candidate's Kiro OIDC credential could not produce a bearer (lazy
     /// refresh failed) or the runtime host did not match the credential's
     /// region. Carries the token module's own verdict — never a token — so the
@@ -97,7 +102,7 @@ impl AttemptError {
             // An abort only ever surfaces when every candidate died pre-commit: the
             // upstream family, not the request's fault.
             Self::AbortedStream => ProtocolError::UpstreamError.status(),
-            Self::UpstreamTerminal(_) => ProtocolError::UpstreamError.status(),
+            Self::UpstreamTerminal { .. } => ProtocolError::UpstreamError.status(),
             Self::KiroTokenError(error) => error.client_status(),
             Self::OpencodeTokenError(error) => error.client_status(),
             Self::CursorTokenError(error) => error.client_status(),
@@ -124,7 +129,7 @@ impl AttemptError {
         match self {
             Self::Transport(error) => as_protocol_error(error).code(),
             Self::AbortedStream => ProtocolError::UpstreamError.code(),
-            Self::UpstreamTerminal(_) => ProtocolError::UpstreamError.code(),
+            Self::UpstreamTerminal { .. } => ProtocolError::UpstreamError.code(),
             Self::KiroTokenError(error) => error.code(),
             Self::OpencodeTokenError(error) => error.code(),
             Self::CursorTokenError(error) => error.code(),
@@ -138,7 +143,7 @@ impl AttemptError {
         match self {
             Self::Transport(error) => error.to_string(),
             Self::AbortedStream => "upstream stream died before the response committed".to_owned(),
-            Self::UpstreamTerminal(terminal) => {
+            Self::UpstreamTerminal { terminal, .. } => {
                 format!("upstream stream ended with an explicit {terminal:?} terminal")
             }
             // Safe to surface: the token error carries no OAuth material.
@@ -154,6 +159,18 @@ impl AttemptError {
                 "the request contains thinking or tool-result content that cannot be translated safely".to_owned()
             }
             Self::Protocol(error) => format!("{error:?}"),
+        }
+    }
+
+    /// The admin ledger may show the allowlisted Codex diagnostic; the client
+    /// response and dispatch tracing continue to use [`Self::message`].
+    pub(super) fn ledger_message(&self) -> String {
+        match self {
+            Self::UpstreamTerminal {
+                codex_diagnostic: Some(diagnostic),
+                ..
+            } => diagnostic.ledger_message(),
+            _ => self.message(),
         }
     }
 
@@ -354,7 +371,7 @@ pub fn classify(error: &AttemptError) -> Failure {
         // Pre-commit stream abort: the upstream died before producing anything —
         // the connection/timeout family, resting and retrying like a mid-read error.
         AttemptError::AbortedStream => return Failure::Other,
-        AttemptError::UpstreamTerminal(_) => return Failure::Request,
+        AttemptError::UpstreamTerminal { .. } => return Failure::Request,
         // The credential plane, not the request: a dead refresh token (or a
         // runtime host that contradicts its region) is permanent — fail over
         // without resting or blaming anybody; the account needs a re-import,

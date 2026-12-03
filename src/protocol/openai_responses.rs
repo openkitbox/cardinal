@@ -254,6 +254,41 @@ pub struct StreamDecoder {
     argument_bytes: usize,
     payload_log: bool,
     upstream_error_event: bool,
+    failure_diagnostic: Option<ResponsesFailureDiagnostic>,
+}
+
+/// Allowlisted Responses failure details. No upstream strings are retained.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ResponsesFailureDiagnostic {
+    ServerOverloaded,
+    ServerOverloadedWithMessage,
+}
+
+impl ResponsesFailureDiagnostic {
+    const OVERLOAD_CODE: &str = "server_is_overloaded";
+    const OVERLOAD_MESSAGE: &str = "Our servers are currently overloaded. Please try again later.";
+
+    fn from_error(error: &Value) -> Option<Self> {
+        match error.get("code").and_then(Value::as_str)? {
+            Self::OVERLOAD_CODE => Some(
+                if error.get("message").and_then(Value::as_str) == Some(Self::OVERLOAD_MESSAGE) {
+                    Self::ServerOverloadedWithMessage
+                } else {
+                    Self::ServerOverloaded
+                },
+            ),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn ledger_message(self) -> String {
+        match self {
+            Self::ServerOverloaded => Self::OVERLOAD_CODE.to_owned(),
+            Self::ServerOverloadedWithMessage => {
+                format!("{}: {}", Self::OVERLOAD_CODE, Self::OVERLOAD_MESSAGE)
+            }
+        }
+    }
 }
 
 const MAX_TOOL_CALLS: usize = 128;
@@ -942,10 +977,19 @@ impl StreamDecoder {
         let terminal = match value.get("type").and_then(Value::as_str) {
             Some("response.completed") => Some(Terminal::Completed),
             Some("response.incomplete") => Some(Terminal::Incomplete),
-            Some("response.failed") => Some(Terminal::Failed),
+            Some("response.failed") => {
+                self.failure_diagnostic = value
+                    .get("response")
+                    .and_then(|response| response.get("error"))
+                    .and_then(ResponsesFailureDiagnostic::from_error);
+                Some(Terminal::Failed)
+            }
             Some("response.cancelled") => Some(Terminal::Cancelled),
             Some("error") => {
                 self.upstream_error_event = true;
+                self.failure_diagnostic = value
+                    .get("error")
+                    .and_then(ResponsesFailureDiagnostic::from_error);
                 self.diagnostic_upstream_error(value);
                 self.terminal = Some(Terminal::Failed);
                 Some(Terminal::Failed)
@@ -1065,6 +1109,10 @@ impl StreamDecoder {
     /// Whether the upstream emitted a Responses `error` event.
     pub fn upstream_error_event(&self) -> bool {
         self.upstream_error_event
+    }
+
+    pub(super) fn failure_diagnostic(&self) -> Option<ResponsesFailureDiagnostic> {
+        self.failure_diagnostic
     }
 }
 

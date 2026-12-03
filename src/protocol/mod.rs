@@ -653,6 +653,20 @@ impl Decoder {
         }
     }
 
+    pub(crate) fn responses_failure_diagnostic(
+        &self,
+    ) -> Option<openai_responses::ResponsesFailureDiagnostic> {
+        match self {
+            Self::Responses(decoder) => decoder.failure_diagnostic(),
+            Self::Chat(_)
+            | Self::Messages(_)
+            | Self::Gemini(_)
+            | Self::Kiro(_)
+            | Self::Cursor(_)
+            | Self::Unstreamed => None,
+        }
+    }
+
     /// Whether the upstream reported an explicit output-ceiling terminal
     /// (Kiro's benign `ContentLengthExceededException`). The stream is
     /// truncated but legitimate: it must be delivered with a length close, not

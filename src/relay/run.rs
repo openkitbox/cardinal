@@ -1130,9 +1130,13 @@ pub async fn dispatch_at(
                         Ok(HoldSignal::Aborted) | Err(_) => {
                             Err(failover::AttemptError::AbortedStream)
                         }
-                        Ok(HoldSignal::UpstreamTerminal(terminal)) => {
-                            Err(failover::AttemptError::UpstreamTerminal(terminal))
-                        }
+                        Ok(HoldSignal::UpstreamTerminal {
+                            terminal,
+                            diagnostic,
+                        }) => Err(failover::AttemptError::UpstreamTerminal {
+                            terminal,
+                            codex_diagnostic: if codex { diagnostic } else { None },
+                        }),
                         Ok(HoldSignal::ClientGone) => Err(failover::AttemptError::Transport(
                             transport::TransportError::ClientGone,
                         )),

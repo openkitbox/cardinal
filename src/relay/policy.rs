@@ -155,7 +155,10 @@ pub(super) fn codex_failed_terminal_retry_delay(
         || !is_streaming
         || !matches!(
             error,
-            failover::AttemptError::UpstreamTerminal(protocol::Terminal::Failed)
+            failover::AttemptError::UpstreamTerminal {
+                terminal: protocol::Terminal::Failed,
+                ..
+            }
         )
     {
         return None;
