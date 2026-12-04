@@ -59,6 +59,7 @@ pub mod user_topup;
 pub mod user_usage;
 pub mod workbuddy;
 pub mod xiaodou_pay;
+pub mod zcode;
 
 pub use openai_tier::OpenAiServiceTier;
 

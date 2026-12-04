@@ -376,6 +376,18 @@ pub async fn create_key(
             )
             .await
         }
+        KeyCredential::ZcodeOauth(oauth) => {
+            oauth
+                .insert_provider_key(
+                    pool,
+                    provider_id,
+                    label,
+                    max_concurrency,
+                    allowed_models,
+                    proxy_url,
+                )
+                .await
+        }
     }
 }
 
@@ -1230,6 +1242,8 @@ impl Admin {
             self.probe_opencode_models(&provider, &key).await?
         } else if key.auth_kind == AuthKind::OpenaiOauth.as_str() {
             self.probe_openai_models(&provider, &key).await?
+        } else if key.auth_kind == AuthKind::ZcodeOauth.as_str() {
+            self.probe_zcode_models(&provider, &key).await?
         } else {
             let api_key = key
                 .api_key
@@ -1374,6 +1388,29 @@ impl Admin {
         )
         .await
         .map_err(|error| ProbeError::Regular(error).into())
+    }
+
+    /// A ZCode account key has no plaintext api_key: its catalogue is the
+    /// vendor's built-in whitelist for the pinned endpoint, not a `/models` GET.
+    async fn probe_zcode_models(
+        &self,
+        provider: &store::ProviderRow,
+        key: &store::ProviderKeyRow,
+    ) -> anyhow::Result<Vec<ProbeModel>> {
+        let oauth = key
+            .oauth
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("key {} has no ZCode credential", key.id))?;
+        let bundle: crate::zcode::ZcodeOAuth = serde_json::from_value(oauth.clone())
+            .map_err(|_| anyhow::anyhow!("key {} has an unusable ZCode credential", key.id))?;
+        let endpoint = crate::capabilities::zcode::endpoint(&provider.base_url)
+            .ok_or_else(|| anyhow::anyhow!("key {} has an unpinned ZCode endpoint", key.id))?;
+        anyhow::ensure!(
+            bundle.plan == endpoint.plan(),
+            "key {} plan does not match its ZCode endpoint",
+            key.id
+        );
+        Ok(probe::zcode_catalogue(bundle.plan))
     }
 
     /// One OpenAI Codex account's model catalogue, authenticated with its

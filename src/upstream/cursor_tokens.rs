@@ -458,14 +458,15 @@ impl CursorTokens {
             KeyCredential::Static(api_key) => {
                 self.exchange_static(key_id, api_key, dns, proxy).await
             }
-            // A Kiro, OpenCode or OpenAI bundle never authenticates a Cursor
+            // Bundles owned by another token manager never authenticate a Cursor
             // row: the credential module refuses to store one, and a caller
             // that hands one over has the wrong key.
             KeyCredential::KiroOidc(_)
             | KeyCredential::OpencodeOauth(_)
             | KeyCredential::OpenaiOauth(_)
             | KeyCredential::WorkbuddyOauth(_)
-            | KeyCredential::AntigravityOauth(_) => Err(CursorTokenError::Missing),
+            | KeyCredential::AntigravityOauth(_)
+            | KeyCredential::ZcodeOauth(_) => Err(CursorTokenError::Missing),
         };
         match outcome {
             Ok(bearer) => Ok(bearer),

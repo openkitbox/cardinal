@@ -7,6 +7,10 @@
 use std::sync::Arc;
 
 use anyhow::Context;
+use cardinal_api::admin::ZcodeLoginStarted;
+use cardinal_api::admin::ZcodeLoginStatus;
+use cardinal_api::admin::ZcodeTeamCandidate;
+use cardinal_api::admin::ZcodeTeamSelection;
 use jiff::Timestamp;
 use uuid::Uuid;
 
@@ -15,6 +19,9 @@ use super::LOGIN_CAS_ATTEMPTS;
 use super::ensure_openai_provider;
 use super::resolve_login_proxy;
 use super::workbuddy_probe_proxy;
+use crate::admin::ZcodeLoginError;
+use crate::admin::ZcodeLoginTarget;
+use crate::admin::ZcodeSelectOutcome;
 use crate::admin_ops::{
     CursorLoginStarted, OpenaiLoginStarted, OpencodeLoginStarted, WorkbuddyLoginStarted,
 };
@@ -36,6 +43,17 @@ use crate::workbuddy::WorkbuddyOAuth;
 use crate::workbuddy::auth::AccountPoll;
 use crate::workbuddy::auth::TokenPoll;
 use crate::workbuddy::login::SessionState as WorkbuddySessionState;
+use crate::zcode::LoginProvider;
+use crate::zcode::Plan;
+use crate::zcode::ZcodeError;
+use crate::zcode::ZcodeOAuth;
+use crate::zcode::auth as zcode_auth;
+use crate::zcode::auth::AuthError as ZcodeAuthError;
+use crate::zcode::auth::PollVerdict;
+use crate::zcode::auth::ReadyLogin;
+use crate::zcode::login as zcode_login;
+use crate::zcode::models_for;
+use crate::zcode::resolve_family;
 
 impl Admin {
     /// Start a WorkBuddy browser login. Validation and all database reads happen
@@ -2297,4 +2315,528 @@ pub enum OpenaiLoginError {
     /// Wiring or storage failed. Never raised for caller input.
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
+}
+
+// ---------- ZCode ----------
+
+const ZCODE_BACKEND_MESSAGE: &str =
+    "the ZCode login service could not complete the login; see the server log";
+const ZCODE_EXPIRED_MESSAGE: &str = "the ZCode login session expired; start a new login";
+const ZCODE_COMMIT_MESSAGE: &str = "the ZCode account could not be stored; see the server log";
+const ZCODE_LINK_MESSAGE: &str =
+    "this ZCode account needs a linked BigModel account; log in with the linked account";
+const ZCODE_TEAM_MESSAGE: &str = "no team project was available to select; see the server log";
+
+/// Everything the spawned poller owns after the start request returns.
+struct ZcodeLoginPoll {
+    session: Arc<zcode_login::Session>,
+    login_provider: LoginProvider,
+    plan: Plan,
+    provider: store::ProviderRow,
+    label: String,
+    key_id: Option<i64>,
+    group_ids: Vec<i64>,
+    max_concurrency: Option<i32>,
+    organization_id: Option<String>,
+    project_id: Option<String>,
+    product_id: Option<String>,
+    proxy_url: Option<String>,
+    egress_proxy_url: Option<String>,
+}
+
+impl Admin {
+    /// Start a ZCode account login. Every row lookup and input check happens
+    /// before the vendor is dialed: a rejected request leaves no session, key
+    /// or background poller behind.
+    pub async fn start_zcode_login(
+        &self,
+        target: ZcodeLoginTarget,
+    ) -> Result<ZcodeLoginStarted, ZcodeLoginError> {
+        let ZcodeLoginTarget {
+            provider_id,
+            login_provider,
+            plan,
+            organization_id,
+            project_id,
+            product_id,
+            label,
+            key_id,
+            group_ids,
+            max_concurrency,
+            proxy_url,
+        } = target;
+        // Both roles are parsed here, before any network call: a malformed URL
+        // must never reach the vendor client or a stored key.
+        let _ = validate_login_proxy_url(proxy_url.as_deref())?;
+        validate_team_scope(organization_id.as_deref(), project_id.as_deref())?;
+        if max_concurrency.is_some_and(|limit| limit <= 0) {
+            return Err(ZcodeLoginError::Invalid(
+                "max_concurrency must be positive".to_owned(),
+            ));
+        }
+        let Some(provider) = store::get_provider(&self.pool, provider_id).await? else {
+            return Err(ZcodeLoginError::ProviderNotFound(provider_id));
+        };
+        ensure_zcode_provider(&provider)?;
+        let (label, group_ids, egress_url, persist_url) = match key_id {
+            Some(key_id) => {
+                let keys = store::list_keys_by_ids(&self.pool, &[key_id]).await?;
+                let Some(existing) = keys
+                    .iter()
+                    .find(|row| row.id == key_id && row.provider_id == provider_id)
+                else {
+                    return Err(ZcodeLoginError::KeyNotFound(key_id));
+                };
+                if existing.auth_kind != AuthKind::ZcodeOauth.as_str() {
+                    return Err(ZcodeLoginError::KeyNotFound(key_id));
+                }
+                let choice =
+                    resolve_login_proxy(proxy_url.as_deref(), existing.proxy_url.as_deref());
+                (
+                    existing.label.clone(),
+                    Vec::new(),
+                    choice.egress_url.map(str::to_owned),
+                    choice.persist_url.map(str::to_owned),
+                )
+            }
+            None => {
+                let label = label.trim();
+                if label.is_empty() {
+                    return Err(ZcodeLoginError::Invalid(
+                        "label must not be empty".to_owned(),
+                    ));
+                }
+                let keys = store::list_provider_keys(&self.pool, provider_id).await?;
+                if keys.iter().any(|row| row.label == label) {
+                    return Err(ZcodeLoginError::LabelConflict(label.to_owned()));
+                }
+                if !store::key_groups_exist(&self.pool, &group_ids).await? {
+                    return Err(ZcodeLoginError::Invalid("unknown group id".to_owned()));
+                }
+                (
+                    label.to_owned(),
+                    group_ids,
+                    proxy_url.clone(),
+                    proxy_url.clone(),
+                )
+            }
+        };
+        let egress_proxy = validate_login_proxy_url(egress_url.as_deref())?;
+        let poll_token = zcode_auth::new_poll_token()
+            .map_err(|error| ZcodeLoginError::Internal(anyhow::Error::new(error)))?;
+        let init = zcode_auth::shared()
+            .init(login_provider, &poll_token, egress_proxy.as_ref())
+            .await
+            .map_err(|error| ZcodeLoginError::Internal(anyhow::Error::new(error)))?;
+        let authorize_url = init.authorize_url.clone();
+        let (expires_in, poll_interval_sec) = (init.lifetime_secs, init.poll_interval_sec);
+        let now = Timestamp::now();
+        let (id, session) = zcode_login::shared().start(init, now);
+        if let (Some(organization_id), Some(project_id)) =
+            (organization_id.as_deref(), project_id.as_deref())
+        {
+            session.preset_selection(ZcodeTeamSelection {
+                organization_id: organization_id.trim().to_owned(),
+                project_id: project_id.trim().to_owned(),
+                product_id: product_id.clone(),
+            });
+        }
+        let poll = ZcodeLoginPoll {
+            session,
+            login_provider,
+            plan,
+            provider,
+            label,
+            key_id,
+            group_ids,
+            max_concurrency,
+            organization_id,
+            project_id,
+            product_id,
+            proxy_url: persist_url,
+            egress_proxy_url: egress_url,
+        };
+        tokio::spawn(self.clone().drive_zcode_login(poll));
+        Ok(ZcodeLoginStarted {
+            session: id.to_string(),
+            authorize_url,
+            expires_in,
+            poll_interval_sec,
+        })
+    }
+
+    /// Drive one started login. The session's generation is captured once: a
+    /// cancel invalidates it, so a poll that was in flight cannot commit.
+    async fn drive_zcode_login(self, poll: ZcodeLoginPoll) {
+        let session = Arc::clone(&poll.session);
+        let generation = session.generation();
+        let wait = std::time::Duration::from_secs(session.poll_interval_sec().clamp(1, 10));
+        let egress = match validate_login_proxy_url(poll.egress_proxy_url.as_deref()) {
+            Ok(proxy) => proxy,
+            Err(_) => {
+                session.fail(
+                    ZCODE_BACKEND_MESSAGE.to_owned(),
+                    generation,
+                    Timestamp::now(),
+                );
+                return;
+            }
+        };
+        let client = zcode_auth::shared();
+        loop {
+            tokio::time::sleep(wait).await;
+            let now = Timestamp::now();
+            let state = session.state();
+            if state.is_terminal() {
+                return;
+            }
+            if now >= session.expires_at() {
+                session.expire(now);
+                return;
+            }
+            if state == zcode_login::SessionState::NeedsSelection {
+                continue;
+            }
+            if state == zcode_login::SessionState::Pending {
+                let ready = match client
+                    .poll(
+                        session.flow_id(),
+                        session.poll_token(),
+                        poll.login_provider,
+                        egress.as_ref(),
+                    )
+                    .await
+                {
+                    Ok(PollVerdict::Pending) => continue,
+                    Ok(PollVerdict::Ready(ready)) => *ready,
+                    Err(ZcodeAuthError::FlowExpired) => {
+                        session.fail(ZCODE_EXPIRED_MESSAGE.to_owned(), generation, now);
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::warn!(provider = %poll.provider.name, %error, "ZCode login poll failed");
+                        session.fail(ZCODE_BACKEND_MESSAGE.to_owned(), generation, now);
+                        return;
+                    }
+                };
+                let ready = match self
+                    .prepare_zcode_ready(&poll, ready, egress.as_ref())
+                    .await
+                {
+                    Ok(ready) => ready,
+                    Err(message) => {
+                        session.fail(message.to_owned(), generation, Timestamp::now());
+                        return;
+                    }
+                };
+                let candidates = match self
+                    .zcode_team_candidates(&poll, &ready, egress.as_ref())
+                    .await
+                {
+                    Ok(candidates) => candidates,
+                    Err(message) => {
+                        session.fail(message.to_owned(), generation, Timestamp::now());
+                        return;
+                    }
+                };
+                if !session.set_ready(ready, candidates, poll.plan, generation) {
+                    return;
+                }
+                continue;
+            }
+            // Ready (possibly after the team selection): take the material
+            // once, then check the generation again before any database write.
+            let Some(ready) = session.take_ready(generation) else {
+                return;
+            };
+            if session.generation() != generation || session.state().is_terminal() {
+                return;
+            }
+            let selection = session.selection();
+            let verdict = match self
+                .commit_zcode_login(&poll, &ready, selection.as_ref())
+                .await
+            {
+                Ok(key_id) => zcode_login::SessionState::Succeeded { key_id },
+                Err(error) => {
+                    tracing::warn!(
+                        provider = %poll.provider.name,
+                        error = %format!("{error:#}"),
+                        "ZCode account login could not be committed"
+                    );
+                    zcode_login::SessionState::Failed {
+                        message: ZCODE_COMMIT_MESSAGE.to_owned(),
+                    }
+                }
+            };
+            session.finish(verdict, generation, Timestamp::now());
+            return;
+        }
+    }
+
+    /// The CN channel confirms the JWT against its own profile endpoint, and a
+    /// paid CN plan needs a BigModel link bound to the same user.
+    async fn prepare_zcode_ready(
+        &self,
+        poll: &ZcodeLoginPoll,
+        mut ready: ReadyLogin,
+        proxy: Option<&crate::upstream::ProxySpec>,
+    ) -> Result<ReadyLogin, &'static str> {
+        if poll.login_provider == LoginProvider::ZaiCn {
+            let profile = zcode_auth::shared()
+                .profile(&ready.zcode_jwt, proxy)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, "ZCode CN profile lookup failed");
+                    ZCODE_BACKEND_MESSAGE
+                })?;
+            if profile.user.account_id != ready.user.account_id {
+                return Err(ZCODE_LINK_MESSAGE);
+            }
+            ready.user.email = ready.user.email.or(profile.user.email);
+            ready.user.display_name = ready.user.display_name.or(profile.user.display_name);
+            if ready.linked_bigmodel.is_none() {
+                ready.linked_bigmodel = profile.linked_bigmodel;
+            }
+            if poll.plan != Plan::Start && ready.linked_bigmodel.is_none() {
+                return Err(ZCODE_LINK_MESSAGE);
+            }
+        }
+        Ok(ready)
+    }
+
+    async fn zcode_team_candidates(
+        &self,
+        poll: &ZcodeLoginPoll,
+        ready: &ReadyLogin,
+        proxy: Option<&crate::upstream::ProxySpec>,
+    ) -> Result<Vec<ZcodeTeamCandidate>, &'static str> {
+        if poll.plan != Plan::Team {
+            return Ok(Vec::new());
+        }
+        zcode_auth::shared()
+            .team_candidates(&ready.access_token, proxy)
+            .await
+            .map_err(|error| {
+                tracing::warn!(provider = %poll.provider.name, %error, "ZCode team lookup failed");
+                ZCODE_TEAM_MESSAGE
+            })
+    }
+
+    /// A paid `zai_cn` account must persist the linked BigModel token: the
+    /// ZCode login token cannot mint that account's PAT. Every other channel
+    /// keeps the token the poll returned.
+    fn persisted_zcode_access_token(
+        login_provider: LoginProvider,
+        plan: Plan,
+        ready: &ReadyLogin,
+    ) -> anyhow::Result<String> {
+        if login_provider == LoginProvider::ZaiCn && plan != Plan::Start {
+            Ok(ready
+                .linked_bigmodel
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!(ZCODE_LINK_MESSAGE))?
+                .access_token
+                .clone())
+        } else {
+            Ok(ready.access_token.clone())
+        }
+    }
+
+    /// Write the key once. A fresh login also attaches its groups; a re-login
+    /// replaces only the credential row, using a bounded compare-and-swap.
+    async fn commit_zcode_login(
+        &self,
+        poll: &ZcodeLoginPoll,
+        ready: &ReadyLogin,
+        selection: Option<&ZcodeTeamSelection>,
+    ) -> anyhow::Result<i64> {
+        let family = resolve_family(
+            poll.login_provider,
+            poll.plan,
+            ready.linked_bigmodel.as_ref(),
+        )
+        .map_err(|error| match error {
+            ZcodeError::MissingBigModelLink(_) => anyhow::anyhow!(ZCODE_LINK_MESSAGE),
+            other => anyhow::Error::new(other),
+        })?;
+        let bundle = ZcodeOAuth {
+            provider: poll.login_provider,
+            family,
+            plan: poll.plan,
+            zcode_jwt: ready.zcode_jwt.clone(),
+            access_token: Self::persisted_zcode_access_token(
+                poll.login_provider,
+                poll.plan,
+                ready,
+            )?,
+            account_id: ready.user.account_id.clone(),
+            refresh_token: ready.refresh_token.clone(),
+            expires_at: ready.expires_at,
+            email: ready.user.email.clone(),
+            display_name: ready.user.display_name.clone(),
+            organization_id: selection
+                .map(|choice| choice.organization_id.clone())
+                .or_else(|| poll.organization_id.clone()),
+            project_id: selection
+                .map(|choice| choice.project_id.clone())
+                .or_else(|| poll.project_id.clone()),
+            product_id: selection
+                .and_then(|choice| choice.product_id.clone())
+                .or_else(|| poll.product_id.clone()),
+            api_key_id: None,
+        };
+        bundle.validate()?;
+        let key_id = match poll.key_id {
+            Some(key_id) => {
+                self.replace_zcode_bundle(poll.provider.id, key_id, &bundle)
+                    .await?;
+                key_id
+            }
+            None => {
+                let models = models_for(poll.plan)
+                    .iter()
+                    .map(|model| (*model).to_owned())
+                    .collect();
+                let key_id = bundle
+                    .insert_provider_key(
+                        &self.pool,
+                        poll.provider.id,
+                        &poll.label,
+                        poll.max_concurrency,
+                        Some(models),
+                        poll.proxy_url.as_deref(),
+                    )
+                    .await?;
+                if !poll.group_ids.is_empty()
+                    && let Err(error) = store::patch_provider_key(
+                        &self.pool,
+                        poll.provider.id,
+                        key_id,
+                        store::KeyPatch {
+                            group_ids: Some(&poll.group_ids),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        key_id,
+                        error = %format!("{error:#}"),
+                        "ZCode login key was created, but attaching its groups failed"
+                    );
+                }
+                key_id
+            }
+        };
+        // The credential is committed: a cache refresh failure does not undo
+        // it, and dispatch reads the row on the next miss.
+        if let Err(error) = self.refresh_route_cache().await {
+            tracing::warn!(
+                key_id,
+                error = %format!("{error:#}"),
+                "route cache refresh after a ZCode login failed"
+            );
+        }
+        self.activity.quota_refreshed();
+        Ok(key_id)
+    }
+
+    async fn replace_zcode_bundle(
+        &self,
+        provider_id: i64,
+        key_id: i64,
+        bundle: &ZcodeOAuth,
+    ) -> anyhow::Result<()> {
+        for _ in 0..LOGIN_CAS_ATTEMPTS {
+            let keys = store::list_keys_by_ids(&self.pool, &[key_id]).await?;
+            let expected = keys
+                .first()
+                .and_then(|row| row.zcode_oauth())
+                .ok_or_else(|| anyhow::anyhow!("ZCode account key no longer exists"))?;
+            let old = serde_json::to_value(&expected)?;
+            let new = serde_json::to_value(bundle)?;
+            let written = sqlx::query(
+                "UPDATE gateway_provider_keys SET oauth = $1
+                 WHERE id = $2 AND provider_id = $3 AND auth_kind = 'zcode_oauth' AND oauth = $4",
+            )
+            .bind(new)
+            .bind(key_id)
+            .bind(provider_id)
+            .bind(old)
+            .execute(&self.pool)
+            .await?;
+            if written.rows_affected() == 1 {
+                return Ok(());
+            }
+            tracing::warn!(
+                key_id,
+                "ZCode login write lost the compare-and-swap; rereading the row"
+            );
+        }
+        anyhow::bail!("ZCode account key changed while the login was completing")
+    }
+
+    pub fn zcode_login_status(&self, session: &str) -> anyhow::Result<Option<ZcodeLoginStatus>> {
+        let id = Uuid::parse_str(session).map_err(|_| anyhow::anyhow!("invalid login session"))?;
+        Ok(zcode_login::shared().status(&id, Timestamp::now()))
+    }
+
+    pub fn cancel_zcode_login(&self, session: &str) -> anyhow::Result<bool> {
+        let id = Uuid::parse_str(session).map_err(|_| anyhow::anyhow!("invalid login session"))?;
+        Ok(zcode_login::shared().cancel(&id, Timestamp::now()))
+    }
+
+    pub fn select_zcode_team(
+        &self,
+        session: &str,
+        selection: ZcodeTeamSelection,
+    ) -> anyhow::Result<ZcodeSelectOutcome> {
+        let id = Uuid::parse_str(session).map_err(|_| anyhow::anyhow!("invalid login session"))?;
+        let logins = zcode_login::shared();
+        let Some(current) = logins.get(&id, Timestamp::now()) else {
+            return Ok(ZcodeSelectOutcome::NotFound);
+        };
+        Ok(if current.select(selection, current.generation()) {
+            ZcodeSelectOutcome::Selected
+        } else {
+            ZcodeSelectOutcome::NotSelectable
+        })
+    }
+}
+
+fn ensure_zcode_provider(provider: &store::ProviderRow) -> Result<(), ZcodeLoginError> {
+    if provider.name.starts_with("zcode-") && provider.protocol == "anthropic_messages" {
+        return Ok(());
+    }
+    Err(ZcodeLoginError::NotZcodeProvider {
+        provider_id: provider.id,
+        name: provider.name.clone(),
+        protocol: provider.protocol.clone(),
+    })
+}
+
+fn validate_login_proxy_url(
+    url: Option<&str>,
+) -> Result<Option<crate::upstream::ProxySpec>, ZcodeLoginError> {
+    match url {
+        Some(url) => crate::upstream::ProxySpec::parse(url)
+            .map(Some)
+            .map_err(|_| ZcodeLoginError::Invalid("invalid proxy url".to_owned())),
+        None => Ok(None),
+    }
+}
+
+fn validate_team_scope(
+    organization_id: Option<&str>,
+    project_id: Option<&str>,
+) -> Result<(), ZcodeLoginError> {
+    let organization = organization_id.map(str::trim).filter(|id| !id.is_empty());
+    let project = project_id.map(str::trim).filter(|id| !id.is_empty());
+    if organization.is_some() != project.is_some() {
+        return Err(ZcodeLoginError::Invalid(
+            "organization_id and project_id must be supplied together".to_owned(),
+        ));
+    }
+    Ok(())
 }

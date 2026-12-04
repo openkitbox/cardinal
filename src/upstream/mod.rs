@@ -24,6 +24,7 @@ pub mod opencode_tokens;
 pub mod proxy;
 pub mod transport;
 pub mod workbuddy_tokens;
+pub mod zcode_tokens;
 
 pub use antigravity_tokens::{AntigravityBearer, AntigravityTokenError, AntigravityTokens};
 pub use cursor_tokens::{CursorTokenError, CursorTokens};
@@ -34,3 +35,4 @@ pub use openai_tokens::{OpenaiBearer, OpenaiTokenError, OpenaiTokens};
 pub use opencode_tokens::{OpencodeTokenError, OpencodeTokens};
 pub use proxy::{ProxyError, ProxySpec};
 pub use workbuddy_tokens::{WorkbuddyTokenError, WorkbuddyTokens};
+pub use zcode_tokens::{ZcodeBearer, ZcodeTokenError, ZcodeTokens};

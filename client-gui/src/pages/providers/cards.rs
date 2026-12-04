@@ -32,7 +32,7 @@ use cardinal_api::store::{ProviderRow, RestRow};
 use super::balance::balance_row;
 use super::catalog::{
     AccountLogin, PROTOCOL_CHOICES, PROVIDER_SPECS, ProviderIcon, ProviderSpec, Region,
-    imported_logo, spec_for, variant_of_row, variants_of,
+    ZcodeFamily, ZcodePlan, imported_logo, spec_for, variant_of_row, variants_of,
 };
 use super::chip::{account_badge, selectable_chip};
 use super::groups::{group_chips, group_tags};
@@ -151,10 +151,13 @@ impl ProvidersPage {
             .is_some_and(|spec| spec.name == "antigravity");
         // The vendor whose credential is normally a console login: it offers
         // both, so the picker shows either way.
-        // A ChatGPT Codex account has no pasted-key alternative, so it never
+        // Codex and ZCode accounts have no pasted-key alternative, so neither
         // shows the picker.
         let offers_login = form.source.is_account_login()
-            && form.source.account_login() != Some(AccountLogin::OpenaiDevice);
+            && !matches!(
+                form.source.account_login(),
+                Some(AccountLogin::OpenaiDevice | AccountLogin::ZcodeBrowser)
+            );
         // ... and this form picked it, so its one write is the device flow.
         let account_login = form.uses_account_login();
         // Only a pasted credential can be probed or whitelisted while adding:
@@ -356,6 +359,61 @@ impl ProvidersPage {
                                 },
                             ),
                     )
+                },
+            )
+            // ZCode's login channel and purchased plan are two independent
+            // choices; together they pick the provider row written on login.
+            .when(
+                catalog_spec.is_some_and(|spec| spec.login == Some(AccountLogin::ZcodeBrowser)),
+                |this| {
+                    this.child(
+                        gpui::div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(field_label("登录渠道", cx))
+                            .children(ZcodeFamily::ALL.into_iter().enumerate().map(
+                                |(index, family)| {
+                                    selectable_chip(
+                                        family.label().to_owned(),
+                                        family == form.zcode_family,
+                                        ElementId::from(("key-form-zcode-family", index)),
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_zcode_family(family, cx)
+                                    }))
+                                },
+                            )),
+                    )
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(field_label("套餐", cx))
+                            .children(ZcodePlan::ALL.into_iter().enumerate().map(|(index, plan)| {
+                                selectable_chip(
+                                    plan.label().to_owned(),
+                                    plan == form.zcode_plan,
+                                    ElementId::from(("key-form-zcode-plan", index)),
+                                    cx,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_zcode_plan(plan, cx)
+                                }))
+                            })),
+                    )
+                    .when(form.zcode_plan == ZcodePlan::Start, |this| {
+                        this.child(
+                            gpui::div()
+                                .text_size(px(12.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Start Plan 暂未开放：需真实账号 bare-JWT 探测通过后才启用，当前 provider 行保持禁用"),
+                        )
+                    })
                 },
             )
             .when(is_kiro, |this| match form.kiro_import.as_ref() {
@@ -580,6 +638,10 @@ impl ProvidersPage {
                 "浏览器里登录 WorkBuddy 账号",
                 "已自动打开浏览器，登录 WorkBuddy 后回到这里即可（若没打开请点上面的链接）",
             ),
+            AccountLogin::ZcodeBrowser => (
+                "浏览器里登录 ZCode 账号；家族与套餐决定使用哪个供应商，团队需再选择组织/项目",
+                "已自动打开浏览器，完成 ZCode 登录后回到这里即可（若没打开请点上面的链接）",
+            ),
         };
         let mut fields = gpui::div().flex().flex_col().gap_2().child(
             gpui::div()
@@ -655,6 +717,54 @@ impl ProvidersPage {
                         ),
                 );
                 let elapsed = started.elapsed().as_secs();
+                if !login.zcode_candidates.is_empty() {
+                    fields = fields.child(
+                        gpui::div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(field_label("团队候选", cx))
+                            .children(login.zcode_candidates.iter().enumerate().map(
+                                |(index, candidate)| {
+                                    let chosen =
+                                        login.zcode_selection.as_ref().is_some_and(|selection| {
+                                            selection.organization_id == candidate.organization_id
+                                                && selection.project_id == candidate.project_id
+                                        });
+                                    selectable_chip(
+                                        format!(
+                                            "{}/{}",
+                                            candidate
+                                                .organization_name
+                                                .as_deref()
+                                                .unwrap_or(candidate.organization_id.as_str()),
+                                            candidate
+                                                .project_name
+                                                .as_deref()
+                                                .unwrap_or(candidate.project_id.as_str()),
+                                        ),
+                                        chosen,
+                                        ElementId::from(("zcode-team-candidate", index)),
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.select_zcode_candidate(index, cx)
+                                        },
+                                    ))
+                                },
+                            ))
+                            .when(login.zcode_selection.is_some(), |this| {
+                                this.child(
+                                    gpui::div()
+                                        .text_size(px(12.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("已提交团队选择，等待授权完成"),
+                                )
+                            }),
+                    );
+                }
                 fields = fields.child(
                     gpui::div()
                         .flex()
@@ -2681,7 +2791,7 @@ fn account_row(
 }
 
 fn account_plan<'a>(key: &'a ProviderKeyView, quota_plan: Option<&'a str>) -> Option<&'a str> {
-    if key.auth_kind == "openai_oauth" {
+    if matches!(key.auth_kind.as_str(), "openai_oauth" | "zcode_oauth") {
         key.plan_type.as_deref().or(quota_plan)
     } else {
         quota_plan

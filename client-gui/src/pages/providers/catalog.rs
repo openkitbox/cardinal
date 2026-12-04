@@ -47,6 +47,70 @@ pub(super) enum AccountLogin {
     /// ChatGPT Codex device flow: a user code typed at OpenAI's device page;
     /// the gateway polls the issuer on its interval.
     OpenaiDevice,
+    /// ZCode's server-polled browser login: the gateway opens the session on
+    /// `zcode.z.ai`, the operator signs in there, and the family/plan chips
+    /// decide which of the three ZCode provider rows the account lands on.
+    ZcodeBrowser,
+}
+
+/// The login channel a ZCode form uses. `zai_cn` is a separate session but
+/// its paid plan lands on the BigModel endpoint.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ZcodeFamily {
+    Zai,
+    Bigmodel,
+    ZaiCn,
+}
+
+impl ZcodeFamily {
+    pub(super) const ALL: [Self; 3] = [Self::Zai, Self::Bigmodel, Self::ZaiCn];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Zai => "Z.ai",
+            Self::Bigmodel => "BigModel",
+            Self::ZaiCn => "中国区",
+        }
+    }
+
+    /// The wire value the gateway's `family` field expects.
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Zai => "zai",
+            Self::Bigmodel => "bigmodel",
+            Self::ZaiCn => "zai_cn",
+        }
+    }
+}
+
+/// The Coding Plan purchased on a ZCode account. `Start` is its own shared
+/// endpoint irrespective of the login channel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ZcodePlan {
+    Individual,
+    Team,
+    Start,
+}
+
+impl ZcodePlan {
+    pub(super) const ALL: [Self; 3] = [Self::Individual, Self::Team, Self::Start];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Individual => "个人",
+            Self::Team => "团队",
+            Self::Start => "Start",
+        }
+    }
+
+    /// The wire value the gateway's `plan` field expects.
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Individual => "individual",
+            Self::Team => "team",
+            Self::Start => "start",
+        }
+    }
 }
 
 /// The provider catalog. Adding a key picks from this list; the provider row
@@ -85,6 +149,11 @@ pub(super) const PROVIDER_SPECS: &[ProviderSpec] = &[
         icon: ProviderIcon::Svg(provider_logos::GLM),
         login: None,
     },
+    // ZCode account logins. The three rows are keyed by upstream endpoint,
+    // not by login channel: family/plan chips below pick among them.
+    ZCODE_ZAI_SPEC,
+    ZCODE_BIGMODEL_SPEC,
+    ZCODE_START_SPEC,
     ProviderSpec {
         name: "anthropic",
         display: "Anthropic",
@@ -226,6 +295,62 @@ pub(super) const PROVIDER_SPECS: &[ProviderSpec] = &[
         login: None,
     },
 ];
+
+/// The three ZCode provider rows. Their names and endpoints are the ones the
+/// gateway's catalog seeds; the GUI never derives a fourth combination.
+const ZCODE_ZAI_SPEC: ProviderSpec = ProviderSpec {
+    name: "zcode-zai-code",
+    display: "ZCode · Z.ai",
+    base_url: "https://api.z.ai/api/anthropic",
+    protocol: "anthropic_messages",
+    auth_scheme: "bearer",
+    dns: Dns::Overseas,
+    icon: ProviderIcon::Svg(provider_logos::GLM),
+    login: Some(AccountLogin::ZcodeBrowser),
+};
+const ZCODE_BIGMODEL_SPEC: ProviderSpec = ProviderSpec {
+    name: "zcode-bigmodel-code",
+    display: "ZCode · BigModel",
+    base_url: "https://open.bigmodel.cn/api/anthropic",
+    protocol: "anthropic_messages",
+    auth_scheme: "bearer",
+    dns: Dns::Domestic,
+    icon: ProviderIcon::Svg(provider_logos::GLM),
+    login: Some(AccountLogin::ZcodeBrowser),
+};
+const ZCODE_START_SPEC: ProviderSpec = ProviderSpec {
+    name: "zcode-start",
+    display: "ZCode · Start",
+    base_url: "https://zcode.z.ai/api/v1/zcode-plan/anthropic",
+    protocol: "anthropic_messages",
+    auth_scheme: "bearer",
+    dns: Dns::Overseas,
+    icon: ProviderIcon::Svg(provider_logos::GLM),
+    login: Some(AccountLogin::ZcodeBrowser),
+};
+
+/// The endpoint a (channel, plan) choice lands on. `zai_cn` paid accounts use
+/// their linked BigModel account; every Start login shares the Start row.
+#[must_use]
+pub(super) const fn zcode_provider(family: ZcodeFamily, plan: ZcodePlan) -> &'static ProviderSpec {
+    match (plan, family) {
+        (ZcodePlan::Start, _) => &ZCODE_START_SPEC,
+        (_, ZcodeFamily::Zai) => &ZCODE_ZAI_SPEC,
+        (_, ZcodeFamily::Bigmodel | ZcodeFamily::ZaiCn) => &ZCODE_BIGMODEL_SPEC,
+    }
+}
+
+/// The channel/plan a catalog row was opened with, so switching a picker
+/// entry pre-selects its own chips.
+#[must_use]
+pub(super) fn zcode_choice(spec: &ProviderSpec) -> Option<(ZcodeFamily, ZcodePlan)> {
+    match spec.name {
+        "zcode-zai-code" => Some((ZcodeFamily::Zai, ZcodePlan::Individual)),
+        "zcode-bigmodel-code" => Some((ZcodeFamily::Bigmodel, ZcodePlan::Individual)),
+        "zcode-start" => Some((ZcodeFamily::Zai, ZcodePlan::Start)),
+        _ => None,
+    }
+}
 
 /// One wire protocol a custom provider may speak. `protocol` is the value
 /// stored in `gateway_providers.protocol`; `base_url_placeholder` shows the

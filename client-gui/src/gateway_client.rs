@@ -35,6 +35,9 @@ use jiff::{SignedDuration, Timestamp};
 
 use cardinal_api::activity::ActivityEvent;
 use cardinal_api::admin::{ConcurrencyView, KeyQuotaRow, KeyQuotaSnapshotRow, KeyView};
+pub use cardinal_api::admin::{
+    ZcodeLoginStarted, ZcodeLoginStatus, ZcodeTeamCandidate, ZcodeTeamSelection,
+};
 use cardinal_api::catalog::{ClientKind, ProbeModel};
 use cardinal_api::store::{
     EntryRow, GatewayKeyRow, GroupRow, ModelSuccessRow, ProviderInput, ProviderRow, RequestFilter,
@@ -548,6 +551,49 @@ pub struct CursorLoginStatus {
     pub team_id: Option<String>,
     /// Why a login failed; the server's wording is already display-safe.
     pub message: Option<String>,
+}
+
+/// The body of `POST /api/providers/{id}/zcode-login`: login channel plus
+/// plan, with the team identifiers supplied only for a preselected team.
+#[derive(Clone, serde::Serialize)]
+pub struct ZcodeLoginRequest {
+    pub family: &'static str,
+    pub plan: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub organization_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub product_id: Option<String>,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub group_ids: Vec<i64>,
+    /// Account-level concurrency cap for a newly created key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<i32>,
+    /// Temporary egress proxy for this login and the resulting key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
+}
+
+impl std::fmt::Debug for ZcodeLoginRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ZcodeLoginRequest")
+            .field("family", &self.family)
+            .field("plan", &self.plan)
+            .field("organization_id", &self.organization_id)
+            .field("project_id", &self.project_id)
+            .field("product_id", &self.product_id)
+            .field("label", &self.label)
+            .field("key_id", &self.key_id)
+            .field("group_ids", &self.group_ids)
+            .field("max_concurrency", &self.max_concurrency)
+            .field("proxy_url", &self.proxy_url.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// HTTP client of the gateway's loopback admin API. Cheap to clone (the
@@ -1470,6 +1516,47 @@ impl GatewayHttpClient {
     /// cancellable: the server answers 404 and this returns an error.
     pub async fn cancel_cursor_login(&self, session: &str) -> Result<(), ClientError> {
         ok(self.delete(&format!("/api/cursor-logins/{session}"))).await
+    }
+
+    // ---------- ZCode account login ----------
+
+    /// Start a ZCode browser login. The gateway polls its own endpoint; the
+    /// answer carries the URL to open, never a token.
+    pub async fn start_zcode_login(
+        &self,
+        provider_id: i64,
+        body: &ZcodeLoginRequest,
+    ) -> Result<ZcodeLoginStarted, ClientError> {
+        json(
+            self.post(&format!("/api/providers/{provider_id}/zcode-login"))
+                .json(body),
+        )
+        .await
+    }
+
+    /// One ZCode login's state. `needs_selection` carries the team candidates
+    /// the operator must choose from; no credential crosses the wire here.
+    pub async fn zcode_login_status(&self, session: &str) -> Result<ZcodeLoginStatus, ClientError> {
+        json(self.get(&format!("/api/zcode-logins/{session}"))).await
+    }
+
+    /// Cancel a waiting ZCode login (204). A finished login answers 404.
+    pub async fn cancel_zcode_login(&self, session: &str) -> Result<(), ClientError> {
+        ok(self.delete(&format!("/api/zcode-logins/{session}"))).await
+    }
+
+    /// Commit the operator's organization/project choice for a team login.
+    /// The gateway refuses to auto-select and answers 409 for a session that
+    /// is not waiting for a choice.
+    pub async fn select_zcode_team(
+        &self,
+        session: &str,
+        selection: &ZcodeTeamSelection,
+    ) -> Result<(), ClientError> {
+        ok(self
+            .post(&format!("/api/zcode-logins/{session}/select"))
+            .json(selection))
+        .await
     }
 
     /// Patch a key. Every unset field is left out of the body, so the server

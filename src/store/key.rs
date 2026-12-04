@@ -12,6 +12,7 @@ use crate::openai::OpenaiOAuth;
 use crate::opencode::OpencodeOAuth;
 use crate::probe::ProbeModel;
 use crate::workbuddy::WorkbuddyOAuth;
+use crate::zcode::ZcodeOAuth;
 
 use super::key_group::AddKeyGroupsError;
 
@@ -22,7 +23,7 @@ pub struct ProviderKeyRow {
     pub label: String,
     /// The row-stored plaintext credential, for `auth_kind = 'static'` rows.
     /// NULL on an OAuth row (`kiro_oidc`, `opencode_oauth`, `cursor_oauth`,
-    /// `openai_oauth`, `workbuddy_oauth`, `antigravity_oauth`) by constraint — its
+    /// `openai_oauth`, `workbuddy_oauth`, `antigravity_oauth`, `zcode_oauth`) by constraint — its
     /// credential lives in `oauth`, and the relay resolves it by `auth_kind`
     /// instead; only a `static` row with no key is skipped with a warning.
     pub api_key: Option<String>,
@@ -47,9 +48,10 @@ pub struct ProviderKeyRow {
     /// (relay candidate filtering).
     pub allowed_models: Option<Vec<String>>,
     /// How the row authenticates upstream: `static` (the plaintext api_key
-    /// above), `kiro_oidc`, `opencode_oauth`, `cursor_oauth` or `openai_oauth`
+    /// above), `kiro_oidc`, `opencode_oauth`, `cursor_oauth`, `openai_oauth`,
+    /// `workbuddy_oauth`, `antigravity_oauth` or `zcode_oauth`
     /// The bundle is stored in `oauth`; mirrors the column's CHECK constraint
-    /// (migrations/0007, 0017, 0021, 0022, 0034).
+    /// (migrations/0007, 0017, 0021, 0022, 0034, 0035).
     pub auth_kind: String,
     /// The OAuth bundle of the row's `auth_kind`; NULL for every static key
     /// (the DB keeps the two credential shapes disjoint). Deliberately untyped:
@@ -199,6 +201,16 @@ impl ProviderKeyRow {
         }
         decode_stored_bundle(self.oauth.as_ref()?)
     }
+
+    /// The row's ZCode account-login bundle in typed form; same contract as
+    /// [`Self::kiro_oauth`].
+    #[must_use]
+    pub fn zcode_oauth(&self) -> Option<ZcodeOAuth> {
+        if self.auth_kind != AuthKind::ZcodeOauth.as_str() {
+            return None;
+        }
+        decode_stored_bundle(self.oauth.as_ref()?)
+    }
 }
 
 /// Decode one stored bundle straight from the borrowed JSON (serde_json drives
@@ -272,6 +284,34 @@ pub fn provider_key_view(row: &ProviderKeyRow, inflight: Option<i32>) -> Provide
                 .and_then(workbuddy_identity_projection)
                 .unwrap_or_default();
             (name.or(uid), None, None, None)
+        } else if row.auth_kind == AuthKind::ZcodeOauth.as_str() {
+            let ZcodeIdentityProjection {
+                display_name,
+                account_id,
+                email,
+                family,
+                plan,
+                organization_id,
+                project_id,
+            } = row
+                .oauth
+                .as_ref()
+                .and_then(zcode_identity_projection)
+                .unwrap_or_default();
+            let organization = organization_id.map(|org| match project_id {
+                Some(project) => format!("团队 {org}/{project}"),
+                None => format!("团队 {org}"),
+            });
+            (
+                display_name.or(account_id),
+                organization,
+                email,
+                Some(format!(
+                    "{} · {}",
+                    family.unwrap_or_else(|| "zcode".to_owned()),
+                    plan.unwrap_or_else(|| "unknown".to_owned())
+                )),
+            )
         } else {
             (None, None, None, None)
         };
@@ -406,6 +446,39 @@ fn workbuddy_identity_projection(value: &serde_json::Value) -> Option<WorkbuddyI
     Some(WorkbuddyIdentityProjection {
         name: field("account_name"),
         uid: field("uid"),
+    })
+}
+
+/// The credential-free display projection of a ZCode bundle. The JWT, login
+/// token and PAT never enter this struct or the view built from it.
+#[derive(Default)]
+struct ZcodeIdentityProjection {
+    display_name: Option<String>,
+    account_id: Option<String>,
+    email: Option<String>,
+    family: Option<String>,
+    plan: Option<String>,
+    organization_id: Option<String>,
+    project_id: Option<String>,
+}
+
+fn zcode_identity_projection(value: &serde_json::Value) -> Option<ZcodeIdentityProjection> {
+    let object = value.as_object()?;
+    let field = |key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    Some(ZcodeIdentityProjection {
+        display_name: field("display_name"),
+        account_id: field("account_id"),
+        email: field("email"),
+        family: field("family"),
+        plan: field("plan"),
+        organization_id: field("organization_id"),
+        project_id: field("project_id"),
     })
 }
 
@@ -785,6 +858,38 @@ pub async fn insert_antigravity_provider_key_with_groups(
     .await
 }
 
+// The insert lives in the store (which owns the row) as an inherent method so
+// the private `key` module does not need a second re-export path. The provider
+// guard is repeated in the shared insert transaction so callers cannot persist
+// a ZCode bundle under another provider.
+impl ZcodeOAuth {
+    /// Insert this bundle as a key row, without group memberships.
+    pub async fn insert_provider_key(
+        self,
+        pool: &PgPool,
+        provider_id: i64,
+        label: &str,
+        max_concurrency: Option<i32>,
+        allowed_models: Option<Vec<String>>,
+        proxy_url: Option<&str>,
+    ) -> anyhow::Result<i64> {
+        self.validate()?;
+        insert_key_row(
+            pool,
+            provider_id,
+            label,
+            KeyCredential::ZcodeOauth(self),
+            max_concurrency,
+            allowed_models,
+            NewKeyExtras {
+                proxy_url,
+                group_ids: None,
+            },
+        )
+        .await
+    }
+}
+
 /// Find a Kiro OIDC key by provider and label, or create it atomically.
 ///
 /// The provider row lock serializes this operation with provider-scoped key
@@ -1026,6 +1131,11 @@ async fn insert_key_row(
             AuthKind::AntigravityOauth,
             Some(serde_json::to_value(oauth)?),
         ),
+        KeyCredential::ZcodeOauth(oauth) => (
+            None,
+            AuthKind::ZcodeOauth,
+            Some(serde_json::to_value(oauth)?),
+        ),
     };
     anyhow::ensure!(!label.is_empty(), "label must not be empty");
     if let Some(url) = proxy_url {
@@ -1081,6 +1191,13 @@ async fn insert_key_row(
             protocol == "gemini" && provider_name == "antigravity",
             "auth_kind \"antigravity_oauth\" requires the antigravity Gemini provider"
         ),
+        AuthKind::ZcodeOauth => {
+            let (vendor, _) = crate::capabilities::provider_kind(&provider_name);
+            anyhow::ensure!(
+                vendor == "zcode" && protocol == "anthropic_messages",
+                "auth_kind \"zcode_oauth\" requires a zcode provider with protocol \"anthropic_messages\""
+            );
+        }
     }
     let duplicate: (bool,) = sqlx::query_as(
         "SELECT EXISTS(

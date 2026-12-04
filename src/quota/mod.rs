@@ -40,6 +40,7 @@ mod openai_codex;
 mod opencode;
 mod sub2api;
 mod workbuddy;
+pub mod zcode;
 
 pub use antigravity::fetch_antigravity_quota;
 pub use balance::BalanceStep;
@@ -65,3 +66,4 @@ pub use openai_codex::fetch_openai_codex_resets;
 pub use openai_codex::validate_codex_reset_credit;
 pub(crate) use opencode::fetch_opencode_go_active_until;
 pub use workbuddy::fetch_workbuddy_quota;
+pub use zcode::fetch_zcode_quota;

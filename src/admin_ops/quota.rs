@@ -77,9 +77,10 @@ static QUOTA_HISTORY_PRUNE: HistoryPruneGate = HistoryPruneGate::new();
 /// ([`quota::fetch_quota`]) with its own credential, while a Kiro key and an
 /// OpenCode account key have no api_key — their OAuth bundles come from the
 /// shared token managers ([`crate::upstream::KiroTokens`],
-/// [`crate::upstream::OpencodeTokens`]). Those are the same instances dispatch
-/// uses, so a probe's token refresh is a chat's refresh too, never a second
-/// cache.
+/// [`crate::upstream::OpencodeTokens`]). A ZCode account likewise takes its
+/// PAT/JWT from the process-wide [`crate::upstream::ZcodeTokens`]. Those are
+/// the same instances dispatch uses, so a probe's token refresh is a chat's
+/// refresh too, never a second cache.
 ///
 /// Quota is decorative: a key whose probe fails (or whose provider has no quota
 /// source) simply has no entry, and a store failure degrades to a warning —
@@ -127,6 +128,9 @@ pub(super) enum QuotaSource {
         tokens: Arc<crate::upstream::WorkbuddyTokens>,
         build: Build,
     },
+    /// The process-wide ZCode token manager: the account's PAT or JWT, at the
+    /// pinned Coding Plan monitor or Start Plan balance endpoint.
+    Zcode,
 }
 
 /// The decision is shared by the full fan-out and the single-key refresh:
@@ -156,6 +160,9 @@ pub(super) fn quota_source(
             return QuotaSourceDecision::SkipKey;
         };
         return QuotaSourceDecision::Source(QuotaSource::Antigravity(Arc::clone(tokens)));
+    }
+    if key.auth_kind == AuthKind::ZcodeOauth.as_str() {
+        return QuotaSourceDecision::Source(QuotaSource::Zcode);
     }
     if crate::capabilities::workbuddy::is_workbuddy(&provider.name) {
         // WorkBuddy credits live on its billing meter, which needs the
@@ -325,6 +332,17 @@ pub(super) async fn probe_key_reading(
         },
         QuotaSource::Workbuddy { tokens, build } => {
             quota::fetch_workbuddy_quota(pool, tokens, key, *build, provider_dns, transport).await
+        }
+        QuotaSource::Zcode => {
+            quota::fetch_zcode_quota(
+                pool,
+                &provider.base_url,
+                key,
+                provider_dns,
+                transport,
+                proxy,
+            )
+            .await
         }
         QuotaSource::Static(api_key) => {
             quota::fetch_quota(

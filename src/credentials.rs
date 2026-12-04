@@ -3,7 +3,8 @@
 //! `opencode_oauth` (an OpenCode Console device-flow bundle), `cursor_oauth`
 //! (a Cursor browser-login bundle) and `openai_oauth` (an OpenAI Codex /
 //! ChatGPT-subscription device-flow bundle), or a WorkBuddy account-login
-//! bundle.
+//! bundle. `zcode_oauth` is a ZCode account-login bundle (Z.ai / BigModel /
+//! China region, personal / team / Start Plan).
 //!
 //! This is the create-time decision point shared by the admin surface, the
 //! store and the relay. Nothing here performs I/O: it decides which of the two
@@ -11,9 +12,9 @@
 //! the declared kind, so a mismatched pair never reaches the store.
 //!
 //! The kinds mirror the `auth_kind` CHECK constraint one to one
-//! (migrations/0007, migrations/0017, migrations/0021, migrations/0022): adding a kind is a
-//! schema change plus a variant here, never an inference from the row's other
-//! columns.
+//! (migrations/0007, migrations/0017, migrations/0021, migrations/0022,
+//! migrations/0035): adding a kind is a schema change plus a variant here,
+//! never an inference from the row's other columns.
 
 use anyhow::anyhow;
 use jiff::SignedDuration;
@@ -24,6 +25,7 @@ use crate::kiro::KiroOAuth;
 use crate::openai::OpenaiOAuth;
 use crate::opencode::OpencodeOAuth;
 use crate::workbuddy::WorkbuddyOAuth;
+use crate::zcode::ZcodeOAuth;
 
 /// The longest access-token lifetime a stored Cursor bundle may claim. Cursor
 /// publishes no metadata, so a bundle's `expires_at` is decoded from the access
@@ -49,6 +51,8 @@ pub enum AuthKind {
     WorkbuddyOauth,
     /// The row's `oauth` bundle: Antigravity Google OAuth tokens.
     AntigravityOauth,
+    /// The row's `oauth` bundle: ZCode account-login tokens.
+    ZcodeOauth,
 }
 
 impl AuthKind {
@@ -63,6 +67,7 @@ impl AuthKind {
             Self::OpenaiOauth => "openai_oauth",
             Self::WorkbuddyOauth => "workbuddy_oauth",
             Self::AntigravityOauth => "antigravity_oauth",
+            Self::ZcodeOauth => "zcode_oauth",
         }
     }
 
@@ -77,8 +82,9 @@ impl AuthKind {
             "openai_oauth" => Ok(Self::OpenaiOauth),
             "workbuddy_oauth" => Ok(Self::WorkbuddyOauth),
             "antigravity_oauth" => Ok(Self::AntigravityOauth),
+            "zcode_oauth" => Ok(Self::ZcodeOauth),
             other => Err(anyhow!(
-                "unknown auth_kind {other:?} (expected \"static\", \"kiro_oidc\", \"opencode_oauth\", \"cursor_oauth\", \"openai_oauth\", \"workbuddy_oauth\" or \"antigravity_oauth\")"
+                "unknown auth_kind {other:?} (expected \"static\", \"kiro_oidc\", \"opencode_oauth\", \"cursor_oauth\", \"openai_oauth\", \"workbuddy_oauth\", \"antigravity_oauth\" or \"zcode_oauth\")"
             )),
         }
     }
@@ -179,6 +185,8 @@ pub enum KeyCredential<'a> {
     WorkbuddyOauth(WorkbuddyOAuth),
     /// An Antigravity Google OAuth bundle; the row stores no api_key.
     AntigravityOauth(AntigravityOAuth),
+    /// A ZCode account-login bundle; the row stores no api_key.
+    ZcodeOauth(ZcodeOAuth),
 }
 
 impl std::fmt::Debug for KeyCredential<'_> {
@@ -199,6 +207,7 @@ impl std::fmt::Debug for KeyCredential<'_> {
                 .debug_tuple("AntigravityOauth")
                 .field(oauth)
                 .finish(),
+            Self::ZcodeOauth(oauth) => formatter.debug_tuple("ZcodeOauth").field(oauth).finish(),
         }
     }
 }
@@ -218,6 +227,8 @@ impl std::fmt::Debug for KeyCredential<'_> {
 ///   adds no protocol, the kind alone marks the account login);
 /// - a `workbuddy_oauth` credential only ever belongs to a WorkBuddy provider
 ///   with an OpenAI Chat or Anthropic Messages protocol;
+/// - a `zcode_oauth` credential only ever belongs to a `zcode-*` provider with
+///   an Anthropic Messages protocol;
 /// - a static key needs a non-empty `api_key` and must NOT carry `oauth`;
 /// - an OAuth kind needs no api_key and a complete bundle of its own shape: the
 ///   raw `oauth` payload is decoded as that kind's bundle, never sniffed;
@@ -341,6 +352,21 @@ pub fn resolve_key_credential<'a>(
             let oauth: AntigravityOAuth = decode_bundle(oauth, auth_kind)?;
             oauth.validate()?;
             Ok(KeyCredential::AntigravityOauth(oauth))
+        }
+        AuthKind::ZcodeOauth => {
+            let (vendor, _) = crate::capabilities::provider_kind(provider_name);
+            anyhow::ensure!(
+                vendor == "zcode" && protocol == "anthropic_messages",
+                "auth_kind \"zcode_oauth\" requires a zcode provider with protocol \"anthropic_messages\" (got provider {provider_name:?}, protocol {protocol:?})"
+            );
+            anyhow::ensure!(
+                api_key.is_none_or(|key| key.trim().is_empty()),
+                "a ZCode OAuth key must not carry an api_key"
+            );
+            let oauth = oauth.ok_or_else(|| anyhow!("auth_kind \"zcode_oauth\" requires oauth"))?;
+            let oauth: ZcodeOAuth = decode_bundle(oauth, auth_kind)?;
+            oauth.validate()?;
+            Ok(KeyCredential::ZcodeOauth(oauth))
         }
     }
 }

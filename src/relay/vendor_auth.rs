@@ -3,6 +3,7 @@
 use crate::opencode::OpencodeOAuth;
 use crate::protocol::{self, ProtocolError};
 use crate::upstream::cursor_tokens::CursorBearer;
+use crate::upstream::zcode_tokens::ZcodeBearer;
 pub(super) fn wrap_antigravity_body(
     prepared: protocol::Prepared,
     bundle: Option<&crate::antigravity::AntigravityOAuth>,
@@ -26,6 +27,18 @@ pub(super) fn cursor_auth_headers(bearer: &CursorBearer) -> Vec<(&'static str, S
     let mut headers = vec![("authorization", format!("Bearer {}", bearer.access_token()))];
     if let Some(team_id) = bearer.team_id() {
         headers.push(("x-cursor-team-id", team_id.to_owned()));
+    }
+    headers
+}
+
+/// The ZCode model request's auth headers: a PAT for paid plans or the ZCode
+/// JWT for Start Plan, plus the BigModel team scope only on that family's team
+/// requests. Z.ai teams and personal accounts carry no organization headers.
+pub(super) fn zcode_auth_headers(bearer: &ZcodeBearer) -> Vec<(&'static str, String)> {
+    let mut headers = vec![("authorization", format!("Bearer {}", bearer.token()))];
+    if let Some((organization, project)) = bearer.bigmodel_team_scope() {
+        headers.push(("bigmodel-organization", organization.to_owned()));
+        headers.push(("bigmodel-project", project.to_owned()));
     }
     headers
 }

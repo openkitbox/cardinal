@@ -2,7 +2,7 @@
 
 use super::attempt::{
     AntigravityDeps, AttemptContext, CursorDeps, KiroDeps, OpenaiDeps, OpencodeDeps, WorkbuddyDeps,
-    attempt,
+    ZcodeDeps, attempt,
 };
 use super::candidates;
 use super::dialects::{
@@ -844,6 +844,26 @@ pub async fn dispatch_at(
                     None => KeyCredential::Static(candidate.credential().expose_secret()),
                 }
             });
+        // A ZCode account row has no static secret: its bundle is the only
+        // credential, and a missing one is a configuration fault rather than a
+        // candidate to send unauthenticated.
+        let zcode_credential = if candidate.key.auth_kind == "zcode_oauth" {
+            match candidate.key.zcode_oauth() {
+                Some(bundle) => Some(KeyCredential::ZcodeOauth(bundle)),
+                None => {
+                    tracing::warn!(
+                        key_id = candidate.key.id,
+                        "ZCode provider key has no OAuth bundle; skipping candidate"
+                    );
+                    unserved = true;
+                    drop(slot.take());
+                    index += 1;
+                    continue 'candidates;
+                }
+            }
+        } else {
+            None
+        };
         let key_id = candidate.rest_key();
         let price_model = candidate.price_model();
         let price = match price_cache.get(provider.id, &price_model) {
@@ -1040,6 +1060,16 @@ pub async fn dispatch_at(
                             key_id: candidate.key.id,
                             credential,
                             usage: cursor_usage,
+                            dns: candidate.provider.dns,
+                            proxy: proxy.as_ref(),
+                        }),
+                        zcode: zcode_credential.as_ref().map(|credential| ZcodeDeps {
+                            tokens: crate::upstream::ZcodeTokens::global().unwrap_or_else(|| {
+                                crate::upstream::ZcodeTokens::ensure(transport.clone())
+                            }),
+                            pool,
+                            key_id: candidate.key.id,
+                            credential,
                             dns: candidate.provider.dns,
                             proxy: proxy.as_ref(),
                         }),

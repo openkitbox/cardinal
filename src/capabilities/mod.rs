@@ -15,7 +15,7 @@
 //! generic contract ([`Capability`], [`select`], [`resolve_for_model`]) and
 //! the single-protocol fallback. Vendor modules: [`kimi`], [`glm`],
 //! [`gemini`], [`opencode`], [`commandcode`], [`deepseek`], [`codex`],
-//! [`workbuddy`].
+//! [`workbuddy`], [`zcode`].
 //!
 //! Endpoints are FULL request URLs: the protocol kernels use
 //! `TargetView.endpoint` verbatim.
@@ -30,6 +30,7 @@ mod kimi;
 pub(crate) mod openai;
 mod opencode;
 pub(crate) mod workbuddy;
+pub(crate) mod zcode;
 pub(crate) use workbuddy::{Build, WorkbuddyCredential, headers as workbuddy_headers};
 
 use crate::protocol::ProtocolId;
@@ -165,6 +166,7 @@ pub fn validate_base_url(provider_name: &str, base_url: &str) -> anyhow::Result<
         ("commandcode", _) => commandcode::validate_base_url(path),
         ("openai", _) if codex::is_codex(provider_name) => codex::validate_base_url(path),
         ("workbuddy", _) => workbuddy::validate_base_url(provider_name, base_url),
+        ("zcode", _) => zcode::validate_base_url(base_url),
         _ => Ok(()),
     }
 }
@@ -196,6 +198,7 @@ pub fn capabilities(
         ("antigravity", _) => antigravity::capabilities(base),
         ("gemini", _) => gemini::capabilities(base),
         ("workbuddy", _) => workbuddy::capabilities(provider_name, base),
+        ("zcode", _) => zcode::capabilities(base),
         ("opencode", _) => opencode::capabilities(base),
         ("commandcode", _) => commandcode::capabilities(base),
         ("deepseek", _) => deepseek::capabilities(base),

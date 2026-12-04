@@ -53,7 +53,8 @@ use crate::gateway_client::{
     AntigravityImportRequest, ClientError, CursorLoginRequest, CursorLoginStart, CursorLoginStatus,
     GatewayHttpClient, KeyUpdate, OpenaiLoginRequest, OpenaiLoginStart, OpenaiLoginStatus,
     OpenaiResetOutcome, OpencodeLoginRequest, OpencodeLoginStart, OpencodeLoginStatus,
-    WorkbuddyLoginRequest, WorkbuddyLoginStart, WorkbuddyLoginStatus,
+    WorkbuddyLoginRequest, WorkbuddyLoginStart, WorkbuddyLoginStatus, ZcodeLoginRequest,
+    ZcodeLoginStarted, ZcodeLoginStatus, ZcodeTeamCandidate, ZcodeTeamSelection,
 };
 use cardinal_api::admin::Bootstrap;
 use cardinal_api::catalog::ClientKind;
@@ -67,7 +68,7 @@ use jiff::Timestamp;
 use cards::{CardDrag, ProviderPickerItem, provider_picker_items, provider_picker_selection};
 use catalog::{
     AccountLogin, PROTOCOL_CHOICES, PROVIDER_SPECS, ProtocolChoice, ProviderSpec, Region,
-    is_custom, protocol_choice, resolve,
+    ZcodeFamily, ZcodePlan, is_custom, protocol_choice, resolve, zcode_choice, zcode_provider,
 };
 use group_editor::{GroupCreate, GroupManager};
 use groups::{GroupFilter, KeyFacts, Visibility};
@@ -265,6 +266,8 @@ impl FormSource {
         self.account_login().map(|kind| AccountLoginForm {
             kind,
             progress: LoginProgress::Idle,
+            zcode_candidates: Vec::new(),
+            zcode_selection: None,
             generation,
         })
     }
@@ -298,6 +301,9 @@ struct ProviderTarget {
     dns: Dns,
     /// `None` lets the gateway infer the scheme from the protocol.
     auth_scheme: Option<&'static str>,
+    /// The Start Plan row is a normal enabled provider: the bare-JWT probe has
+    /// been verified against the real endpoint.
+    enabled: bool,
 }
 
 impl ProviderTarget {
@@ -307,7 +313,7 @@ impl ProviderTarget {
             protocol: self.protocol,
             base_url: &self.base_url,
             auth_scheme: self.auth_scheme,
-            enabled: true,
+            enabled: self.enabled,
             dns: self.dns,
         }
     }
@@ -321,6 +327,10 @@ struct KeyForm {
     region: Region,
     /// Coding Plan 入口（仅对有变体的厂商生效）。
     coding_plan: bool,
+    /// ZCode login channel and purchased plan; together they pick one of the
+    /// three ZCode provider rows when the form is submitted.
+    zcode_family: ZcodeFamily,
+    zcode_plan: ZcodePlan,
     label: Entity<InputState>,
     api_key: Entity<InputState>,
     /// Custom provider endpoint root (rendered only for `FormSource::Custom`).
@@ -387,6 +397,17 @@ impl KeyForm {
         match self.source {
             FormSource::Catalog(index) => {
                 let spec = &PROVIDER_SPECS[index];
+                if spec.login == Some(AccountLogin::ZcodeBrowser) {
+                    let selected = zcode_provider(self.zcode_family, self.zcode_plan);
+                    return Ok(ProviderTarget {
+                        name: selected.name.to_string(),
+                        protocol: spec.protocol,
+                        base_url: selected.base_url.to_string(),
+                        dns: selected.dns,
+                        auth_scheme: Some(spec.auth_scheme),
+                        enabled: true,
+                    });
+                }
                 let (name, base_url, dns) = resolve(spec, self.region, self.coding_plan);
                 Ok(ProviderTarget {
                     name: name.to_string(),
@@ -394,6 +415,7 @@ impl KeyForm {
                     base_url: base_url.to_string(),
                     dns,
                     auth_scheme: Some(spec.auth_scheme),
+                    enabled: true,
                 })
             }
             FormSource::Custom { protocol } => {
@@ -416,6 +438,7 @@ impl KeyForm {
                     base_url: base_url.to_string(),
                     dns: self.dns,
                     auth_scheme: None,
+                    enabled: true,
                 })
             }
         }
@@ -482,6 +505,11 @@ struct AccountLoginForm {
     /// wording.
     kind: AccountLogin,
     progress: LoginProgress,
+    /// Team candidates returned by a ZCode `needs_selection` status. Display
+    /// metadata only — identifiers and names, never a credential.
+    zcode_candidates: Vec<ZcodeTeamCandidate>,
+    /// The team the operator committed; set once, then the gateway decides.
+    zcode_selection: Option<ZcodeTeamSelection>,
     /// The add form generation this login belongs to: a landing that arrives
     /// after the form was reopened or switched away is stale and ignored.
     generation: u64,
@@ -587,6 +615,18 @@ impl From<WorkbuddyLoginStart> for LoginStart {
     }
 }
 
+impl From<ZcodeLoginStarted> for LoginStart {
+    fn from(start: ZcodeLoginStarted) -> Self {
+        Self {
+            session: start.session,
+            user_code: None,
+            verification_url: start.authorize_url,
+            expires_in: start.expires_in,
+            interval: start.poll_interval_sec,
+        }
+    }
+}
+
 /// How often the block re-reads a Cursor login: the gateway polls Cursor
 /// every 500 ms, so a one-second read sees a landing within a second.
 const CURSOR_LOGIN_POLL_SECS: u64 = 1;
@@ -598,6 +638,9 @@ const CURSOR_LOGIN_POLL_SECS: u64 = 1;
 struct LoginState {
     state: String,
     message: Option<String>,
+    /// Only a ZCode `needs_selection` status carries these; they are team
+    /// metadata for the picker, never credentials.
+    candidates: Option<Vec<ZcodeTeamCandidate>>,
 }
 
 impl From<OpencodeLoginStatus> for LoginState {
@@ -605,6 +648,7 @@ impl From<OpencodeLoginStatus> for LoginState {
         Self {
             state: status.state,
             message: status.message,
+            candidates: None,
         }
     }
 }
@@ -614,6 +658,7 @@ impl From<OpenaiLoginStatus> for LoginState {
         Self {
             state: status.state,
             message: status.message,
+            candidates: None,
         }
     }
 }
@@ -623,6 +668,7 @@ impl From<CursorLoginStatus> for LoginState {
         Self {
             state: status.state,
             message: status.message,
+            candidates: None,
         }
     }
 }
@@ -632,6 +678,17 @@ impl From<WorkbuddyLoginStatus> for LoginState {
         Self {
             state: status.state,
             message: status.message,
+            candidates: None,
+        }
+    }
+}
+
+impl From<ZcodeLoginStatus> for LoginState {
+    fn from(status: ZcodeLoginStatus) -> Self {
+        Self {
+            state: status.state,
+            message: status.message,
+            candidates: status.candidates,
         }
     }
 }
@@ -1871,6 +1928,10 @@ impl ProvidersPage {
             },
         )
         .detach();
+        let (zcode_family, zcode_plan) = source
+            .spec()
+            .and_then(zcode_choice)
+            .unwrap_or((ZcodeFamily::Zai, ZcodePlan::Individual));
         self.key_form = Some(KeyForm {
             source,
             // Region/plan intentionally survive switching between vendors: they act
@@ -1878,6 +1939,8 @@ impl ProvidersPage {
             // vendors), not as per-vendor state.
             region: Region::Domestic,
             coding_plan: false,
+            zcode_family,
+            zcode_plan,
             label,
             api_key,
             base_url,
@@ -1921,6 +1984,10 @@ impl ProvidersPage {
             return;
         };
         form.source = source;
+        if let Some((family, plan)) = source.spec().and_then(zcode_choice) {
+            form.zcode_family = family;
+            form.zcode_plan = plan;
+        }
         form.provider_picker.update(cx, |picker, cx| {
             picker.set_selected_values(&[provider_picker_selection(source)], window, cx);
         });
@@ -2089,8 +2156,6 @@ impl ProvidersPage {
             self.save_antigravity_import(window, cx);
             return;
         }
-        // An account-login vendor has no key to validate or persist: the whole
-        // write is the gateway's device flow (which the block polls).
         if form.uses_account_login() {
             self.start_account_login(window.window_handle(), cx);
             return;
@@ -2684,6 +2749,11 @@ impl ProvidersPage {
             }
         };
         let generation = self.form_generation;
+        let zcode_family = self
+            .key_form
+            .as_ref()
+            .map(|form| form.zcode_family.as_str());
+        let zcode_plan = self.key_form.as_ref().map(|form| form.zcode_plan.as_str());
         if let Some(form) = &mut self.key_form {
             form.saving = true;
             form.error = None;
@@ -2691,6 +2761,8 @@ impl ProvidersPage {
                 // A fresh attempt replaces whatever the block was showing.
                 login.progress = LoginProgress::Idle;
                 login.generation = generation;
+                login.zcode_candidates.clear();
+                login.zcode_selection = None;
             }
         }
         cx.notify();
@@ -2737,6 +2809,31 @@ impl ProvidersPage {
                         };
                         admin
                             .start_openai_login(&request)
+                            .await
+                            .map(LoginStart::from)
+                    }
+                    AccountLogin::ZcodeBrowser => {
+                        // The guard above makes these present whenever this
+                        // flow is the one the form opened.
+                        let (Some(family), Some(plan)) = (zcode_family, zcode_plan) else {
+                            return Err(ClientError::Decode(
+                                "ZCode login 缺少家族或套餐".to_owned(),
+                            ));
+                        };
+                        let request = ZcodeLoginRequest {
+                            family,
+                            plan,
+                            organization_id: None,
+                            project_id: None,
+                            product_id: None,
+                            label: request.label,
+                            key_id: None,
+                            group_ids: request.group_ids,
+                            max_concurrency: request.max_concurrency,
+                            proxy_url: request.proxy_url,
+                        };
+                        admin
+                            .start_zcode_login(provider_id, &request)
                             .await
                             .map(LoginStart::from)
                     }
@@ -2840,6 +2937,10 @@ impl ProvidersPage {
                         .openai_login_status(&call_session)
                         .await
                         .map(LoginState::from),
+                    AccountLogin::ZcodeBrowser => admin
+                        .zcode_login_status(&call_session)
+                        .await
+                        .map(LoginState::from),
                 }
             });
         cx.spawn(async move |this, cx| {
@@ -2872,6 +2973,9 @@ impl ProvidersPage {
         if !self.login_waiting(generation, &session) {
             return; // cancelled, switched or closed while the read was in flight
         }
+        let Some(kind) = self.login_mut(generation).map(|login| login.kind) else {
+            return;
+        };
         let status = match result {
             Ok(status) => status,
             // A dropped read is not a failed login: give it one more chance
@@ -2888,6 +2992,49 @@ impl ProvidersPage {
         match status.state.as_str() {
             "waiting" => {
                 // Repaint: the block's elapsed hint is derived at render time.
+                cx.notify();
+                self.poll_account_login(generation, session, false, handle, cx);
+            }
+            "pending" | "ready" => {
+                if kind != AccountLogin::ZcodeBrowser {
+                    self.fail_login(
+                        generation,
+                        format!("未知的登录状态：{}", status.state),
+                        handle,
+                        cx,
+                    );
+                    return;
+                }
+                cx.notify();
+                self.poll_account_login(generation, session, false, handle, cx);
+            }
+            "needs_selection" => {
+                if kind != AccountLogin::ZcodeBrowser {
+                    self.fail_login(
+                        generation,
+                        "未知的登录状态：needs_selection".to_owned(),
+                        handle,
+                        cx,
+                    );
+                    return;
+                }
+                // A team login stops for the operator's choice; nothing is
+                // auto-picked. Keep polling so a cancelled session still lands.
+                if let Some(login) = self.login_mut(generation) {
+                    login.zcode_candidates = status.candidates.unwrap_or_default();
+                }
+                if self
+                    .login_mut(generation)
+                    .is_some_and(|login| login.zcode_candidates.is_empty())
+                {
+                    self.fail_login(
+                        generation,
+                        "团队登录未返回可选组织/项目".to_owned(),
+                        handle,
+                        cx,
+                    );
+                    return;
+                }
                 cx.notify();
                 self.poll_account_login(generation, session, false, handle, cx);
             }
@@ -3007,6 +3154,7 @@ impl ProvidersPage {
                     AccountLogin::CursorBrowser => admin.cancel_cursor_login(&session).await,
                     AccountLogin::WorkbuddyBrowser => admin.cancel_workbuddy_login(&session).await,
                     AccountLogin::OpenaiDevice => admin.cancel_openai_login(&session).await,
+                    AccountLogin::ZcodeBrowser => admin.cancel_zcode_login(&session).await,
                 }
             });
         cx.spawn(async move |this, cx| {
@@ -3028,6 +3176,65 @@ impl ProvidersPage {
                     }
                 } else if let Some(handle) = handle {
                     notify_success(handle, cx, "登录已取消");
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Commit one ZCode team candidate. The gateway never picks a team for us:
+    /// the choice is sent only when the operator clicks, and a rejected choice
+    /// reopens the picker while the login session keeps waiting.
+    fn select_zcode_candidate(&mut self, index: usize, cx: &mut Context<Self>) {
+        let handle = cx.active_window();
+        let Some((generation, session, selection)) = self.key_form.as_ref().and_then(|form| {
+            let login = form.login.as_ref()?;
+            let candidate = login.zcode_candidates.get(index)?;
+            if login.zcode_selection.is_some() {
+                return None;
+            }
+            Some((
+                login.generation,
+                Arc::clone(login.progress.session()?),
+                ZcodeTeamSelection {
+                    organization_id: candidate.organization_id.clone(),
+                    project_id: candidate.project_id.clone(),
+                    product_id: candidate.product_id.clone(),
+                },
+            ))
+        }) else {
+            return;
+        };
+        if let Some(login) = self.login_mut(generation) {
+            login.zcode_selection = Some(selection.clone());
+        }
+        cx.notify();
+        let call_session = Arc::clone(&session);
+        let call = cx
+            .global::<GatewayRuntime>()
+            .admin_call(move |admin| async move {
+                admin.select_zcode_team(&call_session, &selection).await
+            });
+        cx.spawn(async move |this, cx| {
+            let result = call.await;
+            this.update(cx, |page, cx| {
+                if !page.login_waiting(generation, &session) {
+                    return;
+                }
+                if let Err(error) = result {
+                    if let Some(login) = page.login_mut(generation) {
+                        login.zcode_selection = None;
+                    }
+                    if let Some(form) = page.key_form.as_mut() {
+                        form.error = Some(error);
+                    }
+                    if let Some(handle) = handle {
+                        notify_error(handle, cx, "团队选择失败");
+                    }
+                } else if let Some(handle) = handle {
+                    notify_success(handle, cx, "团队已选择");
                 }
                 cx.notify();
             })
@@ -3149,6 +3356,51 @@ impl ProvidersPage {
         if let Some(form) = self.key_form.as_mut().filter(|form| !form.saving) {
             toggle_selection(&mut form.selected_models, &model);
         }
+        cx.notify();
+    }
+
+    /// Pick a ZCode login channel. This changes the login family (and for a
+    /// paid account the endpoint), so any in-flight login state is dropped —
+    /// a session opened for another family must not land on this one.
+    fn select_zcode_family(&mut self, family: ZcodeFamily, cx: &mut Context<Self>) {
+        self.change_zcode_choice(Some(family), None, cx);
+    }
+
+    /// Pick individual / team / Start. A choice with a waiting login is
+    /// ignored: changing the plan mid-flow would write the wrong row.
+    fn select_zcode_plan(&mut self, plan: ZcodePlan, cx: &mut Context<Self>) {
+        self.change_zcode_choice(None, Some(plan), cx);
+    }
+
+    fn change_zcode_choice(
+        &mut self,
+        family: Option<ZcodeFamily>,
+        plan: Option<ZcodePlan>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = self.key_form.as_mut() else {
+            return;
+        };
+        let unchanged = family.is_none_or(|family| family == form.zcode_family)
+            && plan.is_none_or(|plan| plan == form.zcode_plan);
+        if unchanged
+            || form.saving
+            || form
+                .login
+                .as_ref()
+                .is_some_and(|login| login.progress.is_waiting())
+        {
+            return;
+        }
+        if let Some(family) = family {
+            form.zcode_family = family;
+        }
+        if let Some(plan) = plan {
+            form.zcode_plan = plan;
+        }
+        form.login = form.source.login_form(self.form_generation);
+        form.probed_models = None;
+        form.selected_models.clear();
         cx.notify();
     }
 

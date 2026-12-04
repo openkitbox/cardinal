@@ -25,6 +25,7 @@ use crate::upstream::openai_tokens::OpenaiTokenError;
 use crate::upstream::opencode_tokens::OpencodeTokenError;
 use crate::upstream::transport::TransportError;
 use crate::upstream::workbuddy_tokens::WorkbuddyTokenError;
+use crate::upstream::zcode_tokens::ZcodeTokenError;
 
 /// Mapping transport failures → protocol error codes is orchestration policy, owned by the relay layer;
 /// upstream only reports transport facts and knows nothing about protocol error taxonomy.
@@ -80,6 +81,9 @@ pub enum AttemptError {
     OpenaiTokenError(OpenaiTokenError),
     /// The candidate's WorkBuddy account credential could not produce a bearer.
     WorkbuddyTokenError(WorkbuddyTokenError),
+    /// The candidate's ZCode account credential could not produce a PAT/JWT.
+    /// Carries a verdict only — never a token, URL or vendor message.
+    ZcodeTokenError(ZcodeTokenError),
     Protocol(ProtocolError),
 }
 
@@ -108,6 +112,7 @@ impl AttemptError {
             Self::CursorTokenError(error) => error.client_status(),
             Self::OpenaiTokenError(error) => error.client_status(),
             Self::WorkbuddyTokenError(_) => ProtocolError::UpstreamAuthenticationFailed.status(),
+            Self::ZcodeTokenError(error) => error.client_status(),
             Self::Protocol(error) => error.status(),
         }
     }
@@ -135,6 +140,7 @@ impl AttemptError {
             Self::CursorTokenError(error) => error.code(),
             Self::OpenaiTokenError(error) => error.code(),
             Self::WorkbuddyTokenError(_) => ProtocolError::UpstreamAuthenticationFailed.code(),
+            Self::ZcodeTokenError(error) => error.code(),
             Self::Protocol(error) => error.code(),
         }
     }
@@ -152,6 +158,7 @@ impl AttemptError {
             Self::CursorTokenError(error) => error.to_string(),
             Self::OpenaiTokenError(error) => error.to_string(),
             Self::WorkbuddyTokenError(error) => error.to_string(),
+            Self::ZcodeTokenError(error) => error.to_string(),
             Self::Protocol(ProtocolError::ToolPairingUnrepresentable) => {
                 "the request contains tool results that cannot be paired safely".to_owned()
             }
@@ -429,6 +436,15 @@ pub fn classify(error: &AttemptError) -> Failure {
             return match error {
                 WorkbuddyTokenError::Missing | WorkbuddyTokenError::Expired => Failure::Blameless,
                 WorkbuddyTokenError::Refresh => Failure::Other,
+            };
+        }
+        // A ZCode login that cannot mint a token needs a new login; store,
+        // network and vendor hiccups are transient and may fail over.
+        AttemptError::ZcodeTokenError(error) => {
+            return if error.is_permanent() {
+                Failure::Blameless
+            } else {
+                Failure::Other
             };
         }
         // Request-shape problems: the request itself is at fault.

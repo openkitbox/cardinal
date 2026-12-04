@@ -9,6 +9,9 @@
 //! by an API key: [`fetch_kiro_models`] POSTs the control plane
 //! (`KiroControlPlaneBearerService.ListAvailableModels`) with the OIDC bearer
 //! and parses the AWS JSON answer.
+//! ZCode is the other: its built-in client pins a model whitelist per plan and
+//! exposes no `/models` endpoint, so a whitelisted ZCode base returns that list
+//! without any vendor traffic.
 
 use anyhow::Context as _;
 pub use cardinal_api::catalog::{ProbeModel, deserialize_rate_multiplier};
@@ -56,6 +59,14 @@ pub async fn fetch_models(
     dns: crate::upstream::Dns,
     proxy: Option<&ProxySpec>,
 ) -> anyhow::Result<Vec<ProbeModel>> {
+    if protocol == "anthropic_messages"
+        && let Some(plan) = crate::capabilities::zcode::plan_for(base_url)
+    {
+        // No upstream list exists for these endpoints. Returning the built-in
+        // catalogue also means a probe can never fail and clear a valid
+        // snapshot with an empty answer.
+        return Ok(zcode_catalogue(plan));
+    }
     let urls = model_list_urls(base_url, protocol)?;
     let resolver = transport.resolver(dns);
     if let Some(spec) = proxy {
@@ -87,6 +98,23 @@ pub async fn fetch_models(
         }
     }
     anyhow::bail!("拉取模型列表失败：{}", errors.join("；"))
+}
+
+/// The built-in ZCode catalogue for a plan, in the vendor's own order.
+pub(crate) fn zcode_catalogue(plan: crate::zcode::Plan) -> Vec<ProbeModel> {
+    crate::zcode::models_for(plan)
+        .iter()
+        .map(|id| ProbeModel {
+            id: (*id).to_owned(),
+            rate_multiplier: None,
+            context: None,
+            max_output: None,
+            input_modalities: Vec::new(),
+            effort_levels: Vec::new(),
+            default_effort: None,
+            service_tiers: Vec::new(),
+        })
+        .collect()
 }
 
 /// The candidate model-list URLs for an endpoint, in try order.

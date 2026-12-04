@@ -245,6 +245,8 @@ impl Core {
             &openai_client,
         )));
         let cursor_tokens = Arc::new(crate::upstream::CursorTokens::new(transport.clone()));
+        let zcode_tokens = Arc::new(crate::upstream::ZcodeTokens::new(transport.clone()));
+        crate::upstream::ZcodeTokens::install(Arc::clone(&zcode_tokens));
         let cursor_usage = Arc::new(crate::upstream::CursorUsage::new(transport.clone()));
         let workbuddy_client = Arc::new(crate::workbuddy::Client::new(
             transport.clone(),

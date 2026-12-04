@@ -9,8 +9,10 @@ use super::payload::{PAYLOAD_TARGET, truncate_payload};
 use super::policy::service_tier_forced;
 use super::vendor_auth::{
     cursor_auth_headers, cursor_requires_max_mode, opencode_auth_headers, wrap_antigravity_body,
+    zcode_auth_headers,
 };
 use crate::upstream::cursor_tokens::CursorBearer;
+use crate::upstream::zcode_tokens::ZcodeBearer;
 
 use super::prepare::EFFORT_TARGET;
 use super::prepare::{ClientIr, PreparedBody, WireTweaks, chat_dialect, prepare_translated};
@@ -36,6 +38,7 @@ use crate::upstream::openai_tokens::OpenaiTokens;
 use crate::upstream::opencode_tokens::OpencodeTokens;
 use crate::upstream::transport;
 use crate::upstream::transport::Transport;
+use crate::upstream::zcode_tokens::ZcodeTokens;
 use serde_json::Value;
 /// Execute one relay attempt (non-streaming and streaming share preparation and send; streaming only takes response headers).
 pub(super) async fn attempt(
@@ -153,6 +156,19 @@ pub(super) struct CursorDeps<'a> {
     pub(super) proxy: Option<&'a ProxySpec>,
 }
 
+/// Everything the ZCode credential plane needs for one candidate: the shared
+/// manager, the key row's id, and the credential the row holds. Selected by
+/// `auth_kind`, so a static candidate pays nothing for it.
+#[derive(Clone, Copy)]
+pub(super) struct ZcodeDeps<'a> {
+    pub(super) tokens: &'a ZcodeTokens,
+    pub(super) pool: &'a sqlx::PgPool,
+    pub(super) key_id: i64,
+    pub(super) credential: &'a KeyCredential<'a>,
+    pub(super) dns: crate::upstream::Dns,
+    pub(super) proxy: Option<&'a ProxySpec>,
+}
+
 /// The unchanging surroundings of one dispatch attempt: transport, the chosen
 /// upstream capability, credential material, the learned-refusal registry, the
 /// vendor fixup fields this candidate's upstream must never see, and — for
@@ -213,6 +229,9 @@ pub(super) struct AttemptContext<'a> {
     pub(super) antigravity: Option<AntigravityDeps<'a>>,
     /// Cursor upstreams only: this candidate's bearer plumbing.
     pub(super) cursor: Option<CursorDeps<'a>>,
+    /// ZCode account rows only: this candidate's PAT/JWT plumbing. `None` on
+    /// every static key, which keeps the ordinary auth scheme untouched.
+    pub(super) zcode: Option<ZcodeDeps<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -273,6 +292,7 @@ pub(super) async fn send_attempt(
         workbuddy_key,
         antigravity,
         cursor,
+        zcode,
     } = *ctx;
     let codex_version = openai.map(|_| codex_version.current());
     // matches the client protocol, translation target otherwise.
@@ -295,6 +315,23 @@ pub(super) async fn send_attempt(
             ));
         }
         _ => None,
+    };
+    // A ZCode account authenticates with a PAT (paid plans) or with the ZCode
+    // JWT (Start Plan). The row's own secret is NULL and never reaches the wire.
+    let mut zcode_bearer = match zcode {
+        Some(deps) => Some(
+            deps.tokens
+                .resolve(
+                    deps.pool,
+                    deps.key_id,
+                    deps.credential,
+                    deps.dns,
+                    deps.proxy,
+                )
+                .await
+                .map_err(failover::AttemptError::ZcodeTokenError)?,
+        ),
+        None => None,
     };
     // Kiro: one logical call per dispatch attempt (the reference's one
     // `execute()`). The invocation id and attempt counter live here, outside
@@ -579,7 +616,9 @@ pub(super) async fn send_attempt(
     // (the static-scheme placeholder, or a secret an operator typed on a Kiro
     // row) never goes upstream. The same holds for an OpenCode account row, whose
     // bearer is the resolved bundle's access token.
-    let mut headers = if let Some(bundle) = antigravity_bundle.as_deref() {
+    let mut headers = if let Some(bearer) = zcode_bearer.as_deref() {
+        zcode_auth_headers(bearer)
+    } else if let Some(bundle) = antigravity_bundle.as_deref() {
         vec![
             ("authorization", format!("Bearer {}", bundle.access_token)),
             ("x-goog-user-project", bundle.project_id.clone()),
@@ -628,6 +667,7 @@ pub(super) async fn send_attempt(
         || opencode_bundle.is_some()
         || openai_bundle.is_some()
         || workbuddy_build.is_some()
+        || zcode_bearer.is_some()
     {
         Vec::new()
     } else {
@@ -640,6 +680,7 @@ pub(super) async fn send_attempt(
     let mut openai_retried = false;
     let mut workbuddy_retried = false;
     let mut antigravity_retried = false;
+    let mut zcode_retried = false;
     let mut use_fresh_connection = fresh_connection;
     loop {
         let fresh = use_fresh_connection;
@@ -808,6 +849,35 @@ pub(super) async fn send_attempt(
             );
             continue;
         }
+        // ZCode: one refresh-and-resend after the vendor refuses the PAT.
+        // Concurrent 401s presenting the same token share the key's gate.
+        if !zcode_retried
+            && status == 401
+            && let Some(deps) = zcode
+            && let Some(presented) = zcode_bearer.as_deref()
+        {
+            zcode_retried = true;
+            let bearer = deps
+                .tokens
+                .resolve_forced(
+                    deps.pool,
+                    deps.key_id,
+                    deps.credential,
+                    presented.token(),
+                    deps.dns,
+                    deps.proxy,
+                )
+                .await
+                .map_err(failover::AttemptError::ZcodeTokenError)?;
+            headers = zcode_auth_headers(&bearer);
+            zcode_bearer = Some(bearer);
+            tracing::warn!(
+                key_id = deps.key_id,
+                status,
+                "ZCode rejected the bearer; refreshed once, resending the same call"
+            );
+            continue;
+        }
         // Kiro: the runtime's own invalidation signal licenses exactly one
         // refresh-and-resend of this SAME invocation (same invocation id, the
         // wire re-prepared with the refreshed identity, attempt advanced).
@@ -936,7 +1006,8 @@ pub(super) async fn send_attempt(
                 antigravity_bundle
                     .as_deref()
                     .map(|bundle| bundle.access_token.as_str())
-            });
+            })
+            .or_else(|| zcode_bearer.as_deref().map(ZcodeBearer::token));
         let redacted = match (&kiro_call, account_token) {
             (_, Some(token)) => crate::providers::AuthSchemeMaterial::new(
                 crate::providers::AuthScheme::Bearer,

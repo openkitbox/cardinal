@@ -23,6 +23,10 @@
 //!   token) / `DELETE` cancels a waiting login (204; 404 when unknown or finished)
 //! - `POST /api/providers/:id/workbuddy-login`, `GET/DELETE /api/workbuddy-logins/:session` — WorkBuddy browser login;
 //!   responses never contain OAuth tokens
+//! - `POST /api/providers/:id/zcode-login` `{family, plan, organization_id?, project_id?, label,
+//!   key_id?, group_ids?, proxy_url?}` → 201 `{session, authorize_url, expires_in, poll_interval_sec}`;
+//!   `GET/DELETE /api/zcode-logins/:session` and `POST /api/zcode-logins/:session/select`
+//!   (team accounts only) — status and answers never contain a token
 //! - `POST /api/openai-logins` `{provider_id, label, key_id?, group_ids?, max_concurrency?}` → 201 `{session, user_code,
 //!   verification_url, expires_in, interval}` — start an OpenAI Codex device login (`key_id` alone re-authenticates that
 //!   account; a taken label → 409, a non-Codex provider or unknown group → 400)
@@ -106,6 +110,57 @@ use crate::store::{
     self, AuthProviderInput, PortalSettingsInput, ProviderInput, RouteEntry, RouteStrategy,
 };
 use crate::upstream::Dns;
+use crate::zcode::LoginProvider;
+use crate::zcode::Plan;
+
+/// One ZCode login request, parsed from the admin HTTP body before any vendor
+/// call. The login family is a login channel; `plan` decides the upstream
+/// family and whether a team choice is needed.
+pub struct ZcodeLoginTarget {
+    pub provider_id: i64,
+    pub login_provider: LoginProvider,
+    pub plan: Plan,
+    pub organization_id: Option<String>,
+    pub project_id: Option<String>,
+    pub product_id: Option<String>,
+    pub label: String,
+    pub key_id: Option<i64>,
+    pub group_ids: Vec<i64>,
+    pub max_concurrency: Option<i32>,
+    pub proxy_url: Option<String>,
+}
+
+/// Why a ZCode login could not be started. Caller input maps to 400/404/409;
+/// vendor and storage failures map to 500 without leaking their details.
+#[derive(Debug, thiserror::Error)]
+pub enum ZcodeLoginError {
+    #[error("provider {0} does not exist")]
+    ProviderNotFound(i64),
+    #[error(
+        "provider {provider_id} is not a ZCode provider (name {name:?}, protocol {protocol:?})"
+    )]
+    NotZcodeProvider {
+        provider_id: i64,
+        name: String,
+        protocol: String,
+    },
+    #[error("key {0} does not exist on this provider or is not a ZCode account")]
+    KeyNotFound(i64),
+    #[error("{0}")]
+    Invalid(String),
+    #[error("a key with label {0:?} already exists on this provider")]
+    LabelConflict(String),
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
+}
+
+/// The operator's team choice against an in-flight login.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZcodeSelectOutcome {
+    Selected,
+    NotFound,
+    NotSelectable,
+}
 
 /// Admin key SHA-256 (shared in-process, injected by main from config).
 pub struct AdminKey(pub String);
@@ -2248,6 +2303,13 @@ pub(crate) fn router(
                 .get(workbuddy_login_status)
                 .delete(cancel_workbuddy_login),
         )
+        .push(Router::with_path("providers/{id}/zcode-login").post(start_zcode_login))
+        .push(
+            Router::with_path("zcode-logins/{session}")
+                .get(zcode_login_status)
+                .delete(cancel_zcode_login),
+        )
+        .push(Router::with_path("zcode-logins/{session}/select").post(select_zcode_team))
         .push(
             Router::with_path("providers/{id}/keys/{key_id}")
                 .patch(patch_key)
@@ -2598,7 +2660,8 @@ async fn create_key(request: &mut Request, depot: &mut Depot, response: &mut Res
         | KeyCredential::CursorOauth(_)
         | KeyCredential::OpenaiOauth(_)
         | KeyCredential::WorkbuddyOauth(_)
-        | KeyCredential::AntigravityOauth(_) => None,
+        | KeyCredential::AntigravityOauth(_)
+        | KeyCredential::ZcodeOauth(_) => None,
     };
     // The OpenCode bundle is adopted as imported: it came from this very
     // request, so there is no newer row to reconcile with and the first
@@ -2610,7 +2673,8 @@ async fn create_key(request: &mut Request, depot: &mut Depot, response: &mut Res
         | KeyCredential::CursorOauth(_)
         | KeyCredential::OpenaiOauth(_)
         | KeyCredential::WorkbuddyOauth(_)
-        | KeyCredential::AntigravityOauth(_) => None,
+        | KeyCredential::AntigravityOauth(_)
+        | KeyCredential::ZcodeOauth(_) => None,
     };
     // The OpenAI bundle is adopted as imported, for the same reason.
     let created_openai = match &credential {
@@ -2620,7 +2684,8 @@ async fn create_key(request: &mut Request, depot: &mut Depot, response: &mut Res
         | KeyCredential::OpencodeOauth(_)
         | KeyCredential::CursorOauth(_)
         | KeyCredential::WorkbuddyOauth(_)
-        | KeyCredential::AntigravityOauth(_) => None,
+        | KeyCredential::AntigravityOauth(_)
+        | KeyCredential::ZcodeOauth(_) => None,
     };
     match crate::admin_ops::create_key(
         pool,
@@ -3192,6 +3257,157 @@ async fn cancel_workbuddy_login(request: &mut Request, depot: &mut Depot, respon
     }
 }
 
+/// `POST /api/providers/{id}/zcode-login`. `family` and `plan` are required:
+/// a missing or unknown value is rejected here, before any vendor request.
+#[derive(serde::Deserialize)]
+struct ZcodeLoginBody {
+    family: String,
+    plan: String,
+    #[serde(default)]
+    organization_id: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    product_id: Option<String>,
+    label: String,
+    #[serde(default)]
+    key_id: Option<i64>,
+    #[serde(default)]
+    group_ids: Option<Vec<i64>>,
+    #[serde(default)]
+    max_concurrency: Option<i32>,
+    #[serde(default)]
+    proxy_url: Option<String>,
+}
+
+#[handler]
+async fn start_zcode_login(request: &mut Request, depot: &mut Depot, response: &mut Response) {
+    let Some(provider_id) = request.param::<i64>("id") else {
+        response.status_code(StatusCode::BAD_REQUEST);
+        let _ = response.body("invalid provider id");
+        return;
+    };
+    let Ok(body) = request.parse_json::<ZcodeLoginBody>().await else {
+        response.status_code(StatusCode::BAD_REQUEST);
+        let _ = response.body("invalid ZCode login body");
+        return;
+    };
+    let (login_provider, plan) = match (LoginProvider::parse(&body.family), Plan::parse(&body.plan))
+    {
+        (Ok(login_provider), Ok(plan)) => (login_provider, plan),
+        _ => {
+            response.status_code(StatusCode::BAD_REQUEST);
+            let _ = response.body("unknown ZCode login family or plan");
+            return;
+        }
+    };
+    let target = ZcodeLoginTarget {
+        provider_id,
+        login_provider,
+        plan,
+        organization_id: body.organization_id,
+        project_id: body.project_id,
+        product_id: body.product_id,
+        label: body.label,
+        key_id: body.key_id,
+        group_ids: body.group_ids.unwrap_or_default(),
+        max_concurrency: body.max_concurrency,
+        proxy_url: body.proxy_url,
+    };
+    match admin(depot).start_zcode_login(target).await {
+        Ok(started) => {
+            response.status_code(StatusCode::CREATED);
+            json_response(response, &started);
+        }
+        Err(ZcodeLoginError::ProviderNotFound(_)) => not_found(response, "provider"),
+        Err(ZcodeLoginError::KeyNotFound(_)) => not_found(response, "ZCode account key"),
+        Err(ZcodeLoginError::LabelConflict(label)) => {
+            response.status_code(StatusCode::CONFLICT);
+            let _ = response.body(format!(
+                "a key with label {label:?} already exists on this provider"
+            ));
+        }
+        Err(error @ (ZcodeLoginError::NotZcodeProvider { .. } | ZcodeLoginError::Invalid(_))) => {
+            bad_request(response, anyhow::Error::new(error));
+        }
+        Err(ZcodeLoginError::Internal(error)) => internal(response, error),
+    }
+}
+
+/// `GET /api/zcode-logins/{session}`: current state, never a token.
+#[handler]
+async fn zcode_login_status(request: &mut Request, depot: &mut Depot, response: &mut Response) {
+    let Some(session) = request.param::<String>("session") else {
+        response.status_code(StatusCode::BAD_REQUEST);
+        let _ = response.body("invalid login session");
+        return;
+    };
+    match admin(depot).zcode_login_status(&session) {
+        Ok(Some(status)) => json_response(response, &status),
+        Ok(None) => not_found(response, "ZCode login session"),
+        Err(error) => bad_request(response, error),
+    }
+}
+
+#[handler]
+async fn cancel_zcode_login(request: &mut Request, depot: &mut Depot, response: &mut Response) {
+    let Some(session) = request.param::<String>("session") else {
+        response.status_code(StatusCode::BAD_REQUEST);
+        let _ = response.body("invalid login session");
+        return;
+    };
+    match admin(depot).cancel_zcode_login(&session) {
+        Ok(true) => {
+            response.status_code(StatusCode::NO_CONTENT);
+        }
+        Ok(false) => not_found(response, "ZCode login session"),
+        Err(error) => bad_request(response, error),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ZcodeSelectBody {
+    organization_id: String,
+    project_id: String,
+    #[serde(default)]
+    product_id: Option<String>,
+}
+
+/// `POST /api/zcode-logins/{session}/select`: the team choice for a ready
+/// login. Nothing is auto-picked; a wrong state is a conflict.
+#[handler]
+async fn select_zcode_team(request: &mut Request, depot: &mut Depot, response: &mut Response) {
+    let Some(session) = request.param::<String>("session") else {
+        response.status_code(StatusCode::BAD_REQUEST);
+        let _ = response.body("invalid login session");
+        return;
+    };
+    let Ok(body) = request.parse_json::<ZcodeSelectBody>().await else {
+        response.status_code(StatusCode::BAD_REQUEST);
+        let _ = response.body("invalid ZCode team selection body");
+        return;
+    };
+    if body.organization_id.trim().is_empty() || body.project_id.trim().is_empty() {
+        response.status_code(StatusCode::BAD_REQUEST);
+        let _ = response.body("organization_id and project_id are required");
+        return;
+    }
+    let selection = cardinal_api::admin::ZcodeTeamSelection {
+        organization_id: body.organization_id,
+        project_id: body.project_id,
+        product_id: body.product_id,
+    };
+    match admin(depot).select_zcode_team(&session, selection) {
+        Ok(ZcodeSelectOutcome::Selected) => json_response(response, &json!({"ok": true})),
+        Ok(ZcodeSelectOutcome::NotFound) => not_found(response, "ZCode login session"),
+        Ok(ZcodeSelectOutcome::NotSelectable) => {
+            response.status_code(StatusCode::CONFLICT);
+            let _ = response.body("ZCode login session is not waiting for a team selection");
+        }
+        Err(error) => bad_request(response, error),
+    }
+}
+
 #[handler]
 async fn upsert_kiro_key(request: &mut Request, depot: &mut Depot, response: &mut Response) {
     let Some(provider_id) = request.param::<i64>("id") else {
@@ -3309,6 +3525,9 @@ async fn patch_key(request: &mut Request, depot: &mut Depot, response: &mut Resp
             // WorkBuddy OAuth bundles are likewise invalid after a credential
             // replacement; non-WorkBuddy rows make this a harmless no-op.
             state(depot).workbuddy_tokens.forget(key_id);
+            // ZCode PATs are minted from the persisted bundle: a patch may
+            // have replaced it, so no old bearer may survive the write.
+            crate::upstream::zcode_tokens::forget(key_id);
             let _ = admin(depot).refresh_route_cache().await;
             json_response(response, &json!({"ok": true}))
         }
@@ -3454,6 +3673,11 @@ async fn delete_key(request: &mut Request, depot: &mut Depot, response: &mut Res
             }
             if auth_kind == AuthKind::AntigravityOauth.as_str() {
                 state(depot).antigravity_tokens.forget(key_id);
+            }
+            if auth_kind == AuthKind::ZcodeOauth.as_str() {
+                // A deleted account must not authenticate from the in-memory
+                // ZCode token cache after its row is gone.
+                crate::upstream::zcode_tokens::forget(key_id);
             }
             let _ = admin(depot).refresh_route_cache().await;
             json_response(response, &json!({"ok": true}))

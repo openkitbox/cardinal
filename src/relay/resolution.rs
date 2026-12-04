@@ -65,6 +65,9 @@ pub(super) enum Resolution {
 /// * `workbuddy_oauth` — the same shape, resolved per attempt by
 ///   [`crate::upstream::WorkbuddyTokens`]; a WorkBuddy key's account tokens are
 ///   never carried in the candidate's placeholder secret.
+/// * `zcode_oauth` — the same shape, resolved per attempt by
+///   [`crate::upstream::ZcodeTokens`]; neither the ZCode JWT nor the derived PAT
+///   is ever carried in the candidate's placeholder secret.
 ///
 /// A row missing the credential its `auth_kind` requires is dropped from
 /// candidacy with a warning — never cooled, since a missing credential is not an
@@ -150,6 +153,18 @@ pub(super) fn fetch_key_secrets(
                 tracing::warn!(
                     key_id = key.id,
                     "Antigravity provider key has no OAuth bundle; skipped"
+                );
+            }
+            continue;
+        }
+        if key.auth_kind == "zcode_oauth" {
+            if key.zcode_oauth().is_some() {
+                resolved.push((key, SecretString::from(String::new())));
+            } else {
+                skipped += 1;
+                tracing::warn!(
+                    key_id = key.id,
+                    "ZCode provider key has no OAuth bundle; skipped"
                 );
             }
             continue;

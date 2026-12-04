@@ -201,6 +201,51 @@ pub struct OpenaiLoginStarted {
     pub interval: u64,
 }
 
+/// A team candidate shown after a ZCode team login reaches ready. Only
+/// identifiers and display names cross the wire; no credential does.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ZcodeTeamCandidate {
+    pub organization_id: String,
+    pub organization_name: Option<String>,
+    pub project_id: String,
+    pub project_name: Option<String>,
+    pub product_id: Option<String>,
+}
+
+/// The operator's team choice for a ZCode team login.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ZcodeTeamSelection {
+    pub organization_id: String,
+    pub project_id: String,
+    #[serde(default)]
+    pub product_id: Option<String>,
+}
+
+/// What `POST /api/providers/{id}/zcode-login` answers with. The browser opens
+/// `authorize_url`; the gateway keeps polling in the background.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ZcodeLoginStarted {
+    pub session: String,
+    pub authorize_url: String,
+    pub expires_in: u64,
+    pub poll_interval_sec: u64,
+}
+
+/// `GET /api/zcode-logins/{session}`. Tokens, the poll token and vendor error
+/// details never appear in this document.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ZcodeLoginStatus {
+    pub session: String,
+    pub state: String,
+    pub message: Option<String>,
+    pub authorize_url: Option<String>,
+    pub flow_id: Option<String>,
+    pub expires_in: i64,
+    pub poll_interval_sec: u64,
+    pub candidates: Option<Vec<ZcodeTeamCandidate>>,
+    pub key_id: Option<i64>,
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct AntigravityImportResult {
     pub key_id: i64,
