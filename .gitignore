@@ -7,3 +7,4 @@ reference
 # One-shot Kiro account exports carry OAuth secrets; never stage them.
 kiro-account-*.json
 scripts/__pycache__/
+.alma-snapshots

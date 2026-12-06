@@ -516,10 +516,7 @@ fn start_expiry(bundle: &ZcodeOAuth) -> Option<Timestamp> {
     // The ZCode JWT issued by the CLI init/poll flow has no `exp` claim, yet
     // the vendor accepts it. A missing expiry is not a rejection: keep it in
     // memory for a bounded window and let a 401 force a fresh login.
-    Some(
-        Timestamp::now()
-            + SignedDuration::from_secs(START_UNKNOWN_LIFETIME_SECS),
-    )
+    Some(Timestamp::now() + SignedDuration::from_secs(START_UNKNOWN_LIFETIME_SECS))
 }
 
 fn cached_coordinates(bundle: &ZcodeOAuth) -> (&str, &str, &str) {

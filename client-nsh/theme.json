@@ -1,0 +1,59 @@
+{
+  "name": "Cardinal Console",
+  "cssVars": {
+    "theme": {
+      "radius": "6px",
+      "radius-card": "8px",
+      "radius-chip": "4px",
+      "text-base": "13px"
+    },
+    "light": {
+      "background": "#ffffff",
+      "foreground": "#1f2328",
+      "card": "#f6f8fa",
+      "card-foreground": "#1f2328",
+      "popover": "#ffffff",
+      "popover-foreground": "#1f2328",
+      "primary": "#0969da",
+      "primary-foreground": "#ffffff",
+      "secondary": "#eaeef2",
+      "secondary-foreground": "#656d76",
+      "muted": "#eaeef2",
+      "muted-foreground": "#656d76",
+      "accent": "#e4e9ee",
+      "accent-foreground": "#24292f",
+      "destructive": "#cf222e",
+      "border": "#d8dee4",
+      "input": "#ffffff",
+      "ring": "#0969da",
+      "success": "#1a7f37",
+      "warning": "#9a6700",
+      "sidebar": "#f6f8fa",
+      "sidebar-foreground": "#24292f"
+    },
+    "dark": {
+      "background": "#0d1117",
+      "foreground": "#e6edf3",
+      "card": "#161b22",
+      "card-foreground": "#e6edf3",
+      "popover": "#161b22",
+      "popover-foreground": "#e6edf3",
+      "primary": "#4493f8",
+      "primary-foreground": "#0d1117",
+      "secondary": "#21262d",
+      "secondary-foreground": "#9198a1",
+      "muted": "#21262d",
+      "muted-foreground": "#9198a1",
+      "accent": "#30363d",
+      "accent-foreground": "#e6edf3",
+      "destructive": "#f85149",
+      "border": "#30363d",
+      "input": "#0d1117",
+      "ring": "#4493f8",
+      "success": "#3fb950",
+      "warning": "#d29922",
+      "sidebar": "#161b22",
+      "sidebar-foreground": "#e6edf3"
+    }
+  }
+}

@@ -187,11 +187,8 @@ pub struct StartEvent {
     pub stream: bool,
 }
 
-/// (client-gui/src/activity.rs) borrows the same cut to compare wire values
-/// against equally-truncated local labels. The GUI must stay allocation-free
-/// there (it runs once per route entry against every live attempt on the
-/// stage's 66ms beat), so the borrow half is not `clip` itself — both sides
-/// ask this for the boundary instead. `MAX_LABEL` stays private.
+/// Returns the UTF-8-safe byte boundary for clipped activity labels without
+/// allocating. `MAX_LABEL` stays private.
 pub fn clip_len(text: &str) -> usize {
     if text.len() <= MAX_LABEL {
         return text.len();

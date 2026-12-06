@@ -16,7 +16,7 @@ RUN apk add --no-cache \
 
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
-COPY client-gui ./client-gui
+COPY cardinal-api ./cardinal-api
 COPY migrations ./migrations
 COPY src ./src
 RUN cargo build --release --locked --bin cardinal

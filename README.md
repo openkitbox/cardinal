@@ -2,7 +2,7 @@
 
 A headless LLM gateway that routes requests across multiple AI providers with failover, quota awareness, and usage metering.
 
-The companion native macOS management dashboard lives in the in-repo [`client-gui/`](client-gui/) workspace crate (package `gui`, binary `cardinal-gui`; see its [README](client-gui/README.md)). It is an admin-only HTTP/SSE client of a running gateway; ordinary users use the web portal.
+The sole management client lives in [`client-nsh/`](client-nsh/) (see its [README](client-nsh/README.md)). It is an admin-only NSH application that connects to a running gateway over HTTP/SSE; ordinary users use the web portal.
 
 ## Features
 
@@ -131,46 +131,27 @@ Check the gateway is up with:
 curl -H "Authorization: Bearer your-admin-key" http://127.0.0.1:8787/api/info
 ```
 
-## Management GUI (native macOS)
+## Management client (NSH)
 
-The GUI is part of this repository, not a separate checkout: its source is in
-[`client-gui/`](client-gui/), shared wire contracts in [`cardinal-api/`](cardinal-api/),
-and page/config details in the [GUI README](client-gui/README.md). It is a pure
-client — no embedded gateway or database — and is intended for administrators;
-end users use the web portal (`/user/*` endpoints).
-
-It requires macOS and a running gateway. From the workspace root:
+The client source is in [`client-nsh/`](client-nsh/). It is a standalone TSX
+application with no embedded gateway or database. From the repository root,
+with NSH installed:
 
 ```bash
-cargo run -p gui --bin cardinal-gui                 # development
-cargo build --release -p gui --bin cardinal-gui     # binary: ./target/release/cardinal-gui
-cargo check -p gui --all-targets --all-features
-cargo test -p gui
+nsh run client-nsh --target macos --window-size 1160x900
+nsh run client-nsh --target web --port 8899
+nsh check client-nsh
+nsh build client-nsh
+nsh test client-nsh
+nsh package client-nsh --target macos -o client-nsh/.nsh/out/macos
 ```
 
-The GUI loads the same `~/.ox/config.toml` as the gateway (`--config PATH`
-overrides it) and reads only `[gateway].listen`, `[gateway].gateway_key` and its
-own `[gui]` display settings — see
-[`client-gui/config.example.toml`](client-gui/config.example.toml). A gateway on
-another machine must have `admin_remote = true` set. The bundle metadata for a
-local macOS app is in `client-gui/Cargo.toml`:
-
-```bash
-cargo bundle -p gui --bin cardinal-gui --release --binary-path target/release/cardinal-gui
-```
-
-Adjust `--binary-path` when `CARGO_TARGET_DIR` is set.
-
-Layout changes should be checked with the headless screenshot tool before
-committing (fixed mock data, no running gateway or credentials needed):
-
-```bash
-cargo run -p gui --bin screenshots --features screenshot-test
-client-gui/scripts/screenshot-diff.sh
-```
-
-See [the screenshot guide](client-gui/docs/screenshots.md) for scenes and the
-local baseline workflow.
+The client reads `[gateway].listen`, `[gateway].gateway_key` and the `[gui]`
+display settings from `~/.ox/config.toml`. A remote gateway must have
+`admin_remote = true` set. See the [client README](client-nsh/README.md) and
+[design guide](client-nsh/DESIGN.md) for configuration and visual verification.
+Layout changes use isolated mock data, headless interaction checks and Web
+headless screenshots rather than a live gateway or real credentials.
 
 ## Online payments (Xiaodou / ALIPAY_H5)
 
@@ -378,9 +359,9 @@ backfill credentials onto them.
 
 ## Architecture
 
-The Cargo workspace has three crates: `cardinal` (gateway lib/binary),
-`cardinal-api` (shared request/response types) and `client-gui` (native admin
-client). The GUI talks to the gateway only over HTTP and `/api/activity` SSE.
+The Cargo workspace has two crates: `cardinal` (gateway lib/binary) and
+`cardinal-api` (request/response types). The standalone NSH client talks to
+the gateway only over HTTP and `/api/activity` SSE.
 
 ```
 Client ─────────────────────▶ Cardinal ──protocol translation──▶ Upstream Provider

@@ -1,0 +1,32 @@
+{
+  "name": "Cardinal",
+  "id": "com.openkitbox.cardinal.gui",
+  "version": "0.1.0",
+  "build": 1,
+  "theme": "theme.json",
+  "icon": "assets/AppIcon.png",
+  "appearance": "system",
+  "application": {
+    "quitMode": "lastWindowClosed"
+  },
+  "window": {
+    "title": "Cardinal",
+    "defaultSize": { "width": 1160, "height": 1050 },
+    "titleBar": {
+      "style": "hidden",
+      "height": 44,
+      "controlsOffset": { "x": 20, "y": 26 }
+    }
+  },
+  "capabilities": {
+    "network": { "hosts": ["*"] },
+    "homeDir": true,
+    "fs": {
+      "read": ["${homeDir}/.ox"],
+      "write": ["${homeDir}/.ox"]
+    },
+    "windows": true,
+    "clipboard": true,
+    "application": true
+  }
+}

@@ -1,5 +1,5 @@
 [workspace]
-members = ["cardinal-api", "client-gui"]
+members = ["cardinal-api"]
 resolver = "3"
 
 [workspace.dependencies]

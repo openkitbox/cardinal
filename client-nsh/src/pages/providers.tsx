@@ -1,0 +1,763 @@
+//! Account page owns edits, account selection and gateway writes.
+import {
+  type JSX,
+  Text,
+  View,
+  signal,
+  windowSize,
+  computed,
+  keymap,
+} from "nsh";
+import { Menu, MenuItem, MenuSeparator, Submenu } from "nsh/base";
+import { type Bootstrap, type Gateway, type Provider } from "../api";
+import { Button, ConfirmButton, PageBody } from "../ui";
+import { usePageActions } from "../page_actions";
+import { notify } from "../toast";
+import {
+  accounts,
+  accountGroups,
+  accountWidth,
+  AccountCard,
+  AccountList,
+  providerTitle,
+  type AccountView,
+} from "./account_cards";
+import {
+  AccountForm,
+  type AccountDraft,
+  Chip,
+  Entry,
+  Panel,
+  Row,
+} from "./account_forms";
+
+interface ProviderDraft {
+  id: number | null;
+  name: string;
+  protocol: string;
+  baseUrl: string;
+  authScheme: string;
+  dns: string;
+  enabled: boolean;
+}
+interface LoginState {
+  kind: string;
+  session: string;
+  status: string;
+  candidates: Array<Record<string, unknown>>;
+}
+const loginKind = (p?: Provider) =>
+  p &&
+  [
+    "antigravity",
+    "kiro",
+    "opencode",
+    "workbuddy",
+    "cursor",
+    "codex",
+    "zcode",
+  ].includes(p.name)
+    ? p.name === "codex"
+      ? "openai"
+      : p.name
+    : "static";
+const newDraft = (providerId: number, kind = "static"): AccountDraft => ({
+  id: null,
+  providerId,
+  label: "",
+  apiKey: "",
+  concurrency: "",
+  proxy: "",
+  proxyClear: false,
+  proxyConfigured: false,
+  groupIds: [],
+  models: [],
+  catalog: [],
+  kind,
+  entrance: "",
+  credential: "",
+  authKind: "static",
+});
+const providerDraft = (p?: Provider): ProviderDraft =>
+  p
+    ? {
+        id: p.id,
+        name: p.name,
+        protocol: p.protocol,
+        baseUrl: p.base_url,
+        authScheme: p.auth_scheme,
+        dns: p.dns,
+        enabled: p.enabled,
+      }
+    : {
+        id: null,
+        name: "",
+        protocol: "openai_chat",
+        baseUrl: "",
+        authScheme: "bearer",
+        dns: "global",
+        enabled: true,
+      };
+
+export function ProvidersPage(props: {
+  gateway: Gateway;
+  bootstrap: () => Bootstrap | undefined;
+  reload: () => void;
+  timezone?: string;
+}): JSX.Element {
+  const list = signal(false),
+    filter = signal("全部"),
+    filtersOpen = signal(false),
+    menu = signal<number | null>(null),
+    confirmDelete = signal<number | null>(null),
+    manage = signal(false);
+  const draft = signal<AccountDraft | null>(null),
+    providerEdit = signal<ProviderDraft | null>(null),
+    groupName = signal("");
+  const login = signal<LoginState | null>(null),
+    preview = signal(""),
+    error = signal(""),
+    busy = signal(false);
+  const providers = () => props.bootstrap()?.providers ?? [];
+  const groups = () => accountGroups(props.bootstrap());
+  const rows = computed(() => accounts(props.bootstrap()));
+  const visible = () =>
+    rows().filter((r) =>
+      filter() === "已归档"
+        ? Boolean(r.key.archived_at)
+        : !r.key.archived_at &&
+          (filter() === "全部" ||
+            (filter() === "未分组" && r.groups.length === 0) ||
+            r.groups.some((g) => g.name === filter()) ||
+            providerTitle(r.provider?.name ?? "") === filter()),
+    );
+  const width = () => accountWidth(windowSize().width);
+  const change = (patch: Partial<AccountDraft>) =>
+    draft.update((d) => (d ? { ...d, ...patch } : d));
+  const fail = () => error.set("操作失败，请检查配置后重试");
+  const run = async (action: () => Promise<unknown>, success?: () => void) => {
+    busy.set(true);
+    error.set("");
+    try {
+      await action();
+      success?.();
+      props.reload();
+    } catch {
+      fail();
+    } finally {
+      busy.set(false);
+    }
+  };
+  const close = () => {
+    const l = login();
+    if (l?.session)
+      void props.gateway.cancelLogin(l.kind, l.session).catch(fail);
+    draft.set(null);
+    login.set(null);
+    preview.set("");
+    error.set("");
+  };
+  const add = (kind?: string) => {
+    close();
+    const provider =
+      (kind ? providers().find((p) => p.name === kind) : providers().find((p) => p.name === "gemini")) ?? providers()[0];
+    draft.set(newDraft(provider?.id ?? 0, kind ?? loginKind(provider)));
+    menu.set(null);
+  };
+  const edit = (row: AccountView) => {
+    close();
+    const k = row.key;
+    draft.set({
+      ...newDraft(k.provider_id),
+      id: k.id,
+      label: k.label,
+      concurrency: k.max_concurrency == null ? "" : String(k.max_concurrency),
+      proxyConfigured: Boolean(k.proxy_configured),
+      groupIds: row.groups.map((g) => g.id),
+      models: [...(k.allowed_models ?? [])],
+      catalog: k.models ?? [],
+      authKind: k.auth_kind,
+    });
+    menu.set(null);
+    if (k.auth_kind === "static")
+      void props.gateway
+        .revealUpstreamKey(k.provider_id, k.id)
+        .then((r) => {
+          if (draft()?.id === k.id && typeof r.api_key === "string")
+            preview.set(`${r.api_key.slice(0, 5)}...${r.api_key.slice(-4)}`);
+        })
+        .catch(() => {});
+  };
+  const reveal = () => {
+    const d = draft();
+    if (d?.id == null || d.authKind !== "static") return;
+    void props.gateway
+      .revealUpstreamKey(d.providerId, d.id)
+      .then((r) => {
+        if (draft()?.id === d.id && typeof r.api_key === "string")
+          preview.set(r.api_key);
+      })
+      .catch(fail);
+  };
+  const select = (id: number, kind?: string) => {
+    change({
+      providerId: id,
+      kind: kind ?? loginKind(providers().find((p) => p.id === id)),
+      credential: "",
+      apiKey: "",
+      catalog: [],
+      models: [],
+      entrance: "",
+    });
+    login.set(null);
+    preview.set("");
+  };
+  const probe = () => {
+    const d = draft();
+    if (!d) return;
+    if (d.id === null) {
+      error.set("请先保存账号，再获取模型");
+      return;
+    }
+    void run(async () => {
+      const result = await props.gateway.probeKey(d.providerId, d.id!);
+      const models = Array.isArray(result) ? result : result.models;
+      if (Array.isArray(models) && models.length && draft()?.id === d.id)
+        change({ catalog: models });
+    });
+  };
+  const save = () => {
+    const d = draft();
+    if (!d) return;
+    const label = d.label.trim(),
+      concurrency = d.concurrency.trim() ? Number(d.concurrency) : null;
+    if (!label) {
+      error.set("label 不能为空");
+      return;
+    }
+    if (
+      concurrency !== null &&
+      (!Number.isInteger(concurrency) || concurrency <= 0)
+    ) {
+      error.set("并发上限必须为正整数");
+      return;
+    }
+    const base = {
+      label,
+      max_concurrency: concurrency,
+      group_ids: d.groupIds,
+      proxy_url: d.proxy.trim() || null,
+    };
+    const completed = () => {
+      draft.set(null);
+      login.set(null);
+      preview.set("");
+      notify("账号已保存");
+    };
+    if (d.id !== null) {
+      const body: Record<string, unknown> = {
+        label,
+        max_concurrency: concurrency,
+        allowed_models: d.models.length ? d.models : null,
+        group_ids: d.groupIds,
+      };
+      if (d.proxyClear || d.proxy.trim()) body.proxy_url = base.proxy_url;
+      void run(
+        () => props.gateway.patchUpstreamKey(d.providerId, d.id!, body),
+        completed,
+      );
+      return;
+    }
+    if (!d.providerId) {
+      error.set("请先选择供应商");
+      return;
+    }
+    if (d.kind === "static") {
+      void run(
+        () =>
+          props.gateway.createUpstreamKey(d.providerId, {
+            ...base,
+            api_key: d.apiKey.trim(),
+            allowed_models: d.models.length ? d.models : null,
+          }),
+        completed,
+      );
+      return;
+    }
+    if (d.kind === "antigravity") {
+      void run(
+        () =>
+          props.gateway.importAntigravity(d.providerId, {
+            ...base,
+            refresh_token: d.credential.trim(),
+            client_kind: d.entrance || "personal",
+          }),
+        completed,
+      );
+      return;
+    }
+    if (d.kind === "kiro") {
+      let credentials: unknown;
+      try {
+        credentials = JSON.parse(d.credential);
+      } catch {
+        error.set("JSON 无效");
+        return;
+      }
+      if (
+        !credentials ||
+        Array.isArray(credentials) ||
+        typeof credentials !== "object"
+      ) {
+        error.set("JSON 必须是单个对象");
+        return;
+      }
+      void run(
+        () => props.gateway.importKiro(d.providerId, { ...base, credentials }),
+        completed,
+      );
+      return;
+    }
+    busy.set(true);
+    error.set("");
+    void props.gateway
+      .loginStart(d.kind, d.providerId, {
+        ...base,
+        ...(d.entrance ? { region: d.entrance } : {}),
+      })
+      .then((r) => {
+        if (draft() !== d) return;
+        login.set({
+          kind: d.kind,
+          session: String(r.session ?? ""),
+          status:
+            [r.user_code, r.verification_url, r.login_url]
+              .filter((v) => typeof v === "string")
+              .join(" · ") || "等待登录",
+          candidates: [],
+        });
+      })
+      .catch(() => error.set("登录失败，请重试"))
+      .finally(() => busy.set(false));
+  };
+  const poll = () => {
+    const l = login();
+    if (!l?.session) return;
+    void props.gateway
+      .loginStatus(l.kind, l.session)
+      .then((r) => {
+        if (login()?.session !== l.session) return;
+        if (r.key_id) {
+          draft.set(null);
+          login.set(null);
+          notify("账号已保存");
+          props.reload();
+          return;
+        }
+        login.set({
+          ...l,
+          status: r.state === "failed" ? "登录失败" : "等待登录",
+          candidates: Array.isArray(r.candidates)
+            ? (r.candidates as Array<Record<string, unknown>>)
+            : [],
+        });
+      })
+      .catch(() => error.set("登录失败，请重试"));
+  };
+  const move = (keyId: number, delta: number) => {
+    const ids = rows().map((r) => r.key.id),
+      index = ids.indexOf(keyId),
+      target = index + delta;
+    if (index < 0 || target < 0 || target >= ids.length) return;
+    [ids[index], ids[target]] = [ids[target]!, ids[index]!];
+    void run(() => props.gateway.reorderKeys(ids));
+  };
+  const saveProvider = () => {
+    const p = providerEdit();
+    if (!p) return;
+    if (!p.name.trim() || !p.baseUrl.trim() || p.name.includes("/")) {
+      error.set("供应商名称或 URL 无效");
+      return;
+    }
+    const body = {
+      name: p.name.trim(),
+      protocol: p.protocol,
+      base_url: p.baseUrl.trim(),
+      auth_scheme: p.authScheme,
+      dns: p.dns,
+      enabled: p.enabled,
+    };
+    void run(
+      () =>
+        p.id == null
+          ? props.gateway.createProvider(body)
+          : props.gateway.patchProvider(p.id, body),
+      () => {
+        providerEdit.set(null);
+        notify("供应商已保存");
+      },
+    );
+  };
+  const changeProvider = (p: Partial<ProviderDraft>) =>
+    providerEdit.update((d) => (d ? { ...d, ...p } : d));
+  const menuItemClass = "flex-row items-center rounded-sm px-2 hover:bg-secondary focus:bg-secondary disabled:opacity-50";
+  const menuLabel = (icon: string, label: string): JSX.Element => (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+      <Text class="text-xs text-foreground" style={{ width: 14, textAlign: "center" }}>{icon}</Text>
+      <Text class="text-xs text-foreground" style={{ numberOfLines: 1 }}>{label}</Text>
+    </View>
+  );
+  const menuFor = (row: AccountView): JSX.Element => {
+    const id = row.key.id;
+    const current = () => rows().find(r => r.key.id === id);
+    const selectCurrent = (action: (r: AccountView) => void) => {
+      const r = current();
+      if (r && !busy()) action(r);
+    };
+    return <Menu
+      open={menu() === id}
+      onOpenChange={({ open }) => {
+        if (open) { confirmDelete.set(null); menu.set(id); }
+        else if (menu() === id) { confirmDelete.set(null); menu.set(null); }
+      }}
+      placement="bottom" align="end" offset={3} margin={8}
+      popupClass="bg-popover border border-border rounded-md shadow-md"
+      popupStyle={{ minWidth: 105, paddingVertical: 3 }}
+      trigger={<View testID={`menu-${id}`} class="rounded-md hover:bg-secondary aria-expanded:bg-secondary" style={{ width: 26, height: 26, flexShrink: 0, alignItems: "center", justifyContent: "center" }}><Text class="text-xs text-muted-foreground">⋯</Text></View>}
+    >
+      <MenuItem class={menuItemClass} style={{ height: 23 }} checked={current()?.key.enabled ?? false}
+        indicatorClass="w-4 opacity-0 checked:opacity-100" indicator={<Text class="text-xs text-foreground">✓</Text>}
+        disabled={busy()} onSelect={() => selectCurrent(r => void run(() => props.gateway.setKeyEnabled(r.key.provider_id, id, !r.key.enabled)))}>
+        <Text class="text-xs text-foreground">启用</Text>
+      </MenuItem>
+      <MenuSeparator class="bg-border" style={{ height: 1, marginVertical: 3 }} />
+      <MenuItem class={menuItemClass} style={{ height: 23 }} disabled={busy()} onSelect={() => selectCurrent(() => void run(() => props.gateway.refreshQuota(id)))}>{menuLabel("⟳", "刷新")}</MenuItem>
+      <MenuItem class={menuItemClass} style={{ height: 23 }} disabled={busy()} onSelect={() => selectCurrent(edit)}>{menuLabel("✎", "编辑")}</MenuItem>
+      <MenuItem class={menuItemClass} style={{ height: 23 }} disabled={busy()} onSelect={() => selectCurrent(r => void run(() => props.gateway.patchUpstreamKey(r.key.provider_id, id, { archived: !r.key.archived_at })))}>{menuLabel("▣", current()?.key.archived_at ? "移出归档" : "归档")}</MenuItem>
+      <If when={confirmDelete() === id} else={<MenuItem testID={`account-menu-delete-${id}`} class={menuItemClass} style={{ height: 23 }} disabled={busy()} closeOnSelect={false} onSelect={() => confirmDelete.set(id)}>{menuLabel("⌫", "删除")}</MenuItem>}>
+        <MenuItem class={menuItemClass} style={{ height: 23 }} disabled={busy()} onSelect={() => selectCurrent(r => void run(() => props.gateway.deleteUpstreamKey(r.key.provider_id, id)))}>{menuLabel("⌫", "确认删除")}</MenuItem>
+        <MenuItem class={menuItemClass} style={{ height: 23 }} closeOnSelect={false} onSelect={() => confirmDelete.set(null)}>{menuLabel("×", "取消")}</MenuItem>
+      </If>
+      <If when={current()?.resting || (filter() === "全部" && rows().length > 1)}>
+        <MenuSeparator class="bg-border" style={{ height: 1, marginVertical: 3 }} />
+        <Submenu trigger={<View class={menuItemClass} style={{height:23}}>{menuLabel("⋯", "更多")}</View>}>
+          <If when={current()?.resting}><MenuItem class={menuItemClass} style={{height:23}} disabled={busy()} onSelect={() => selectCurrent(() => void run(() => props.gateway.clearRest(id)))}>{menuLabel("⟳", "清冷却")}</MenuItem></If>
+          <If when={filter() === "全部" && rows().length > 1}>
+            <MenuItem class={menuItemClass} style={{height:23}} disabled={busy()} onSelect={() => move(id,-1)}>{menuLabel("↑", "上移")}</MenuItem>
+            <MenuItem class={menuItemClass} style={{height:23}} disabled={busy()} onSelect={() => move(id,1)}>{menuLabel("↓", "下移")}</MenuItem>
+          </If>
+        </Submenu>
+      </If>
+    </Menu>;
+  };
+  const form = (w?: number): JSX.Element => (
+    <AccountForm
+      draft={draft()!}
+      providers={providers()}
+      groups={groups()}
+      width={w}
+      change={change}
+      select={select}
+      cancel={close}
+      save={save}
+      probe={probe}
+      reveal={reveal}
+      credentialPreview={preview()}
+      loginStatus={login()?.status ?? ""}
+      poll={poll}
+      error={error()}
+      busy={busy()}
+    />
+  );
+  usePageActions(
+    "账号",
+    () => (
+      <View style={{ flexDirection: "row", gap: 6, alignItems: "center" }}>
+        <Button label="添加账号" variant="quiet" onPress={() => add()} />
+        <Button
+          label={filter()}
+          variant="quiet"
+          onPress={() => filtersOpen.set(!filtersOpen())}
+        />
+        <Button label="刷新" variant="quiet" onPress={props.reload} />
+      </View>
+    ),
+    () => (
+      <View
+        class="rounded bg-secondary"
+        style={{ flexDirection: "row", padding: 3, gap: 2 }}
+      >
+        <Chip
+          label="卡片"
+          selected={!list()}
+          onPress={() => {
+            list.set(false);
+            menu.set(null);
+          }}
+        />
+        <Chip
+          label="列表"
+          selected={list()}
+          onPress={() => {
+            list.set(true);
+            menu.set(null);
+          }}
+        />
+      </View>
+    ),
+  );
+  keymap.bind("escape", () => {
+    if (draft() && !busy()) close();
+    else {
+      manage.set(false);
+      menu.set(null);
+      filtersOpen.set(false);
+      providerEdit.set(null);
+    }
+  });
+  return (
+    <PageBody>
+      <If when={filtersOpen()}>
+        <View
+          class="border border-border bg-popover rounded"
+          style={{ flexDirection: "row", flexWrap: "wrap", gap: 5, padding: 8 }}
+        >
+          <Each
+            of={[
+              "全部",
+              "未分组",
+              ...groups().map((g) => g.name),
+              ...providers().map((p) => providerTitle(p.name)),
+              "已归档",
+            ]}
+          >
+            {(f) => (
+              <Chip
+                label={f()}
+                selected={filter() === f()}
+                onPress={() => {
+                  filter.set(f());
+                  filtersOpen.set(false);
+                }}
+              />
+            )}
+          </Each>
+          <Button
+            label="管理供应商 / 分组"
+            variant="quiet"
+            onPress={() => {
+              manage.set(!manage());
+              filtersOpen.set(false);
+            }}
+          />
+          <Button
+            label="开始登录"
+            variant="quiet"
+            onPress={() => {
+              add("opencode");
+              filtersOpen.set(false);
+            }}
+          />
+        </View>
+      </If>
+      <If when={manage()}>
+        <Panel title="供应商与账号分组">
+          <Button
+            label="添加供应商"
+            onPress={() => providerEdit.set(providerDraft())}
+          />
+          <Each of={providers()}>
+            {(p) => (
+              <View
+                style={{ flexDirection: "row", alignItems: "center", gap: 8 }}
+              >
+                <Text class="text-xs text-foreground" style={{ flex: 1 }}>
+                  {providerTitle(p().name)} · {p().base_url}
+                </Text>
+                <Button
+                  label={p().enabled ? "停用" : "启用"}
+                  variant="quiet"
+                  onPress={() =>
+                    void run(() =>
+                      props.gateway.setProviderEnabled(p().id, !p().enabled),
+                    )
+                  }
+                />
+                <Button
+                  label="编辑"
+                  variant="quiet"
+                  onPress={() => providerEdit.set(providerDraft(p()))}
+                />
+                <ConfirmButton
+                  label="删除"
+                  onConfirm={() =>
+                    void run(() => props.gateway.deleteProvider(p().id))
+                  }
+                />
+              </View>
+            )}
+          </Each>
+          <Row label="新分组名">
+            <Entry value={groupName()} onChange={(v) => groupName.set(v)} />
+          </Row>
+          <Button
+            label="创建"
+            onPress={() => {
+              if (groupName().trim())
+                void run(
+                  () => props.gateway.createKeyGroup(groupName().trim()),
+                  () => groupName.set(""),
+                );
+            }}
+          />
+          <Each of={groups()}>
+            {(g) => (
+              <View
+                style={{ flexDirection: "row", gap: 8, alignItems: "center" }}
+              >
+                <Text class="text-xs text-foreground">{g().name}</Text>
+                <ConfirmButton
+                  label="删除"
+                  onConfirm={() =>
+                    void run(() => props.gateway.deleteKeyGroup(g().id))
+                  }
+                />
+              </View>
+            )}
+          </Each>
+          <Button
+            label="关闭"
+            variant="quiet"
+            onPress={() => manage.set(false)}
+          />
+        </Panel>
+      </If>
+      <If when={providerEdit() !== null}>
+        <Panel title={providerEdit()?.id == null ? "添加供应商" : "编辑供应商"}>
+          <Row label="name">
+            <Entry
+              value={providerEdit()?.name ?? ""}
+              placeholder="供应商名"
+              onChange={(name) => changeProvider({ name })}
+            />
+          </Row>
+          <Row label="protocol">
+            <View style={{ flexDirection: "row", gap: 4, flexWrap: "wrap" }}>
+              <Each
+                of={[
+                  "openai_chat",
+                  "openai_responses",
+                  "anthropic_messages",
+                  "gemini",
+                  "openai_embeddings",
+                  "kiro",
+                  "cursor",
+                ]}
+              >
+                {(v) => (
+                  <Chip
+                    label={v()}
+                    selected={providerEdit()?.protocol === v()}
+                    onPress={() => changeProvider({ protocol: v() })}
+                  />
+                )}
+              </Each>
+            </View>
+          </Row>
+          <Row label="base_url">
+            <Entry
+              value={providerEdit()?.baseUrl ?? ""}
+              placeholder="https://api.example.test"
+              onChange={(baseUrl) => changeProvider({ baseUrl })}
+            />
+          </Row>
+          <Row label="auth_scheme">
+            <Entry
+              value={providerEdit()?.authScheme ?? ""}
+              onChange={(authScheme) => changeProvider({ authScheme })}
+            />
+          </Row>
+          <View
+            style={{ flexDirection: "row", justifyContent: "flex-end", gap: 6 }}
+          >
+            <Button
+              label="取消"
+              variant="quiet"
+              onPress={() => providerEdit.set(null)}
+            />
+            <Button label="保存" onPress={saveProvider} />
+          </View>
+        </Panel>
+      </If>
+      <If when={draft() === null && error() !== ""}>
+        <Text class="text-xs text-destructive">{error()}</Text>
+      </If>
+      <If when={draft() !== null && draft()?.id === null}>{form()}</If>
+      <If when={list() && draft()?.id != null}>{form(width())}</If>
+      <If
+        when={list()}
+        else={
+          <View
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              gap: 16,
+              alignItems: "stretch",
+            }}
+          >
+            <Each of={visible()}>
+              {(r) => (
+                <If
+                  when={draft()?.id === r().key.id}
+                  else={
+                    <AccountCard
+                      row={r()}
+                      width={width()}
+                      menu={menuFor(r())}
+                      timezone={props.timezone}
+                    />
+                  }
+                >
+                  {form(width())}
+                </If>
+              )}
+            </Each>
+          </View>
+        }
+      >
+        <AccountList
+          rows={visible().filter((r) => r.key.id !== draft()?.id)}
+          menu={menuFor}
+        />
+      </If>
+      <If when={visible().length === 0}>
+        <Text
+          class="text-xs text-muted-foreground"
+          style={{ alignSelf: "center", padding: 24 }}
+        >
+          {filter() === "已归档" ? "没有已归档的账号" : "尚无账号"}
+        </Text>
+      </If>
+      <Each of={login()?.candidates ?? []}>
+        {(c) => (
+          <Button
+            label={`选择 ${c().organization_name ?? c().organization_id} / ${c().project_name ?? c().project_id}`}
+            variant="quiet"
+            onPress={() => {
+              const l = login();
+              if (l)
+                void props.gateway
+                  .selectZcodeTeam(l.session, {
+                    organization_id: c().organization_id,
+                    project_id: c().project_id,
+                    product_id: c().product_id ?? null,
+                  })
+                  .then(poll)
+                  .catch(fail);
+            }}
+          />
+        )}
+      </Each>
+    </PageBody>
+  );
+}
