@@ -9,6 +9,7 @@ import { Gateway, type Bootstrap } from "./src/api";
 import { type AppConfig, loadConfig, normalizeBaseUrl, saveGui } from "./src/config";
 import { OverviewPage, SettingsPage } from "./src/pages";
 import { ProvidersPage } from "./src/pages/providers";
+import { CodexResetActions } from "./src/pages/codex_reset";
 import { RoutesPage } from "./src/pages/routes";
 import { RequestsPage } from "./src/pages/requests";
 import { UsersPage } from "./src/pages/users";
@@ -30,6 +31,8 @@ const fallback: AppConfig = {
 };
 const configSignal = signal<AppConfig>(fallback);
 const gatewaySignal = signal(new Gateway(fallback.baseUrl, fallback.adminKey));
+const initialGateway = gatewaySignal();
+const resetActions = signal(new CodexResetActions(initialGateway, () => reloadFor(initialGateway)));
 const active = signal<Tab>("概览");
 const initialKeyUser = signal<number | null>(null);
 function selectTab(tab: Tab): void {
@@ -73,13 +76,13 @@ function queueQuotaRefresh(gateway: Gateway): void {
   });
 }
 
-async function reload(source: "manual" | "fallback" | "quota" = "manual"): Promise<void> {
+async function reload(source: "manual" | "fallback" | "quota" | "reset" = "manual"): Promise<Bootstrap | undefined> {
   if (source === "fallback" && manualRefresh === generation) return;
   const gateway = gatewaySignal();
   const mine = ++generation;
   refreshInFlight = mine;
   quotaPending = false;
-  if (source === "manual") manualRefresh = mine;
+  if (source === "manual" || source === "reset") manualRefresh = mine;
   loading.set(true);
   error.set("");
   const slotRequest = beginActivitySnapshot();
@@ -88,8 +91,9 @@ async function reload(source: "manual" | "fallback" | "quota" = "manual"): Promi
     if (mine !== generation) return;
     acceptActivitySnapshot(data, slotRequest);
     bootstrap.set(data);
+    return data;
   } catch (cause) {
-    if (mine === generation) error.set(cause instanceof Error ? cause.message : String(cause));
+    if (mine === generation) error.set(source === "reset" ? "额度刷新失败" : cause instanceof Error ? cause.message : String(cause));
   } finally {
     endActivitySnapshot(slotRequest);
     if (manualRefresh === mine) manualRefresh = undefined;
@@ -97,6 +101,10 @@ async function reload(source: "manual" | "fallback" | "quota" = "manual"): Promi
     if (mine === generation) loading.set(false);
     if (mine === generation && quotaPending) queueQuotaRefresh(gateway);
   }
+}
+
+function reloadFor(gateway: Gateway): Promise<Bootstrap | undefined> {
+  return gateway === gatewaySignal() ? reload("reset") : Promise.resolve(undefined);
 }
 
 function TabBar(): JSX.Element {
@@ -120,7 +128,7 @@ function TabBar(): JSX.Element {
 }
 
 function Content(): JSX.Element {
-  const common = { gateway: gatewaySignal(), bootstrap, reload: () => reload() };
+  const common = { gateway: gatewaySignal(), bootstrap, reload: async () => { await reload(); } };
   const settings = (
     <SettingsPage
       {...{ connection: (): "connecting" | "connected" | "unavailable" => loading() ? "connecting" : error() ? "unavailable" : "connected" }}
@@ -133,7 +141,7 @@ function Content(): JSX.Element {
       }}
       onConnect={(listen, key) => {
         const next = new Gateway(normalizeBaseUrl(listen), key);
-        gatewaySignal.set(next);
+        if (next.baseUrl !== gatewaySignal().baseUrl || next.adminKey !== gatewaySignal().adminKey) gatewaySignal.set(next);
       }}
     />
   );
@@ -163,7 +171,7 @@ function Content(): JSX.Element {
           <RoutesPage {...common} />
         </If>
       }>
-        <ProvidersPage {...common} timezone={configSignal().timezone} />
+        <ProvidersPage {...common} timezone={configSignal().timezone} resetActions={resetActions()} />
       </If>
       </If>
     </View>
@@ -193,6 +201,7 @@ function App(): JSX.Element {
   effect(() => {
     if (!ready()) return;
     const gateway = gatewaySignal();
+    resetActions.set(new CodexResetActions(gateway, () => reloadFor(gateway)));
     ++generation;
     quotaPending = false;
     quotaQueued = false;

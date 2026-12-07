@@ -93,6 +93,34 @@ export interface CodexResetSummary {
   credits?: CodexResetDisplay[];
 }
 
+/** Short-lived action details, unlike the display-only quota snapshot. */
+export interface OpenaiResetCredit {
+  id: string;
+  status: string;
+  reset_type: string | null;
+  granted_at: string | null;
+  expires_at: string | null;
+  title: string | null;
+  description: string | null;
+}
+
+export interface OpenaiResetDetails {
+  available_count: number;
+  credits: OpenaiResetCredit[];
+}
+
+export interface OpenaiResetConsumeBody {
+  redeem_request_id: string;
+  credit_id?: string | null;
+}
+
+export type OpenaiResetOutcome =
+  | { outcome: "reset"; windows_reset: string[] }
+  | { outcome: "already_redeemed" }
+  | { outcome: "nothing_to_reset" }
+  | { outcome: "no_credit" }
+  | { outcome: "unknown" };
+
 export interface KeyQuota {
   windows: QuotaWindow[];
   balance?: Balance | null;
@@ -486,6 +514,15 @@ export class Gateway {
   }
   refreshQuota(keyId: number): Promise<Record<string, unknown> | null> {
     return this.request<Record<string, unknown> | null>(`/api/keys/${keyId}/quota`);
+  }
+  openaiResetDetails(providerId: number, keyId: number): Promise<OpenaiResetDetails> {
+    return this.request<OpenaiResetDetails>(`/api/providers/${providerId}/keys/${keyId}/openai-resets`);
+  }
+  consumeOpenaiReset(providerId: number, keyId: number, body: OpenaiResetConsumeBody): Promise<OpenaiResetOutcome> {
+    return this.request<OpenaiResetOutcome>(`/api/providers/${providerId}/keys/${keyId}/openai-resets/consume`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
   }
   clearRest(keyId: number): Promise<void> {
     return this.request<void>(`/api/rests/keys/${keyId}`, { method: "DELETE" });

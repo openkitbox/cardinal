@@ -5,6 +5,7 @@ import { activityInflight } from "../activity";
 import { displayOffsetMinutes, displayTimestamp } from "../format";
 import { windowTrend, quotaBand, resetLine, shortDate, type Trend as TrendData } from "./account_trend";
 import { Meter } from "../design";
+import { CodexResetButton, CodexResetStatus, type CodexResetActions } from "./codex_reset";
 import anthropic from "../../assets/providers/anthropic.svg";
 import commandcode from "../../assets/providers/commandcode.svg";
 import cursor from "../../assets/providers/cursor.svg";
@@ -382,7 +383,7 @@ function QuotaMeter(props: { row: AccountView; window: QuotaWindow; offset: numb
   </View>;
 }
 
-function Quotas(props: { row: AccountView; timezone?: string }): JSX.Element {
+function Quotas(props: { row: AccountView; timezone?: string; resetActions: CodexResetActions }): JSX.Element {
   const windows = () => props.row.snapshot?.quota.windows ?? [];
   const offset = () => displayOffsetMinutes(props.timezone);
   const quota = () => props.row.snapshot?.quota;
@@ -396,8 +397,14 @@ function Quotas(props: { row: AccountView; timezone?: string }): JSX.Element {
       <If when={Boolean(quota()?.active_until)}>
         <Text class="text-[11px] text-muted-foreground">{`订阅有效至 ${date(quota()?.active_until)}`}</Text>
       </If>
-      <If when={quota()?.codex_resets != null}>
-        <Text class="text-xs text-success">{`可用重置 ${quota()?.codex_resets?.available_count} 次`}</Text>
+      <If when={quota()?.codex_resets != null || props.resetActions.state(props.row) !== undefined}>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+          <Text class="text-xs text-success">{`可用重置 ${quota()?.codex_resets?.available_count ?? "—"} 次`}</Text>
+          <CodexResetButton row={props.row} actions={props.resetActions} start={() => void props.resetActions.start(props.row)} />
+        </View>
+        <If when={props.resetActions.state(props.row) !== undefined}>
+          <CodexResetStatus row={props.row} actions={props.resetActions} timezone={props.timezone} confirm={() => void props.resetActions.confirm(props.row)} cancel={() => props.resetActions.cancel(props.row)} />
+        </If>
         <Each of={quota()?.codex_resets?.credits?.filter(c => c.status === "available") ?? []}>
           {(c) => <Text class="text-[11px] text-muted-foreground">{`${c().reset_type ?? "全部限额窗口"} · 发放 ${date(c().granted_at)} · 过期 ${date(c().expires_at)}`}</Text>}
         </Each>
@@ -435,6 +442,7 @@ export function AccountCard(props: {
   width: number;
   menu: JSX.Element;
   timezone?: string;
+  resetActions: CodexResetActions;
 }): JSX.Element {
   const tags = () => variants(props.row.provider);
   const models = () => props.row.key.allowed_models ?? [];
@@ -488,7 +496,7 @@ export function AccountCard(props: {
           }
         />
       </If>
-      <Quotas row={props.row} timezone={props.timezone} />
+      <Quotas row={props.row} timezone={props.timezone} resetActions={props.resetActions} />
       <View style={{ flex: 1 }} />
       <If when={models().length > 0}>
         <View testID={`models-${props.row.key.id}`} style={{gap:4}}>
@@ -528,6 +536,8 @@ const titles = [
 export function AccountList(props: {
   rows: AccountView[];
   menu: (row: AccountView) => JSX.Element;
+  resetActions: CodexResetActions;
+  timezone?: string;
 }): JSX.Element {
   return (
     <View>
@@ -549,6 +559,7 @@ export function AccountList(props: {
       </View>
       <Each of={props.rows}>
         {(row) => (
+          <View>
           <View
             testID={`account-${row().key.id}`}
             class="border-b border-border"
@@ -596,6 +607,18 @@ export function AccountList(props: {
             <View style={{ width: "8%", alignItems: "flex-start" }}>
               {props.menu(row())}
             </View>
+          </View>
+          <If when={props.resetActions.button(row()) !== undefined || props.resetActions.state(row()) !== undefined}>
+            <View style={{ padding: 8, gap: 4 }} class="border-b border-border">
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Text class="text-xs text-success">{`可用重置 ${row().snapshot?.quota.codex_resets?.available_count ?? "—"} 次`}</Text>
+                <CodexResetButton row={row()} actions={props.resetActions} start={() => void props.resetActions.start(row())} />
+              </View>
+              <If when={props.resetActions.state(row()) !== undefined}>
+                <CodexResetStatus row={row()} actions={props.resetActions} timezone={props.timezone} confirm={() => void props.resetActions.confirm(row())} cancel={() => props.resetActions.cancel(row())} />
+              </If>
+            </View>
+          </If>
           </View>
         )}
       </Each>

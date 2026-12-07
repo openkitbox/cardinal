@@ -13,6 +13,7 @@ import { type Bootstrap, type Gateway, type Provider } from "../api";
 import { Button, ConfirmButton, PageBody } from "../ui";
 import { usePageActions } from "../page_actions";
 import { notify } from "../toast";
+import type { CodexResetActions } from "./codex_reset";
 import {
   accounts,
   accountGroups,
@@ -103,6 +104,7 @@ export function ProvidersPage(props: {
   gateway: Gateway;
   bootstrap: () => Bootstrap | undefined;
   reload: () => void;
+  resetActions: CodexResetActions;
   timezone?: string;
 }): JSX.Element {
   const list = signal(false),
@@ -715,6 +717,7 @@ export function ProvidersPage(props: {
                       width={width()}
                       menu={menuFor(r())}
                       timezone={props.timezone}
+                      resetActions={props.resetActions}
                     />
                   }
                 >
@@ -728,6 +731,8 @@ export function ProvidersPage(props: {
         <AccountList
           rows={visible().filter((r) => r.key.id !== draft()?.id)}
           menu={menuFor}
+          resetActions={props.resetActions}
+          timezone={props.timezone}
         />
       </If>
       <If when={visible().length === 0}>
