@@ -510,7 +510,7 @@ export function ProvidersPage(props: {
           onOpenChange={({ open }) => filtersOpen.set(open)}
           placement="bottom" align="end" offset={4} margin={8}
           popupClass="bg-popover border border-border rounded-md shadow-md"
-          popupStyle={{ minWidth: 200, maxHeight: 280, paddingVertical: 4 }}
+          popupStyle={{ minWidth: 200, paddingVertical: 4 }}
           trigger={<Button label={currentFilter().label} variant="quiet" />}
         >
           <Each of={filterSections()}>{(section, index) => <>

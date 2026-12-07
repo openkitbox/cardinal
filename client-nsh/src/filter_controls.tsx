@@ -1,7 +1,7 @@
 //! Shared toolbar controls for the overview and request ledger. Pages own
 //! filter state and decide when a selection triggers a query.
 import { type JSX, Text, View } from "nsh";
-import { DatePicker, Select, type DatePickerValue } from "nsh/base";
+import { DatePicker, Menu, MenuItem, MenuSeparator, type DatePickerValue } from "nsh/base";
 import { Button, Segment } from "./ui";
 
 const periods = [[0, "今天"], [7, "7 天"], [30, "30 天"], [90, "90 天"]] as const;
@@ -26,7 +26,23 @@ export function PeriodControls(props: {
 
 interface Choice { value: string; title: string; group?: string }
 export function Filter(props: { value: string; options: Choice[]; onChange: (value: string) => void; label: string; width?: number; testID?: string }): JSX.Element {
-  return <Select testID={props.testID} style={{ width: props.width, flexShrink: 0 }} accessibilityLabel={props.label} cover={false} value={props.value} items={props.options} onChange={({ value }) => props.onChange(value ?? "")}
-    popupClass="rounded-md border border-border bg-popover p-1" itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent selected:bg-secondary" popupStyle={{ minWidth: 180, maxHeight: 320 }}
-    trigger={<Button label={props.options.find(item => item.value === props.value)?.title ?? props.label} variant="quiet" width={props.width} />} />;
+  return <Menu style={{ width: props.width, flexShrink: 0 }} accessibilityLabel={props.label}
+    placement="bottom" align="end" offset={4} margin={8}
+    popupClass="bg-popover border border-border rounded-md shadow-md" popupStyle={{ minWidth: 200, paddingVertical: 4 }}
+    trigger={<Button testID={props.testID} label={props.options.find(item => item.value === props.value)?.title ?? props.label} variant="quiet" width={props.width} />}>
+    <Each of={props.options} key={item => item.value}>{(item, index) => <>
+      <If when={index() > 0 && item().group !== props.options[index() - 1]?.group}>
+        <MenuSeparator class="bg-border" style={{ height: 1, marginVertical: 3 }} />
+      </If>
+      <If when={item().group !== undefined && item().group !== props.options[index() - 1]?.group}>
+        <Text testID={props.testID ? `${props.testID}-group-${index()}` : undefined} class="text-[11px] text-muted-foreground" style={{ paddingHorizontal: 8, paddingVertical: 3 }}>{item().group}</Text>
+      </If>
+      <MenuItem testID={props.testID ? `${props.testID}-option-${item().value}` : undefined}
+        class="flex-row items-center rounded-sm px-2 hover:bg-secondary focus:bg-secondary" style={{ height: 26 }} checked={props.value === item().value}
+        indicatorClass="w-4 opacity-0 checked:opacity-100" indicator={<Text class="text-xs text-foreground">✓</Text>}
+        onSelect={() => props.onChange(item().value)}>
+        <Text class="text-xs text-foreground">{item().title}</Text>
+      </MenuItem>
+    </>}</Each>
+  </Menu>;
 }
