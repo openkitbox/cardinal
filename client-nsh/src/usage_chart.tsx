@@ -1,5 +1,5 @@
 //! Overview trend projection. Only aggregates are allocated; source rows stay read-only.
-import { type JSX, View, Text, Scroll, computed, signal } from "nsh";
+import { type JSX, Canvas, View, Text, Scroll, computed, signal } from "nsh";
 import { type UsageWindow } from "./api";
 import { money } from "./format";
 import { Card, Segment } from "./ui";
@@ -94,15 +94,20 @@ function stats(a: Aggregate, metric: Metric, total: number, sales: boolean): str
   values.push(`缓存 ${a.input_tokens>0 ? `${(100*a.cached_input_tokens/a.input_tokens).toFixed(0)}%` : "—"}`);
   return values.join(" · ");
 }
-export function TrendChart(props:{rows:readonly Record<string,unknown>[]; range:ResolvedRange; split:string; sales:boolean; onSplit:(v:string)=>void}): JSX.Element {
+export interface TrendSnapshot { rows:readonly Record<string,unknown>[]; range:ResolvedRange; split:string }
+export function TrendChart(props:{snapshot:TrendSnapshot; split:string; sales:boolean; onSplit:(v:string)=>void}): JSX.Element {
   const metric=signal<Metric>("Token");
   const current=()=>!props.sales && metric()==="营收"?"Token":metric();
-  const data=computed(()=>prepare(props.rows,current(),props.split,bucketGrid(props.range)));
+  const data=computed(()=>{
+    const snapshot=props.snapshot;
+    return prepare(snapshot.rows,current(),snapshot.split,bucketGrid(snapshot.range));
+  });
   const ticks=()=>[4,3,2,1,0].map(i=>data().max*i/4);
   const hovered=signal<string|null>(null);
   const emphasized=signal<string|null>(null);
   const activeColumn=()=>data().columns.find(c=>c.label===hovered());
   const plotWidth=signal(640);
+  const labelStride=computed(()=>Math.max(1,Math.ceil(data().columns.length/Math.max(1,Math.floor(plotWidth()/62)))));
   return <Card>
     <View style={{flexDirection:"row",justifyContent:"space-between",alignItems:"center",gap:8,flexWrap:"wrap"}}>
       <Segment idPrefix="trend-metric" options={(props.sales?["Token","金额","营收","请求"]:["Token","金额","请求"]).map(m=>[m,m])} value={current()} onChange={v=>metric.set(v as Metric)} />
@@ -110,17 +115,32 @@ export function TrendChart(props:{rows:readonly Record<string,unknown>[]; range:
     </View>
     <View style={{flexDirection:"row",gap:16,height:236}}>
       <View style={{flex:1,minWidth:0,flexDirection:"row",gap:6}}>
-        <View style={{minWidth:28,flexShrink:0,height:224,justifyContent:"space-between",paddingBottom:0}}>
+        <View style={{width:64,flexShrink:0,height:224,justifyContent:"space-between",paddingBottom:0}}>
           <Each of={ticks()}>{(tick)=><Text class="text-[11px] text-muted-foreground" style={{textAlign:"right",numberOfLines:1}}>{metricValue(current(),tick())}</Text>}</Each>
         </View>
-        <View style={{flex:1,minWidth:0,height:236,position:"relative"}} onLayout={e=>plotWidth.set(e.bounds.size.width)}>
+        <View style={{flex:1,minWidth:0,height:236,position:"relative"}} onLayout={e=>plotWidth.set(Math.round(e.bounds.size.width))}>
           <View style={{position:"absolute",top:8,bottom:22,left:0,right:0,justifyContent:"space-between"}}><Each of={[0,1,2,3,4]}>{()=><View class="border-b border-border" style={{height:1}}/>}</Each></View>
+          <Canvas style={{position:"absolute",top:8,left:0,right:0,height:206,pointerEvents:"none"}} draw={(cx,size)=>{
+            const {columns,top,max}=data();
+            const slot=size.width/Math.max(1,columns.length);
+            const width=Math.min(30,slot*0.68);
+            const hover=hovered(), emphasis=emphasized();
+            columns.forEach((column,index)=>{
+              let bottom=size.height;
+              column.parts.forEach((part,i)=>{
+                if(part<=0)return;
+                const height=part/max*size.height;
+                bottom-=height;
+                cx.fillStyle=top[i]?.color??"#b9b9c2";
+                cx.globalAlpha=(hover&&hover!==column.label?0.55:1)*(emphasis&&emphasis!==top[i]?.name?0.2:1);
+                cx.fillRect(index*slot+(slot-width)/2,bottom,width,height);
+              });
+            });
+          }}/>
           <View testID="trend-columns" style={{height:214,flexDirection:"row",alignItems:"flex-end"}}>
-            <Each of={data().columns} key={column=>column.label}>{(column,index)=><View testID={`trend-bucket-${index()}`} onMouseEnter={()=>hovered.set(column().label)} onMouseLeave={()=>hovered.set(null)} onPress={()=>hovered.set(column().label)} style={{flex:1,minWidth:0,height:206,justifyContent:"flex-end",alignItems:"center",opacity:hovered() && hovered()!==column().label?0.55:1}}>
-              <View style={{width:"68%",maxWidth:30,flexDirection:"column-reverse"}}><Each of={column().parts} key="index">{(part,i)=><View style={{height:part()/data().max*206,backgroundColor:data().top[i()]?.color??"#b9b9c2",opacity:emphasized()&&emphasized()!==data().top[i()]?.name?0.2:1}}/>}</Each></View>
-            </View>}</Each>
+            <Each of={data().columns} key={column=>column.label}>{(column,index)=><View testID={`trend-bucket-${index()}`} onMouseEnter={()=>hovered.set(column().label)} onMouseLeave={()=>hovered.set(null)} onPress={()=>hovered.set(column().label)} style={{flex:1,minWidth:0,height:206}}/>}</Each>
           </View>
-          <View style={{height:20,flexDirection:"row",alignItems:"center",overflow:"hidden"}}><Each of={data().columns} key={column=>column.label}>{(column,index)=><View style={{flex:1,minWidth:0}}><If when={index()%Math.max(1,Math.ceil(data().columns.length/Math.max(1,Math.floor(plotWidth()/62))))===0}><Text class="text-[10px] text-muted-foreground" style={{numberOfLines:1,width:48}}>{column().label.length>10?column().label.slice(11):column().label.slice(5)}</Text></If></View>}</Each></View>
+          <View style={{height:20,position:"relative",overflow:"hidden"}}><Each of={data().columns} key={column=>column.label}>{(column,index)=><If when={index()===data().columns.length-1 || (index()%labelStride()===0 && index()+labelStride()<=data().columns.length-1)}><Text class="text-[10px] text-muted-foreground" style={{position:"absolute",top:2,left:index()===data().columns.length-1?undefined:`${100*index()/data().columns.length}%`,right:index()===data().columns.length-1?0:undefined,width:48,textAlign:index()===data().columns.length-1?"right":"left",numberOfLines:1}}>{column().label.length>10?column().label.slice(11):column().label.slice(5)}</Text></If>}</Each></View>
           <If when={activeColumn()!==undefined}><View testID="trend-tooltip" class="bg-background border border-border rounded-md" style={{pointerEvents:"none",position:"absolute",top:10,left:10,padding:8,gap:4}}><Text class="text-xs font-semibold text-foreground">{hovered()} · {metricValue(current(),activeColumn()?.total??0)}</Text><Each of={data().top}>{(group,index)=><If when={(activeColumn()?.parts[index()]??0)>0}><View style={{flexDirection:"row",alignItems:"center",gap:6}}><View style={{width:8,height:8,backgroundColor:group().color}}/><Text class="text-xs text-foreground">{group().name} · {metricValue(current(),activeColumn()?.parts[index()]??0)}</Text></View></If>}</Each></View></If>
         </View>
       </View>

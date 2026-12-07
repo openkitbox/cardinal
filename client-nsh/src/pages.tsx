@@ -48,18 +48,18 @@ export function OverviewPage(props: CommonProps & { config: AppConfig; visible: 
     const range=resolveRange(query.days,query.custom,query.timezone,Date.now());
     const options={since:new Date(range.since).toISOString(),until:new Date(range.until).toISOString(),...(query.scope.startsWith("key:")?{keyId:Number(query.scope.slice(4))}:query.scope.startsWith("user:")?{userId:Number(query.scope.slice(5))}:{})};
     const [usage,trend]=await Promise.all([props.gateway.usageWindow(query.days,options),props.gateway.usageTrend(query.days,query.split,{...options,offsetSeconds:range.offset/1000})]);
-    return {usage,trend,range};
+    return {usage,snapshot:{rows:trend.items,range,split:query.split}};
   });
   const usage=()=>data()?.usage;
-  const rows=computed(()=>data()?.trend.items??[]);
-  // Event-driven trailing refresh; elapsed repaint never queries the gateway.
-  const schedule=(delay:number)=>{if(timer!==undefined)return;timer=setTimeout(()=>{timer=undefined;if(!data.loading()&&dirty){dirty=false;revision.update(n=>n+1);}},delay);};
+  // Coalesce ledger flushes into at most one overview refresh per 15 seconds;
+  // explicit filter changes and manual refresh still load immediately.
+  const schedule=()=>{if(timer!==undefined)return;timer=setTimeout(()=>{timer=undefined;if(!data.loading()&&dirty){dirty=false;revision.update(n=>n+1);}},15000);};
   effect(()=>{
     const next=activityPersistedRevision();
     const changed=next!==seen;
     if(changed){seen=next;dirty=true;}
     if(!props.visible){if(timer!==undefined)clearTimeout(timer);timer=undefined;return;}
-    if(!data.loading()&&dirty)schedule(changed?100:15000);
+    if(!data.loading()&&dirty)schedule();
   });
   cleanup(()=>{if(timer!==undefined)clearTimeout(timer);});
   const rate=()=>usage()?.input_tokens ? (usage()?.cached_input_tokens??0)/(usage()?.input_tokens??1) : undefined;
@@ -81,7 +81,7 @@ export function OverviewPage(props: CommonProps & { config: AppConfig; visible: 
           <Kpi label="金额" value={usage()?.cost_usd==null?"—":`$${usage()?.cost_usd?.toFixed(2)}`} sub={usage()?.unpriced?`${usage()?.unpriced} 条未计价`:"生效金额"}/>
           <Kpi label="输出速度" value={usage()?.decode_ms?`${Math.round((usage()?.timed_output??0)*1000/(usage()?.decode_ms??1))} token/s`:"—"} sub={ok()>0&&usage()?.timed_ms?`平均每请求 ${((usage()?.timed_ms??0)/ok()/1000).toFixed(1)} 秒`:"无计时数据"}/>
         </View>
-        <If when={data()!==undefined}><TrendChart rows={rows()} range={data()?.range??resolveRange(days(),custom(),props.config.timezone,Date.now())} split={split()} sales={props.config.salesMode} onSplit={split.set}/></If>
+        <If when={data()!==undefined}><TrendChart snapshot={data()!.snapshot} split={split()} sales={props.config.salesMode} onSplit={split.set}/></If>
       </View>
     </StateView>
     <If when={props.visible}><ActivityCard scope={scope()} timezone={props.config.timezone}/></If>
