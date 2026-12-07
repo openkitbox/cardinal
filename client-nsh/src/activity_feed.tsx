@@ -34,19 +34,28 @@ function meta(row: Readonly<FeedRow>): string {
   return parts.join(" · ");
 }
 export function ActivityCard(props: {scope: string; timezone: string}): JSX.Element {
-  const rows = computed(() => {
+  const rows = computed<readonly Readonly<FeedRow>[]>(previous => {
     const scope = props.scope;
     const id = Number(scope.split(":")[1]);
-    const matching = activityRows().filter(row => scope === "all" || (scope.startsWith("key:") ? row.callerKeyId === id : row.callerUserId === id));
-    const live = matching.filter(isLive);
-    return [...live, ...matching.filter(row => !isLive(row)).slice(0, Math.max(0, FEED_LIMIT - live.length))];
+    const byKey = scope.startsWith("key:");
+    const live: Readonly<FeedRow>[] = [];
+    const recent: Readonly<FeedRow>[] = [];
+    for (const row of activityRows()) {
+      if (scope !== "all" && (byKey ? row.callerKeyId : row.callerUserId) !== id) continue;
+      if (isLive(row)) live.push(row);
+      else if (recent.length < FEED_LIMIT) recent.push(row);
+    }
+    const remaining = Math.max(0, FEED_LIMIT - live.length);
+    for (let i = 0; i < remaining && i < recent.length; i++) live.push(recent[i]!);
+    // Changes outside the current scope or display limit must not wake Each.
+    return previous && previous.length === live.length && live.every((row, i) => row === previous[i]) ? previous : live;
   });
   const hasLive = computed(() => rows().some(isLive));
   const now = signal(Date.now());
   effect(() => {
     if (!hasLive()) return;
     now.set(Date.now());
-    const timer = setInterval(() => now.set(Date.now()), 500);
+    const timer = setInterval(() => now.set(Date.now()), 1000);
     return () => clearInterval(timer);
   });
   return <View testID="activity-card" class="bg-card border border-border rounded-md" style={{padding:12}}>

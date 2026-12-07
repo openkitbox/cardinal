@@ -15,6 +15,7 @@ import { RequestsPage } from "./src/pages/requests";
 import { UsersPage } from "./src/pages/users";
 import { KeysPage } from "./src/pages/keys";
 import { pageActions } from "./src/page_actions";
+import { PAGE_MARGIN } from "./src/ui";
 import { acceptActivitySnapshot, beginActivitySnapshot, connectActivity, endActivitySnapshot } from "./src/activity";
 
 const TABS = ["概览", "账号", "路由", "请求", "用户", "密钥", "设置"] as const;
@@ -178,7 +179,7 @@ function Content(): JSX.Element {
 function StatusBar(): JSX.Element {
   const broken = () => error().length > 0;
   return (
-    <View testID="status-bar" style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 12, height: 26, flexShrink: 0 }} class="border-t border-border bg-background">
+    <View testID="status-bar" style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: PAGE_MARGIN, height: 26, flexShrink: 0 }} class="border-t border-border bg-background">
       <Text class="text-[11px] text-muted-foreground">网关</Text>
       <View style={{ width: 10, height: 10, borderRadius: 5 }} class={broken() ? "bg-destructive" : loading() ? "bg-muted-foreground" : "bg-success"} />
       <Text class="text-[11px] text-foreground">{loading() ? "连接中…" : broken() ? error() : gatewaySignal().baseUrl}</Text>

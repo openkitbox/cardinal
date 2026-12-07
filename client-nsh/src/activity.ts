@@ -78,7 +78,7 @@ function keepRecent(rows: FeedRow[]): FeedRow[] {
 export function reduceEvent(rows: FeedRow[], event: Record<string, unknown>): FeedRow[] {
   const type = named(event.t, "");
   const key = attemptKey(event);
-  if (type === "resync" || type === "bootstrap") return rows.filter((row) => !isLive(row));
+  if (type === "resync" || type === "bootstrap") return rows.some(isLive) ? rows.filter((row) => !isLive(row)) : rows;
   if (type === "start") {
     const route = named(event.route, named(event.client_model, "直连"));
     const model = named(event.served_model, named(event.client_model, ""));
@@ -102,12 +102,23 @@ export function reduceEvent(rows: FeedRow[], event: Record<string, unknown>): Fe
     };
     return [row, ...rows.filter((existing) => existing.key !== key)];
   }
-  if (type === "first") {
-    return rows.map((row) => (row.key === key && isLive(row) ? { ...row, state: "streaming", updated: Date.now() } : row));
-  }
-  if (type === "progress") {
-    const bytes = Number(event.bytes ?? 0);
-    return rows.map((row) => (row.key === key && isLive(row) ? { ...row, detail: `${row.detail.replace(/ · \d+ B$/, "")} · ${bytes} B`, bytes, updated: Date.now() } : row));
+  if (type === "first" || type === "progress") {
+    const index = rows.findIndex(row => row.key === key && isLive(row));
+    const row = rows[index];
+    if (!row) return rows;
+    let changed: FeedRow;
+    if (type === "first") {
+      if (row.state === "streaming") return rows;
+      changed = { ...row, state: "streaming", updated: Date.now() };
+    } else {
+      const bytes = Number(event.bytes ?? 0);
+      const detail = `${row.detail.replace(/ · \d+ B$/, "")} · ${bytes} B`;
+      if (Object.is(row.bytes, bytes) && row.detail === detail) return rows;
+      changed = { ...row, detail, bytes, updated: Date.now() };
+    }
+    const next = rows.slice();
+    next[index] = changed;
+    return next;
   }
   if (type === "end") {
     const ok = event.status === "ok";

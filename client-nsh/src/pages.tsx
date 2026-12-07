@@ -1,18 +1,18 @@
 //! Overview and settings pages; page-local state and actions stay here.
-import { type JSX, Text, View, Scroll, resource, signal, computed, effect, cleanup } from "nsh";
+import { type JSX, type Resource, Text, View, Scroll, resource, signal, computed, effect, cleanup } from "nsh";
 import { Input, type DatePickerValue } from "nsh/base";
 import { FilterToolbar, PeriodControls, Filter } from "./filter_controls";
-import { type Bootstrap, Gateway } from "./api";
+import { type Bootstrap, type UsageWindow, Gateway } from "./api";
 import { type AppConfig, normalizeBaseUrl } from "./config";
-import { errorText, money } from "./format";
-import { Button, Badge, PageBody, StateView } from "./ui";
+import { money } from "./format";
+import { Button, Badge, PageBody, StateView, PAGE_MARGIN } from "./ui";
 import { MailCard, ProvidersCard, SettingGroup, SettingRow, SettingSwitch } from "./portal_form";
 import { appearance, chooseAppearance, type Appearance } from "./preferences";
 import { notify } from "./toast";
 import { activityPersistedRevision } from "./activity";
 import { ActivityCard } from "./activity_feed";
 import { cardRows, loadPaymentStatus, type PaymentView } from "./payment_status";
-import { count, TrendChart, resolveRange, parseOffset } from "./usage_chart";
+import { count, TrendChart, type TrendSnapshot, resolveRange, parseOffset } from "./usage_chart";
 import { usePageActions } from "./page_actions";
 
 interface CommonProps {
@@ -20,8 +20,25 @@ interface CommonProps {
   bootstrap: () => Bootstrap | undefined;
   reload: () => void;
 }
+interface OverviewQuery {
+  days: number;
+  custom: readonly [string,string] | null;
+  split: string;
+  scope: string;
+  timezone: string;
+  revision: number;
+}
+interface OverviewResult {
+  query: OverviewQuery;
+  usage: UsageWindow;
+  snapshot: TrendSnapshot;
+}
+function sameWindow(a: OverviewQuery, b: OverviewQuery): boolean {
+  return a.days===b.days && a.custom?.[0]===b.custom?.[0] && a.custom?.[1]===b.custom?.[1]
+    && a.scope===b.scope && a.timezone===b.timezone && a.revision===b.revision;
+}
 function Kpi(props: {label:string; value:string; sub?:string; rate?:number}): JSX.Element {
-  return <View class="bg-card border border-border rounded-md" style={{flex:1,minWidth:0,padding:12,gap:10,minHeight:112}}>
+  return <View class="bg-card border border-border rounded-md" style={{minWidth:0,padding:12,gap:10,minHeight:112}}>
     <Text class="text-[11px] text-muted-foreground">{props.label}</Text>
     <Text class="text-foreground" style={{fontSize:22,fontWeight:600}}>{props.value}</Text>
     <If when={props.rate!==undefined} else={<Text class="text-[11px] text-muted-foreground">{props.sub}</Text>}>
@@ -37,29 +54,46 @@ export function OverviewPage(props: CommonProps & { config: AppConfig; visible: 
   const users=resource(()=>props.visible?props.gateway:false,async gateway=>gateway.users());
   const clients=computed(()=>[{value:"all",title:"全部"},...(props.bootstrap()?.gateway_keys??[]).filter(k=>k.login==="owner").map(k=>({value:`key:${k.id}`,title:k.label})),...(users()?.items??[]).filter(u=>u.login!=="owner").map(u=>({value:`user:${u.id}`,title:`用户 ${u.login}`,group:"按用户"}))]);
   const revision=signal(0);
-  let seen=activityPersistedRevision();
+  let coveredRevision=activityPersistedRevision();
   let timer:ReturnType<typeof setTimeout>|undefined;
-  let dirty=false;
-  const data=resource(()=>props.visible?({days:days(),custom:custom(),split:split(),scope:scope(),timezone:props.config.timezone,revision:revision()}):false,async query=>{
-    // A filter/manual reload also covers every flush already observed.
+  let wasHidden=false;
+  let data: Resource<OverviewResult>;
+  data=resource(()=>{
+    if(!props.visible){wasHidden=true;return false;}
+    return {days:days(),custom:custom(),split:split(),scope:scope(),timezone:props.config.timezone,revision:revision()};
+  },async (query,info)=>{
+    // Resource retains the last success, owns cancellation, and only publishes
+    // the latest load. Compare against that success, never an in-flight result.
+    const previous=data?.();
+    const reuse=previous && !wasHidden && sameWindow(previous.query,query);
+    const range=reuse?previous.snapshot.range:resolveRange(query.days,query.custom,query.timezone,Date.now());
+    const options={signal:info.signal,since:new Date(range.since).toISOString(),until:new Date(range.until).toISOString(),...(query.scope.startsWith("key:")?{keyId:Number(query.scope.slice(4))}:query.scope.startsWith("user:")?{userId:Number(query.scope.slice(5))}:{})};
+    if(reuse){
+      if(previous.query.split===query.split)return previous;
+      const trend=await props.gateway.usageTrend(query.days,query.split,{...options,offsetSeconds:range.offset/1000});
+      return {query,usage:previous.usage,snapshot:{rows:trend.items,range,split:query.split}};
+    }
+    // Only a successful full reload covers ledger flushes observed at its start.
+    // A failed or cancelled load leaves them pending for the next attempt.
     if(timer!==undefined)clearTimeout(timer);
     timer=undefined;
-    dirty=false;
-    const range=resolveRange(query.days,query.custom,query.timezone,Date.now());
-    const options={since:new Date(range.since).toISOString(),until:new Date(range.until).toISOString(),...(query.scope.startsWith("key:")?{keyId:Number(query.scope.slice(4))}:query.scope.startsWith("user:")?{userId:Number(query.scope.slice(5))}:{})};
+    const covered=activityPersistedRevision();
     const [usage,trend]=await Promise.all([props.gateway.usageWindow(query.days,options),props.gateway.usageTrend(query.days,query.split,{...options,offsetSeconds:range.offset/1000})]);
-    return {usage,snapshot:{rows:trend.items,range,split:query.split}};
+    // Reentry still needs a full refresh if this load fails or is superseded.
+    if(!info.signal.aborted){
+      wasHidden=false;
+      coveredRevision=covered;
+    }
+    return {query,usage,snapshot:{rows:trend.items,range,split:query.split}};
   });
   const usage=()=>data()?.usage;
   // Coalesce ledger flushes into at most one overview refresh per 15 seconds;
   // explicit filter changes and manual refresh still load immediately.
-  const schedule=()=>{if(timer!==undefined)return;timer=setTimeout(()=>{timer=undefined;if(!data.loading()&&dirty){dirty=false;revision.update(n=>n+1);}},15000);};
+  const schedule=()=>{if(timer!==undefined)return;timer=setTimeout(()=>{timer=undefined;if(props.visible&&!data.loading()&&activityPersistedRevision()!==coveredRevision)revision.update(n=>n+1);},15000);};
   effect(()=>{
     const next=activityPersistedRevision();
-    const changed=next!==seen;
-    if(changed){seen=next;dirty=true;}
     if(!props.visible){if(timer!==undefined)clearTimeout(timer);timer=undefined;return;}
-    if(!data.loading()&&dirty)schedule();
+    if(!data.loading()&&next!==coveredRevision)schedule();
   });
   cleanup(()=>{if(timer!==undefined)clearTimeout(timer);});
   const rate=()=>usage()?.input_tokens ? (usage()?.cached_input_tokens??0)/(usage()?.input_tokens??1) : undefined;
@@ -70,10 +104,22 @@ export function OverviewPage(props: CommonProps & { config: AppConfig; visible: 
     <Filter testID="usage-client" label="客户端" options={clients()} value={scope()} onChange={value=>scope.set(value||"all")}/>
     <Button label="刷新" variant="quiet" onPress={()=>{props.reload();users.refetch();revision.update(n=>n+1);}}/>
   </FilterToolbar>);
+  const selectionPending=()=>{
+    const previous=data()?.query;
+    return previous!==undefined && (previous.days!==days() || previous.custom?.[0]!==custom()?.[0]
+      || previous.custom?.[1]!==custom()?.[1] || previous.scope!==scope()
+      || previous.split!==split() || previous.timezone!==props.config.timezone);
+  };
   return <PageBody>
-    <StateView loading={data.loading() && data()===undefined} error={data()===undefined?errorText(data.error()):""} empty={usage()?.requests===0} emptyText="暂无用量">
+    {/* Use the existing top margin rather than inserting a row into the page. */}
+    <If when={data()!==undefined && (data.error()!==undefined || (data.loading() && selectionPending()))}>
+      <View style={{position:"absolute",top:4,right:PAGE_MARGIN,left:PAGE_MARGIN,alignItems:"flex-end",pointerEvents:"none"}}>
+        <Text class={data.loading()?"text-[11px] text-muted-foreground":"text-[11px] text-destructive"} style={{numberOfLines:1}}>{data.loading()?"用量刷新中，显示上次结果…":"用量刷新失败，显示上次结果"}</Text>
+      </View>
+    </If>
+    <StateView loading={data.loading() && data()===undefined} error={data()===undefined && data.error()!==undefined?"用量加载失败，请刷新重试":""} empty={usage()?.requests===0} emptyText="暂无用量">
       <View style={{gap:16}}>
-        <View style={{flexDirection:"row",gap:16}}>
+        <View style={{display:"grid",gridTemplateColumns:`minmax(max-content, 1fr) repeat(${props.config.salesMode?5:4}, minmax(0, 1fr))`,gap:16}}>
           <Kpi label="Token" value={count((usage()?.input_tokens??0)+(usage()?.output_tokens??0))} sub={`输入 ${count(usage()?.input_tokens??0)} · 输出 ${count(usage()?.output_tokens??0)} · 缓存 ${count(usage()?.cached_input_tokens??0)}`}/>
           <Kpi label="请求" value={String(usage()?.requests??0)} sub={usage()?.failed ? `${usage()?.failed} 次失败 · 成功 ${(100*ok()/Math.max(1,usage()?.requests??0)).toFixed(1)}%` : "无失败"}/>
           <If when={props.config.salesMode}><Kpi label="营收" value={money(usage()?.charged_microus)} sub="扣费合计"/></If>

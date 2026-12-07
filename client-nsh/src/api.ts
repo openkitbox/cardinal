@@ -266,6 +266,7 @@ export interface UsageQueryOptions {
   keyId?: number;
   userId?: number;
   caller?: "null";
+  signal?: AbortSignal;
 }
 
 function usageParams(days: number, options: UsageQueryOptions): URLSearchParams {
@@ -331,14 +332,14 @@ export class Gateway {
   }
 
   usageWindow(days = 1, options: UsageQueryOptions = {}): Promise<UsageWindow> {
-    return this.request<UsageWindow>(`/api/usage/window?${usageParams(days, options)}`);
+    return this.request<UsageWindow>(`/api/usage/window?${usageParams(days, options)}`, { signal: options.signal });
   }
 
   usageTrend(days = 1, split = "route", options: UsageQueryOptions & { offsetSeconds?: number } = {}): Promise<Items<Record<string, unknown>>> {
     const params = usageParams(days, options);
     params.set("split", split);
     if (options.offsetSeconds !== undefined) params.set("offset_seconds", String(options.offsetSeconds));
-    return this.request<Items<Record<string, unknown>>>(`/api/usage/trend?${params}`);
+    return this.request<Items<Record<string, unknown>>>(`/api/usage/trend?${params}`, { signal: options.signal });
   }
 
   requests(limit = 50, status = "all", extra: { keyId?: number; userId?: number; since?: string; until?: string; beforeId?: number } = {}): Promise<Items<RequestRow>> {

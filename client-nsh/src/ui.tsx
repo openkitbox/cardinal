@@ -7,9 +7,11 @@
 
 import { type JSX, Text, View, signal, Scroll } from "nsh";
 
+export const PAGE_MARGIN = 24;
+
 /** The standard page scroll surface. The page owns its body and toolbar. */
 export function PageBody(props: { children?: JSX.Element }): JSX.Element {
-  return <Scroll style={{ flex: 1, minHeight: 0 }}><View testID="page-body" style={{ padding: 24, gap: 16, width: "100%", minWidth: 0 }}>{props.children}</View></Scroll>;
+  return <Scroll style={{ flex: 1, minHeight: 0 }}><View testID="page-body" style={{ padding: PAGE_MARGIN, gap: 16, width: "100%", minWidth: 0 }}>{props.children}</View></Scroll>;
 }
 
 export interface Column {
