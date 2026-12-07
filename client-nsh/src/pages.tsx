@@ -67,7 +67,7 @@ export function OverviewPage(props: CommonProps & { config: AppConfig; visible: 
   const pick=(value:DatePickerValue)=>{if(!value)custom.set(null);else if(Array.isArray(value)&&value[0]&&value[1])custom.set([value[0],value[1]]);};
   usePageActions("概览",()=> <FilterToolbar>
     <PeriodControls period={days()===1?0:days()} custom={custom()} idPrefix="usage" onPeriod={value=>{custom.set(null);days.set(value===0?1:value);}} onDateChange={pick}/>
-    <Filter testID="usage-client" label="客户端" width={scope()==="all"?undefined:140} options={clients()} value={scope()} onChange={value=>scope.set(value||"all")}/>
+    <Filter testID="usage-client" label="客户端" options={clients()} value={scope()} onChange={value=>scope.set(value||"all")}/>
     <Button label="刷新" variant="quiet" onPress={()=>{props.reload();users.refetch();revision.update(n=>n+1);}}/>
   </FilterToolbar>);
   return <PageBody>

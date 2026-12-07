@@ -2,9 +2,9 @@
 //! filter state and decide when a selection triggers a query.
 import { type JSX, Text, View } from "nsh";
 import { DatePicker, Select, type DatePickerValue } from "nsh/base";
-import { Button } from "./ui";
+import { Button, Segment } from "./ui";
 
-const periods = [{ days: 0, label: "今天" }, { days: 7, label: "7 天" }, { days: 30, label: "30 天" }, { days: 90, label: "90 天" }];
+const periods = [[0, "今天"], [7, "7 天"], [30, "30 天"], [90, "90 天"]] as const;
 
 export function FilterToolbar(props: { children?: JSX.Element }): JSX.Element {
   return <View style={{ flexDirection: "row", gap: 6, alignItems: "center", flexWrap: "wrap", justifyContent: "flex-end", minWidth: 0, flexShrink: 1 }}>{props.children}</View>;
@@ -19,8 +19,8 @@ export function PeriodControls(props: {
   idPrefix: string;
 }): JSX.Element {
   return <>
-    <Each of={periods}>{item => <Button label={item().label} variant="ghost" selected={props.custom === null && props.period === item().days} onPress={() => props.onPeriod(item().days)} />}</Each>
-    <DatePicker testID={`${props.idPrefix}-custom`} range numberOfMonths={2} value={props.custom} onChangeStart={({ value }) => props.onDateStart?.(value)} onChange={({ value }) => props.onDateChange(value)} style={{ width: 170, flexShrink: 0 }} popupClass="bg-popover border border-border rounded-md p-3" itemClass="h-8 w-8 items-center justify-center rounded-md selected:bg-primary selected:text-primary-foreground focus:bg-accent" headerClass="flex-row items-center justify-between" rowClass="flex-row" renderItem={item => <Text testID={item.kind === "day" && !item.outside ? `${props.idPrefix}-date-${item.date}` : undefined} class="text-xs" style={{ numberOfLines: 1 }}>{item.kind === "weekday" ? ["日", "一", "二", "三", "四", "五", "六"][item.value] : item.kind === "previous" ? "‹" : item.kind === "next" ? "›" : item.kind === "monthToggle" ? `${item.month}月` : String(item.value)}</Text>} trigger={<Button label={Array.isArray(props.custom) ? props.custom.filter(Boolean).join(" 至 ") : "自定义"} variant="quiet" width={170} />} />
+    <Segment idPrefix={`${props.idPrefix}-period`} options={periods} value={props.custom === null ? props.period : null} onChange={props.onPeriod} />
+    <DatePicker testID={`${props.idPrefix}-custom`} range numberOfMonths={2} value={props.custom} onChangeStart={({ value }) => props.onDateStart?.(value)} onChange={({ value }) => props.onDateChange(value)} style={{ flexShrink: 0 }} popupClass="bg-popover border border-border rounded-md p-3" itemClass="h-8 w-8 items-center justify-center rounded-md selected:bg-primary selected:text-primary-foreground focus:bg-accent" headerClass="flex-row items-center justify-between" rowClass="flex-row" renderItem={item => <Text testID={item.kind === "day" && !item.outside ? `${props.idPrefix}-date-${item.date}` : undefined} class="text-xs" style={{ numberOfLines: 1 }}>{item.kind === "weekday" ? ["日", "一", "二", "三", "四", "五", "六"][item.value] : item.kind === "previous" ? "‹" : item.kind === "next" ? "›" : item.kind === "monthToggle" ? `${item.month}月` : String(item.value)}</Text>} trigger={<Button label={Array.isArray(props.custom) ? props.custom.filter(Boolean).join(" 至 ") : "自定义"} variant="quiet" />} />
   </>;
 }
 

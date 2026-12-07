@@ -2,7 +2,7 @@
 import { type JSX, View, Text, Scroll, computed, signal } from "nsh";
 import { type UsageWindow } from "./api";
 import { money } from "./format";
-import { Button, Card } from "./ui";
+import { Card, Segment } from "./ui";
 
 export type Metric = "Token" | "金额" | "营收" | "请求";
 export const splits = [["route", "路由"], ["model", "模型"], ["provider", "供应商"], ["client", "客户端"], ["user", "用户"]] as const;
@@ -94,11 +94,6 @@ function stats(a: Aggregate, metric: Metric, total: number, sales: boolean): str
   values.push(`缓存 ${a.input_tokens>0 ? `${(100*a.cached_input_tokens/a.input_tokens).toFixed(0)}%` : "—"}`);
   return values.join(" · ");
 }
-export function Segment(props:{options: readonly (readonly [string,string])[]; value:string; onChange:(v:string)=>void}): JSX.Element {
-  return <View class="bg-secondary" style={{flexDirection:"row",padding:3,borderRadius:7,gap:2,alignSelf:"flex-start"}}>
-    <Each of={props.options}>{(item)=><Button label={item()[1]} variant="segment" selected={props.value===item()[0]} onPress={()=>props.onChange(item()[0])}/>}</Each>
-  </View>;
-}
 export function TrendChart(props:{rows:readonly Record<string,unknown>[]; range:ResolvedRange; split:string; sales:boolean; onSplit:(v:string)=>void}): JSX.Element {
   const metric=signal<Metric>("Token");
   const current=()=>!props.sales && metric()==="营收"?"Token":metric();
@@ -110,8 +105,8 @@ export function TrendChart(props:{rows:readonly Record<string,unknown>[]; range:
   const plotWidth=signal(640);
   return <Card>
     <View style={{flexDirection:"row",justifyContent:"space-between",alignItems:"center",gap:8,flexWrap:"wrap"}}>
-      <Segment options={(props.sales?["Token","金额","营收","请求"]:["Token","金额","请求"]).map(m=>[m,m])} value={current()} onChange={v=>metric.set(v as Metric)} />
-      <Segment options={splits} value={props.split} onChange={props.onSplit} />
+      <Segment idPrefix="trend-metric" options={(props.sales?["Token","金额","营收","请求"]:["Token","金额","请求"]).map(m=>[m,m])} value={current()} onChange={v=>metric.set(v as Metric)} />
+      <Segment idPrefix="trend-split" options={splits} value={props.split} onChange={props.onSplit} />
     </View>
     <View style={{flexDirection:"row",gap:16,height:236}}>
       <View style={{flex:1,minWidth:0,flexDirection:"row",gap:6}}>

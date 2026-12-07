@@ -118,9 +118,6 @@ function TabBar(): JSX.Element {
           </View>
         ))}
       </View>
-      <If when={pageActions(active())?.adjacent !== undefined}>
-        <View desktop={{ windowDrag: false }} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>{pageActions(active())?.adjacent?.()}</View>
-      </If>
       <View style={{ flex: 1, minWidth: 0 }} />
       <View testID="page-actions" desktop={{ windowDrag: false }} style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0, flexShrink: 1 }}>{pageActions(active())?.right()}</View>
     </View>

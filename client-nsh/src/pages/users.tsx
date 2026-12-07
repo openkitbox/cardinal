@@ -6,7 +6,7 @@ import { type Bootstrap, type Gateway, type GroupRow, type UserRow } from "../ap
 import { displayTimestamp, errorText } from "../format";
 import { notify } from "../toast";
 import { FormPanel } from "../forms";
-import { Button, PageBody, StateView } from "../ui";
+import { Button, PageBody, Segment, StateView } from "../ui";
 import { usePageActions } from "../page_actions";
 
 
@@ -58,9 +58,6 @@ function InlineInput(props: { value: string; onChange: (value: string) => void; 
 }
 export function EditorRow(props: { label: string; children?: JSX.Element }): JSX.Element {
   return <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}><Text class="text-xs text-muted-foreground" style={{ width: 100 }}>{props.label}</Text>{props.children}</View>;
-}
-function Segments(props: { items: string[]; value: string; onChange: (value: string) => void; idPrefix: string }): JSX.Element {
-  return <View class="rounded-md bg-secondary" style={{ flexDirection: "row", padding: 1, gap: 2, flexShrink: 0 }}><Each of={props.items}>{(item, index) => <Button testID={`${props.idPrefix}-${index()}`} label={item()} variant="segment" selected={props.value === item()} onPress={() => props.onChange(item())}/>}</Each></View>;
 }
 function GroupPicker(props: { groups: GroupRow[]; selected: number | null; onChange: (id: number | null) => void; filter?: boolean }): JSX.Element {
   const options = () => [...(props.filter ? [{ value: "all", title: "全部用户组" }] : []), ...props.groups.map((group) => ({ value: String(group.id), title: groupLabel(group.name) }))];
@@ -162,8 +159,8 @@ export function UsersPage(props: { gateway: Gateway; reload: () => void; bootstr
     catch(cause){error.set(errorText(cause));}finally{busy.set(false);}
   };
   usePageActions("用户",()=> <View style={{flexDirection:"row",flexWrap:"wrap",justifyContent:"flex-end",gap:6,alignItems:"center",flexShrink:1,minWidth:0}}>
-    <Segments idPrefix="users-segment" items={["用户","用户组"]} value={segment()} onChange={segment.set} />
-    <If when={segment()==="用户"}><InlineInput width={110} value={search()} placeholder="搜索登录名" onChange={v=>{search.set(v);page.set(0);}} /><GroupPicker groups={groups()} selected={groupFilter()} filter onChange={id=>{groupFilter.set(id);page.set(0);}} /><Segments idPrefix="users-status" items={["全部","启用","停用"]} value={status()} onChange={v=>{status.set(v);page.set(0);}} /></If>
+    <Segment idPrefix="users-segment" options={[["用户","用户"],["用户组","用户组"]]} value={segment()} onChange={segment.set} />
+    <If when={segment()==="用户"}><InlineInput width={110} value={search()} placeholder="搜索登录名" onChange={v=>{search.set(v);page.set(0);}} /><GroupPicker groups={groups()} selected={groupFilter()} filter onChange={id=>{groupFilter.set(id);page.set(0);}} /><Segment idPrefix="users-status" options={[["全部","全部"],["启用","启用"],["停用","停用"]]} value={status()} onChange={v=>{status.set(v);page.set(0);}} /></If>
     <Button label={segment()==="用户"?"新增用户":"新增用户组"} variant="quiet" onPress={()=>segment()==="用户"?editUser():editGroup()} /><Button label="刷新" variant="quiet" onPress={()=>{void load();props.reload();}} />
   </View>);
   return <PageBody>

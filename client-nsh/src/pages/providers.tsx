@@ -10,7 +10,7 @@ import {
 } from "nsh";
 import { Menu, MenuItem, MenuSeparator, Submenu } from "nsh/base";
 import { type Bootstrap, type Gateway, type Provider } from "../api";
-import { Button, ConfirmButton, PageBody } from "../ui";
+import { Button, ConfirmButton, PageBody, Segment } from "../ui";
 import { usePageActions } from "../page_actions";
 import { notify } from "../toast";
 import type { CodexResetActions } from "./codex_reset";
@@ -97,8 +97,23 @@ const providerDraft = (p?: Provider): ProviderDraft =>
         baseUrl: "",
         authScheme: "bearer",
         dns: "global",
-        enabled: true,
+      enabled: true,
       };
+
+type AccountFilter = "all" | "ungrouped" | "archived" | `group:${number}` | `provider:${number}`;
+interface FilterOption {
+  id: AccountFilter;
+  label: string;
+  count: number;
+}
+
+function matchesFilter(row: AccountView, filter: AccountFilter): boolean {
+  if (filter === "archived") return Boolean(row.key.archived_at);
+  if (row.key.archived_at) return false;
+  if (filter === "all") return true;
+  if (filter === "ungrouped") return row.groups.length === 0;
+  return filter === `provider:${row.key.provider_id}` || row.groups.some(g => filter === `group:${g.id}`);
+}
 
 export function ProvidersPage(props: {
   gateway: Gateway;
@@ -108,7 +123,7 @@ export function ProvidersPage(props: {
   timezone?: string;
 }): JSX.Element {
   const list = signal(false),
-    filter = signal("全部"),
+    selectedFilter = signal<AccountFilter>("all"),
     filtersOpen = signal(false),
     menu = signal<number | null>(null),
     confirmDelete = signal<number | null>(null),
@@ -123,16 +138,21 @@ export function ProvidersPage(props: {
   const providers = () => props.bootstrap()?.providers ?? [];
   const groups = () => accountGroups(props.bootstrap());
   const rows = computed(() => accounts(props.bootstrap()));
-  const visible = () =>
-    rows().filter((r) =>
-      filter() === "已归档"
-        ? Boolean(r.key.archived_at)
-        : !r.key.archived_at &&
-          (filter() === "全部" ||
-            (filter() === "未分组" && r.groups.length === 0) ||
-            r.groups.some((g) => g.name === filter()) ||
-            providerTitle(r.provider?.name ?? "") === filter()),
-    );
+  const filterSections = computed(() => {
+    const accounts = rows();
+    const option = (id: AccountFilter, label: string): FilterOption => ({
+      id, label, count: accounts.filter(row => matchesFilter(row, id)).length,
+    });
+    return [
+      [option("all", "全部"), option("ungrouped", "未分组")],
+      groups().map(g => option(`group:${g.id}`, g.name)),
+      providers().map(p => option(`provider:${p.id}`, providerTitle(p.name))),
+      [option("archived", "归档")],
+    ].map(section => section.filter(item => item.id === "all" || item.count > 0)).filter(section => section.length > 0);
+  });
+  const currentFilter = computed(() => filterSections().flat().find(item => item.id === selectedFilter()) ?? filterSections()[0]![0]!);
+  const filter = () => currentFilter().id;
+  const visible = () => rows().filter(row => matchesFilter(row, filter()));
   const width = () => accountWidth(windowSize().width);
   const change = (patch: Partial<AccountDraft>) =>
     draft.update((d) => (d ? { ...d, ...patch } : d));
@@ -440,11 +460,11 @@ export function ProvidersPage(props: {
         <MenuItem class={menuItemClass} style={{ height: 23 }} disabled={busy()} onSelect={() => selectCurrent(r => void run(() => props.gateway.deleteUpstreamKey(r.key.provider_id, id)))}>{menuLabel("⌫", "确认删除")}</MenuItem>
         <MenuItem class={menuItemClass} style={{ height: 23 }} closeOnSelect={false} onSelect={() => confirmDelete.set(null)}>{menuLabel("×", "取消")}</MenuItem>
       </If>
-      <If when={current()?.resting || (filter() === "全部" && rows().length > 1)}>
+      <If when={current()?.resting || (filter() === "all" && rows().length > 1)}>
         <MenuSeparator class="bg-border" style={{ height: 1, marginVertical: 3 }} />
         <Submenu trigger={<View class={menuItemClass} style={{height:23}}>{menuLabel("⋯", "更多")}</View>}>
           <If when={current()?.resting}><MenuItem class={menuItemClass} style={{height:23}} disabled={busy()} onSelect={() => selectCurrent(() => void run(() => props.gateway.clearRest(id)))}>{menuLabel("⟳", "清冷却")}</MenuItem></If>
-          <If when={filter() === "全部" && rows().length > 1}>
+          <If when={filter() === "all" && rows().length > 1}>
             <MenuItem class={menuItemClass} style={{height:23}} disabled={busy()} onSelect={() => move(id,-1)}>{menuLabel("↑", "上移")}</MenuItem>
             <MenuItem class={menuItemClass} style={{height:23}} disabled={busy()} onSelect={() => move(id,1)}>{menuLabel("↓", "下移")}</MenuItem>
           </If>
@@ -475,36 +495,39 @@ export function ProvidersPage(props: {
     "账号",
     () => (
       <View style={{ flexDirection: "row", gap: 6, alignItems: "center" }}>
+        <Segment
+          idPrefix="account-view"
+          options={[["card", "卡片"], ["list", "列表"]]}
+          value={list() ? "list" : "card"}
+          onChange={value => {
+            list.set(value === "list");
+            menu.set(null);
+          }}
+        />
         <Button label="添加账号" variant="quiet" onPress={() => add()} />
-        <Button
-          label={filter()}
-          variant="quiet"
-          onPress={() => filtersOpen.set(!filtersOpen())}
-        />
+        <Menu
+          open={filtersOpen()}
+          onOpenChange={({ open }) => filtersOpen.set(open)}
+          placement="bottom" align="end" offset={4} margin={8}
+          popupClass="bg-popover border border-border rounded-md shadow-md"
+          popupStyle={{ minWidth: 200, maxHeight: 280, paddingVertical: 4 }}
+          trigger={<Button label={currentFilter().label} variant="quiet" />}
+        >
+          <Each of={filterSections()}>{(section, index) => <>
+            <If when={index() > 0}><MenuSeparator class="bg-border" style={{ height: 1, marginVertical: 3 }} /></If>
+            <Each of={section()} key={item => item.id}>{item =>
+              <MenuItem class={menuItemClass} style={{ height: 26 }} checked={filter() === item().id}
+                indicatorClass="w-4 opacity-0 checked:opacity-100" indicator={<Text class="text-xs text-foreground">✓</Text>}
+                onSelect={() => { selectedFilter.set(item().id); menu.set(null); }}>
+                <Text class="text-xs text-foreground">{`${item().label} (${item().count})`}</Text>
+              </MenuItem>
+            }</Each>
+          </>}</Each>
+          <MenuSeparator class="bg-border" style={{ height: 1, marginVertical: 3 }} />
+          <MenuItem class={menuItemClass} style={{ height: 26 }} onSelect={() => manage.set(!manage())}>{menuLabel("⚙", "管理供应商 / 分组")}</MenuItem>
+          <MenuItem class={menuItemClass} style={{ height: 26 }} onSelect={() => add("opencode")}>{menuLabel("+", "开始登录")}</MenuItem>
+        </Menu>
         <Button label="刷新" variant="quiet" onPress={props.reload} />
-      </View>
-    ),
-    () => (
-      <View
-        class="rounded bg-secondary"
-        style={{ flexDirection: "row", padding: 3, gap: 2 }}
-      >
-        <Chip
-          label="卡片"
-          selected={!list()}
-          onPress={() => {
-            list.set(false);
-            menu.set(null);
-          }}
-        />
-        <Chip
-          label="列表"
-          selected={list()}
-          onPress={() => {
-            list.set(true);
-            menu.set(null);
-          }}
-        />
       </View>
     ),
   );
@@ -519,49 +542,6 @@ export function ProvidersPage(props: {
   });
   return (
     <PageBody>
-      <If when={filtersOpen()}>
-        <View
-          class="border border-border bg-popover rounded"
-          style={{ flexDirection: "row", flexWrap: "wrap", gap: 5, padding: 8 }}
-        >
-          <Each
-            of={[
-              "全部",
-              "未分组",
-              ...groups().map((g) => g.name),
-              ...providers().map((p) => providerTitle(p.name)),
-              "已归档",
-            ]}
-          >
-            {(f) => (
-              <Chip
-                label={f()}
-                selected={filter() === f()}
-                onPress={() => {
-                  filter.set(f());
-                  filtersOpen.set(false);
-                }}
-              />
-            )}
-          </Each>
-          <Button
-            label="管理供应商 / 分组"
-            variant="quiet"
-            onPress={() => {
-              manage.set(!manage());
-              filtersOpen.set(false);
-            }}
-          />
-          <Button
-            label="开始登录"
-            variant="quiet"
-            onPress={() => {
-              add("opencode");
-              filtersOpen.set(false);
-            }}
-          />
-        </View>
-      </If>
       <If when={manage()}>
         <Panel title="供应商与账号分组">
           <Button
@@ -740,7 +720,7 @@ export function ProvidersPage(props: {
           class="text-xs text-muted-foreground"
           style={{ alignSelf: "center", padding: 24 }}
         >
-          {filter() === "已归档" ? "没有已归档的账号" : "尚无账号"}
+          {filter() === "archived" ? "没有已归档的账号" : "尚无账号"}
         </Text>
       </If>
       <Each of={login()?.candidates ?? []}>

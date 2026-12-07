@@ -18,6 +18,10 @@ export interface Column {
   render: (row: Record<string, unknown>) => string;
 }
 
+const buttonHeight = 26;
+const segmentPadding = 2;
+const segmentHeight = buttonHeight - 2 * segmentPadding;
+
 export function Button(props: {
   label: string;
   onPress?: () => void;
@@ -41,13 +45,25 @@ export function Button(props: {
     <View
       testID={props.testID}
       onPress={props.disabled ? undefined : props.onPress}
-      style={{ width: props.width, paddingHorizontal: 8, height: 26, borderRadius: 6, borderWidth: 1, alignSelf: "flex-start", flexShrink: 0, flexDirection: "row", gap: 4, alignItems: "center", justifyContent: "center", opacity: props.disabled ? 0.5 : 1 }}
+      style={{ width: props.width, paddingHorizontal: 8, height: props.variant === "segment" ? segmentHeight : buttonHeight, borderRadius: props.variant === "segment" ? segmentHeight / 2 : 6, borderWidth: 1, alignSelf: "flex-start", flexShrink: 0, flexDirection: "row", gap: 4, alignItems: "center", justifyContent: "center", opacity: props.disabled ? 0.5 : 1 }}
       class={tone()}
     >
       <If when={props.glyph !== undefined}><Text class={textClass()}>{props.glyph}</Text></If>
       <Text class={textClass()} style={{ numberOfLines: 1, flexShrink: 1 }}>{props.label}</Text>
     </View>
   );
+}
+
+/** Mutually exclusive choices; selection is owned by the caller. */
+export function Segment<T extends string | number>(props: {
+  options: readonly (readonly [T, string])[];
+  value: T | null;
+  onChange: (value: T) => void;
+  idPrefix?: string;
+}): JSX.Element {
+  return <View testID={props.idPrefix} class="bg-secondary" style={{ flexDirection: "row", padding: segmentPadding, borderRadius: buttonHeight / 2, gap: 2, alignSelf: "flex-start", flexShrink: 0 }}>
+    <Each of={props.options}>{(item, index) => <Button testID={props.idPrefix ? `${props.idPrefix}-${index()}` : undefined} label={item()[1]} variant="segment" selected={props.value === item()[0]} onPress={() => props.onChange(item()[0])} />}</Each>
+  </View>;
 }
 
 /** Destructive actions are two-step: the first press only arms the button.
