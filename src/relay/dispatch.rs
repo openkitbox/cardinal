@@ -1,5 +1,6 @@
 //! Dispatch facade: public request/response types, shared dependencies, one clock read.
 
+use super::opencode_backpressure::{GoBackpressure, GoDenied};
 use super::run::{dispatch_at, next_dispatch_event_id};
 use super::streaming::StreamFrames;
 use super::{
@@ -90,6 +91,11 @@ impl Drop for DispatchTimeoutGuard {
     }
 }
 
+pub(super) enum ReacquireError {
+    Unavailable,
+    GoBlocked(GoDenied),
+}
+
 pub(super) async fn acquire_remaining_candidate_slot(
     dispatcher: tokio::sync::mpsc::UnboundedSender<dispatcher::DispatchEvent>,
     queue_timeout: std::time::Duration,
@@ -97,8 +103,17 @@ pub(super) async fn acquire_remaining_candidate_slot(
     slot_keys: &[(SlotKey, Option<SlotKey>)],
     caps: &[CandidateCaps],
     cap_generation: u64,
-) -> Result<Option<(usize, SlotGuard)>, ()> {
+    non_go_only: bool,
+) -> Result<Option<(usize, SlotGuard)>, ReacquireError> {
     if start_index >= slot_keys.len() {
+        return Ok(None);
+    }
+    let order: Vec<usize> = caps[start_index..]
+        .iter()
+        .enumerate()
+        .filter_map(|(index, cap)| (!non_go_only || cap.go_model.is_none()).then_some(index))
+        .collect();
+    if order.is_empty() {
         return Ok(None);
     }
     let request_id = next_dispatch_event_id();
@@ -107,20 +122,21 @@ pub(super) async fn acquire_remaining_candidate_slot(
         .send(DispatchEvent::Request(DispatchRequest {
             id: request_id,
             slot_keys: slot_keys[start_index..].to_vec(),
-            order: (0..slot_keys.len() - start_index).collect(),
+            order,
             caps: caps[start_index..].to_vec(),
             cap_generation,
             reply: reply_tx,
         }))
-        .map_err(|_| ())?;
+        .map_err(|_| ReacquireError::Unavailable)?;
     let mut timeout_guard = DispatchTimeoutGuard::new(dispatcher, request_id);
     match tokio::time::timeout(queue_timeout, reply_rx).await {
-        Ok(Ok(Some(assignment))) => {
+        Ok(Ok(Ok(Some(assignment)))) => {
             timeout_guard.disarm();
             Ok(Some((start_index + assignment.index, assignment.slot)))
         }
-        Ok(Ok(None)) | Err(_) => Ok(None),
-        Ok(Err(_)) => Err(()),
+        Ok(Ok(Err(denial))) => Err(ReacquireError::GoBlocked(denial)),
+        Ok(Ok(Ok(None))) | Err(_) => Ok(None),
+        Ok(Err(_)) => Err(ReacquireError::Unavailable),
     }
 }
 
@@ -149,6 +165,7 @@ pub struct DispatchDeps<'a> {
     pub queue_timeout: std::time::Duration,
     pub dispatcher: &'a tokio::sync::mpsc::UnboundedSender<dispatcher::DispatchEvent>,
     pub failover: &'a std::sync::Arc<Failover>,
+    pub go_gate: &'a GoBackpressure,
     /// Per-user outstanding-request counts. `Arc` (not a plain reference) for
     /// the same reason as `failover`: the streaming settlement task outlives
     /// this call, and that task is what frees the user's slot.

@@ -132,10 +132,7 @@ pub(super) fn sort_windows(windows: &mut [QuotaWindow]) {
 /// Whether a provider row uses Go rather than pay-as-you-go Zen.
 pub(crate) fn is_opencode_go(provider_name: &str, base_url: &str) -> bool {
     crate::capabilities::provider_kind(provider_name).0 == "opencode"
-        && reqwest::Url::parse(base_url.trim()).is_ok_and(|url| {
-            matches!(url.scheme(), "http" | "https")
-                && url.path().trim_end_matches('/') == "/zen/go"
-        })
+        && crate::opencode::is_opencode_go_url(base_url)
 }
 
 /// The quota endpoint for a provider row, or `None` when the name has no

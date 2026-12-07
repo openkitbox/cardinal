@@ -2,14 +2,17 @@
 //! `auth_kind = "opencode_oauth"` row persists in
 //! `gateway_provider_keys.oauth`.
 //!
-//! Pure data — shape and freshness decisions only, no I/O and no vendor
-//! knowledge. The console protocol client lives in [`auth`], the in-memory
+//! Credential shape, freshness decisions, and pure Go endpoint/rejection policy.
+//! The console protocol client lives in [`auth`], the in-memory
 //! registry of in-flight device logins in [`login`]; the orchestration that
 //! drives a login lives in [`crate::admin_ops::Admin`]. Everything that reads a
 //! credential starts here.
 
 pub mod auth;
+mod go;
 pub mod login;
+
+pub use go::{Go429, Go429Scope, classify_go_429, is_opencode_go_url};
 
 use jiff::SignedDuration;
 use jiff::Timestamp;

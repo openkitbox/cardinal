@@ -43,11 +43,11 @@ pub(super) fn prefer_responses<'a>(
     })
 }
 
-pub(super) fn validate_base_url(path: String) -> anyhow::Result<()> {
+pub(super) fn validate_base_url(path: String, base_url: &str) -> anyhow::Result<()> {
     // The base is the gateway root; the /v1 leaves are the gateway's own (a
     // pasted …/v1 would double into /v1/v1/…).
     anyhow::ensure!(
-        path == "/zen/go" || path == "/zen",
+        path == "/zen/go" || path == "/zen" || crate::opencode::is_opencode_go_url(base_url),
         "opencode base_url 应为网关根（如 https://opencode.ai/zen/go）——/v1/chat/completions、/v1/messages、/v1/responses 由网关拼接"
     );
     Ok(())

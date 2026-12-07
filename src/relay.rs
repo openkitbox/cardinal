@@ -10,6 +10,7 @@ mod dispatch;
 pub mod dispatcher;
 mod failover;
 pub mod ledger_writer;
+pub mod opencode_backpressure;
 pub(crate) mod optional;
 mod ordering;
 mod payload;

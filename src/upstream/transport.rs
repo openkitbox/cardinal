@@ -427,7 +427,7 @@ fn proxy_endpoint_addresses_allowed(addresses: &[IpAddr]) -> bool {
 }
 
 #[derive(Clone, Copy)]
-enum ClientMode {
+pub(crate) enum ClientMode {
     Pooled,
     Fresh,
 }
@@ -435,9 +435,10 @@ enum ClientMode {
 /// Pool/fresh decision and the account proxy travel together through the two
 /// `send_with_headers` entry points into the shared send path.
 #[derive(Clone, Copy)]
-struct SendOptions<'a> {
-    proxy: Option<&'a ProxySpec>,
-    mode: ClientMode,
+pub(crate) struct SendOptions<'a, F> {
+    pub(crate) proxy: Option<&'a ProxySpec>,
+    pub(crate) mode: ClientMode,
+    pub(crate) before_send: F,
 }
 
 impl Transport {
@@ -536,9 +537,11 @@ impl Transport {
             SendOptions {
                 proxy,
                 mode: ClientMode::Pooled,
+                before_send: || Ok::<(), TransportError>(()),
             },
         )
         .await
+        .map(|(response, ())| response)
     }
 
     /// Send one prepared HTTP/1.1 request through a client that is never placed
@@ -577,24 +580,32 @@ impl Transport {
             SendOptions {
                 proxy,
                 mode: ClientMode::Fresh,
+                before_send: || Ok::<(), TransportError>(()),
             },
         )
         .await
+        .map(|(response, ())| response)
     }
 
-    async fn send_with_headers_mode(
+    /// Run a synchronous admission check after all destination/client preparation.
+    /// Its returned guard stays alive through the header wait; a denial sends nothing.
+    pub(crate) async fn send_with_headers_mode<T, E: From<TransportError>>(
         &self,
         prepared: &Prepared,
         dns: Dns,
         headers: &[(&'static str, String)],
         query: &[(&'static str, String)],
         deadline: Instant,
-        options: SendOptions<'_>,
-    ) -> Result<reqwest::Response, TransportError> {
-        let SendOptions { proxy, mode } = options;
+        options: SendOptions<'_, impl FnOnce() -> Result<T, E>>,
+    ) -> Result<(reqwest::Response, T), E> {
+        let SendOptions {
+            proxy,
+            mode,
+            before_send,
+        } = options;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(TransportError::Timeout);
+            return Err(TransportError::Timeout.into());
         }
         // Re-resolve on every send: a host whose DNS answer changed (B §3.3 item 5)
         // gets a fresh destination validation instead of reusing a stale pin.
@@ -635,7 +646,13 @@ impl Transport {
                     .collect::<Vec<_>>(),
             );
         }
-        self.await_headers(request, &destination, remaining).await
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(TransportError::Timeout.into());
+        }
+        let guard = before_send()?;
+        let response = self.await_headers(request, &destination, remaining).await?;
+        Ok((response, guard))
     }
 
     /// Send a GET request with borrowed header/query values through the same

@@ -140,7 +140,7 @@ fn protocol_suffix(protocol: ProtocolId) -> &'static str {
 /// root — never a full endpoint (the gateway appends the protocol path
 /// itself). Vendors with a pinned path keep that contract in their own
 /// module (hardcoded: kimi platform = host root, kimi code = `/coding/v1`,
-/// glm code = `/api/coding/paas/v4`, opencode = `/zen/go` | `/zen`,
+/// glm code = `/api/coding/paas/v4`, opencode = `/zen/go` | `/inference/go` | `/zen`,
 /// commandcode = `/provider`, openai-codex = `/backend-api`).
 pub fn validate_base_url(provider_name: &str, base_url: &str) -> anyhow::Result<()> {
     let path = reqwest::Url::parse(base_url)
@@ -162,7 +162,7 @@ pub fn validate_base_url(provider_name: &str, base_url: &str) -> anyhow::Result<
         ("kimi", code) => kimi::validate_base_url(path, code),
         ("glm", code) => glm::validate_base_url(path, code),
         ("deepseek", _) => deepseek::validate_base_url(path),
-        ("opencode", _) => opencode::validate_base_url(path),
+        ("opencode", _) => opencode::validate_base_url(path, base_url),
         ("commandcode", _) => commandcode::validate_base_url(path),
         ("openai", _) if codex::is_codex(provider_name) => codex::validate_base_url(path),
         ("workbuddy", _) => workbuddy::validate_base_url(provider_name, base_url),

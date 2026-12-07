@@ -1,8 +1,8 @@
 //! The dispatch loop: resolution, ordering, attempts and settlement.
 
 use super::attempt::{
-    AntigravityDeps, AttemptContext, CursorDeps, KiroDeps, OpenaiDeps, OpencodeDeps, WorkbuddyDeps,
-    ZcodeDeps, attempt,
+    AntigravityDeps, AttemptContext, CursorDeps, GoDeps, KiroDeps, OpenaiDeps, OpencodeDeps,
+    WorkbuddyDeps, ZcodeDeps, attempt,
 };
 use super::candidates;
 use super::dialects::{
@@ -13,8 +13,8 @@ use super::streaming::spawn_stream_pump;
 use std::sync::atomic::AtomicU64;
 
 use super::dispatch::{
-    DispatchDeps, DispatchOutcome, DispatchTimeoutGuard, Observability, RelayRequest,
-    acquire_remaining_candidate_slot, no_active_entry_detail,
+    DispatchDeps, DispatchOutcome, DispatchTimeoutGuard, Observability, ReacquireError,
+    RelayRequest, acquire_remaining_candidate_slot, no_active_entry_detail,
 };
 
 use super::payload::{
@@ -76,7 +76,8 @@ struct AbandonGuard<'a> {
     started: std::time::Instant,
     ledger: &'a LedgerWriter,
     activity: &'a ActivitySink,
-    seq: u64,
+    seq: &'a std::sync::OnceLock<u64>,
+    go_status: &'a std::sync::atomic::AtomicU16,
     armed: bool,
 }
 
@@ -93,7 +94,10 @@ impl Drop for AbandonGuard<'_> {
         if !self.armed {
             return;
         }
-        let error = failover::AttemptError::Transport(transport::TransportError::ClientGone);
+        let Some(&seq) = self.seq.get() else {
+            return;
+        };
+        let error = abandoned_attempt_error(self.go_status.load(Ordering::Relaxed));
         let row = AttemptLog::from_error(
             self.protocol,
             self.alias,
@@ -119,7 +123,15 @@ impl Drop for AbandonGuard<'_> {
             "client closed before the attempt settled"
         );
         self.ledger.push(vec![row]);
-        self.activity.end(self.seq, EndStatus::Error, metrics);
+        self.activity.end(seq, EndStatus::Error, metrics);
+    }
+}
+
+fn abandoned_attempt_error(go_status: u16) -> failover::AttemptError {
+    if go_status == 429 {
+        failover::AttemptError::Go429(super::opencode_backpressure::GoDenied::RecoveryBusy)
+    } else {
+        failover::AttemptError::Transport(transport::TransportError::ClientGone)
     }
 }
 
@@ -130,6 +142,20 @@ pub(super) static DISPATCH_EVENT_ID: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn next_dispatch_event_id() -> u64 {
     DISPATCH_EVENT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn go_denied(denial: super::opencode_backpressure::GoDenied) -> DispatchOutcome {
+    let retry_after_secs = denial.retry_after_secs(jiff::Timestamp::now());
+    tracing::debug!(
+        ?denial,
+        retry_after_secs,
+        "Go request refused by backpressure"
+    );
+    DispatchOutcome::Failed {
+        status: 429,
+        message: "OpenCode Go is rate limited; retry later".into(),
+        retry_after_secs: Some(retry_after_secs),
+    }
 }
 /// Ask the vendor's own quota endpoint when a quota-refused key's window
 /// resets (the `quota.rs` per-vendor source, previously admin-plane only).
@@ -182,6 +208,7 @@ pub async fn dispatch_at(
         queue_timeout,
         dispatcher,
         failover,
+        go_gate,
         exposure,
         kiro_tokens,
         prompt_cache,
@@ -565,6 +592,8 @@ pub async fn dispatch_at(
             key_cap: c.key.max_concurrency.map(|n| n as usize),
             entry_cap: c.entry_cap.map(|n| n as usize),
             rested: is_resting(c),
+            go_model: crate::opencode::is_opencode_go_url(&c.provider.base_url)
+                .then(|| std::sync::Arc::from(c.upstream_model.as_str())),
         })
         .collect();
 
@@ -627,11 +656,12 @@ pub async fn dispatch_at(
 
     // Wait for assignment with timeout.
     let assignment = match tokio::time::timeout(queue_timeout, reply_rx).await {
-        Ok(Ok(Some(assignment))) => {
+        Ok(Ok(Ok(Some(assignment)))) => {
             timeout_guard.disarm();
             assignment
         }
-        Ok(Ok(None)) | Err(_) => {
+        Ok(Ok(Err(denial))) => return go_denied(denial),
+        Ok(Ok(Ok(None))) | Err(_) => {
             retry_after_hint = Some(queue_timeout.as_secs());
             return DispatchOutcome::Failed {
                 status: 429,
@@ -667,6 +697,7 @@ pub async fn dispatch_at(
     trace_ring.push(trace);
 
     let mut index = start_index;
+    let mut local_go_denial = None;
     'candidates: loop {
         if slot.is_none() {
             match acquire_remaining_candidate_slot(
@@ -676,6 +707,7 @@ pub async fn dispatch_at(
                 &slot_keys,
                 &candidate_caps,
                 route_cache.generation(),
+                local_go_denial.is_some(),
             )
             .await
             {
@@ -684,12 +716,20 @@ pub async fn dispatch_at(
                     index = assigned_index;
                     slot = Some(candidate_slot);
                 }
+                Err(ReacquireError::GoBlocked(denial)) => {
+                    ledger.push(std::mem::take(&mut attempts));
+                    return go_denied(denial);
+                }
                 Ok(None) => {
+                    if let Some(denial) = local_go_denial {
+                        ledger.push(std::mem::take(&mut attempts));
+                        return go_denied(denial);
+                    }
                     terminal_concurrency_busy = true;
                     retry_after_hint = Some(queue_timeout.as_secs());
                     break;
                 }
-                Err(()) => {
+                Err(ReacquireError::Unavailable) => {
                     return DispatchOutcome::Failed {
                         status: 500,
                         message: "dispatcher unavailable".into(),
@@ -940,21 +980,31 @@ pub async fn dispatch_at(
             // Live-activity feed: one Start per attempt (each retry is its own
             // ledger row, so it gets its own seq). Published fire-and-forget;
             // nothing here can stall the request.
-            let seq = activity.start(crate::activity::AttemptStart {
-                client_model: &model,
-                route: alias.as_deref(),
-                account: Some(candidate.key.label.as_str()),
-                served_model: target_model,
-                protocol: protocol.as_str(),
-                client_protocol: Some(request.protocol.as_str()),
-                effort: effort.as_deref(),
-                caller: caller_key,
-                caller_key_id: principal.map(|principal| principal.key_id),
-                caller_user_id: principal.map(|principal| principal.user_id),
-                agent: request.agent.as_deref(),
-                key_id: Some(candidate.key.id),
-                stream: request.stream,
-            });
+            let activity_start = || {
+                activity.start(crate::activity::AttemptStart {
+                    client_model: &model,
+                    route: alias.as_deref(),
+                    account: Some(candidate.key.label.as_str()),
+                    served_model: target_model,
+                    protocol: protocol.as_str(),
+                    client_protocol: Some(request.protocol.as_str()),
+                    effort: effort.as_deref(),
+                    caller: caller_key,
+                    caller_key_id: principal.map(|principal| principal.key_id),
+                    caller_user_id: principal.map(|principal| principal.user_id),
+                    agent: request.agent.as_deref(),
+                    key_id: Some(candidate.key.id),
+                    stream: request.stream,
+                })
+            };
+            let seq = std::sync::OnceLock::new();
+            let go_status = std::sync::atomic::AtomicU16::new(0);
+            let start = || {
+                seq.get_or_init(activity_start);
+            };
+            if candidate_caps[index].go_model.is_none() {
+                start();
+            }
             // The client-closed watchdog covers the in-flight attempt only: once
             // `attempt` returns, the pump owns client-gone (pre-commit via its own
             // hold verdict, post-commit via the stream) and the arm below writes
@@ -978,11 +1028,19 @@ pub async fn dispatch_at(
                     started,
                     ledger,
                     activity,
-                    seq,
+                    seq: &seq,
+                    go_status: &go_status,
                     armed: true,
                 };
                 let settled = attempt(
                     &AttemptContext {
+                        go: candidate_caps[index].go_model.is_some().then_some(GoDeps {
+                            gate: go_gate,
+                            quotas: smart_cache,
+                            key_id: candidate.key.id,
+                            start: &start,
+                            status: &go_status,
+                        }),
                         transport,
                         capability,
                         provider_name: &provider.name,
@@ -1085,6 +1143,13 @@ pub async fn dispatch_at(
                 watchdog.disarm();
                 settled
             };
+            if let Err(failover::AttemptError::GoBlocked(denial)) = settled {
+                drop(slot.take());
+                local_go_denial = Some(denial);
+                index = if attempts.is_empty() { 0 } else { index + 1 };
+                continue 'candidates;
+            }
+            let seq = *seq.get_or_init(activity_start);
             // Streaming hold: a streaming attempt counts as
             // successful only past the pump's commit point — the 200 headers alone
             // no longer lock the attempt in. Before the commit point, an upstream
@@ -1097,16 +1162,21 @@ pub async fn dispatch_at(
                     status,
                     body,
                     observed,
-                }) => Ok(AttemptSuccess::Json {
-                    status,
-                    body,
-                    observed,
-                }),
+                    go_permit,
+                }) => {
+                    settle_go_json(go_permit, observed.terminal);
+                    Ok(AttemptSuccess::Json {
+                        status,
+                        body,
+                        observed,
+                    })
+                }
                 Ok(RelayOutcome::Stream {
                     status,
                     reader,
                     pump,
                     cursor,
+                    go_permit,
                 }) => {
                     let (usage_tx, usage_rx) = tokio::sync::oneshot::channel();
                     let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
@@ -1123,6 +1193,7 @@ pub async fn dispatch_at(
                         commit_tx,
                         slot_rx,
                         PumpSide {
+                            go_permit,
                             payload_log: request.payload_log,
                             captured,
                             activity: Some((activity.clone(), seq)),
@@ -1372,6 +1443,16 @@ pub async fn dispatch_at(
                     // The attempt resolved in failure: drop its live row (the row it
                     // just pushed is persisted at the terminal insert below).
                     activity.end(seq, EndStatus::Error, metrics);
+                    if let failover::AttemptError::Go429(denial)
+                    | failover::AttemptError::GoRetryBlocked { denial, .. } = error
+                    {
+                        drop(slot.take());
+                        ledger.push(std::mem::take(&mut attempts));
+                        if let Some(capture) = capture {
+                            push_capture(body_log, &request_id, capture, None);
+                        }
+                        return go_denied(denial);
+                    }
                     // A Codex stream that reports Failed before its commit point
                     // is safe to replay on the same candidate. Keep this outside
                     // the generic failover taxonomy: it neither cools the key nor
@@ -1607,6 +1688,7 @@ pub async fn dispatch_at(
         // No attempt ran and at least one candidate was skipped for capability
         // reasons: nobody can serve this protocol (e.g. an Anthropic client with
         // only Responses-capable candidates — that pair is not translatable).
+        None if let Some(denial) = local_go_denial => go_denied(denial),
         None if unpriced => DispatchOutcome::Failed {
             status: 503,
             message: format!("model {model} is not priced yet; try again later"),
@@ -1630,5 +1712,16 @@ pub async fn dispatch_at(
             message: "no usable provider credential".into(),
             retry_after_secs: None,
         },
+    }
+}
+
+fn settle_go_json(
+    permit: Option<super::opencode_backpressure::GoPermit>,
+    terminal: crate::protocol::Terminal,
+) {
+    if terminal == crate::protocol::Terminal::Completed
+        && let Some(permit) = permit
+    {
+        permit.success();
     }
 }
