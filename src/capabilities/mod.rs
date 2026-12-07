@@ -260,6 +260,9 @@ pub fn select<'a>(
     {
         return antigravity::select(caps, client);
     }
+    if let Some(cap) = opencode::prefer_responses(caps, client, upstream_model) {
+        return Some(cap);
+    }
     caps.iter()
         .find(|cap| cap.protocol == client && (!cap.claude_only || is_claude_model(upstream_model)))
         .or_else(|| {

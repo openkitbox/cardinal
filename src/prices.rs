@@ -330,7 +330,14 @@ const MAKERS: &[&str] = &[
     "zhipuai",
     "zai",
     "alibaba",
+    "subq",
 ];
+
+/// SubQ's catalog provider id differs from its canonical namespace.
+fn maker_owns_namespace(maker: &str, namespace: &str) -> bool {
+    namespace.eq_ignore_ascii_case(maker)
+        || (maker == "subq" && namespace.eq_ignore_ascii_case("subquadratic"))
+}
 
 /// A price with both legs at zero is a subscription plan's listing, not a
 /// price (a membership endpoint can bill 937K tokens at ¥0.000).
@@ -346,6 +353,13 @@ pub(crate) fn bare(key: &str) -> &str {
     key.rsplit('/').next().unwrap_or(key)
 }
 
+/// A free promotional listing may fall back to its underlying model's price.
+/// Only a terminal suffix is removed; the upstream model id stays unchanged.
+pub(crate) fn without_free_suffix(model: &str) -> Option<&str> {
+    let (base, suffix) = model.rsplit_once('-')?;
+    (!base.is_empty() && suffix.eq_ignore_ascii_case("free")).then_some(base)
+}
+
 /// Last-resort catalog price for an id the maker-only index cannot resolve:
 /// among every listing whose bare lowercase id is this model, take the most
 /// frequent nonzero price tuple. Free listings do not vote. A tie, a single
@@ -355,6 +369,12 @@ pub(crate) fn bare(key: &str) -> &str {
 fn model_id_majority_cost(catalog: &CatalogJson, model: &str) -> Option<CostEntry> {
     let lowered = model.to_lowercase();
     let target = bare(&lowered);
+    majority_cost_for_id(catalog, target).or_else(|| {
+        without_free_suffix(target).and_then(|base| majority_cost_for_id(catalog, base))
+    })
+}
+
+fn majority_cost_for_id(catalog: &CatalogJson, target: &str) -> Option<CostEntry> {
     let mut prices: Vec<(CostEntry, usize)> = Vec::new();
     for provider in catalog.values() {
         for (id, entry) in &provider.models {
@@ -433,7 +453,7 @@ impl PriceIndex {
                 let Some((head, tail)) = spec.split_once('/') else {
                     continue;
                 };
-                if !head.eq_ignore_ascii_case(maker) {
+                if !maker_owns_namespace(maker, head) {
                     continue;
                 }
                 let key = canonical_key(tail);
@@ -462,7 +482,7 @@ impl PriceIndex {
                 let Some((head, tail)) = spec.split_once('/') else {
                     continue;
                 };
-                if !head.eq_ignore_ascii_case(maker) {
+                if !maker_owns_namespace(maker, head) {
                     continue;
                 }
                 let Some(Some(cost)) = canonical.get(&canonical_key(tail)) else {
@@ -499,6 +519,11 @@ impl PriceIndex {
     fn find(&self, model: &str) -> Option<CostEntry> {
         let target = model.to_lowercase();
         let target = bare(&target);
+        self.find_id(target)
+            .or_else(|| without_free_suffix(target).and_then(|base| self.find_id(base)))
+    }
+
+    fn find_id(&self, target: &str) -> Option<CostEntry> {
         if let Some(cost) = self.ids.get(target) {
             return Some(*cost);
         }

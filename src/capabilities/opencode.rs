@@ -25,6 +25,24 @@ pub(super) fn capabilities(base: &str) -> Vec<Capability> {
     ]
 }
 
+/// Go's Chat adapter rejects SubQ tool results; the Responses endpoint
+/// accepts the same history as native function_call_output items.
+pub(super) fn prefer_responses<'a>(
+    caps: &'a [Capability],
+    client: ProtocolId,
+    model: &str,
+) -> Option<&'a Capability> {
+    if client != ProtocolId::OpenAiChat
+        || !matches!(model, "subq-savant-1.4" | "subq-savant-1.4-free")
+    {
+        return None;
+    }
+    caps.iter().find(|cap| {
+        cap.protocol == ProtocolId::OpenAiResponses
+            && cap.endpoint == "https://opencode.ai/zen/go/v1/responses"
+    })
+}
+
 pub(super) fn validate_base_url(path: String) -> anyhow::Result<()> {
     // The base is the gateway root; the /v1 leaves are the gateway's own (a
     // pasted …/v1 would double into /v1/v1/…).

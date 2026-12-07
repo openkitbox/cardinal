@@ -41,12 +41,23 @@ impl PriceCacheInner {
         }
     }
 
-    /// Provider-scoped row first, then the global fallback (provider_id = 0).
-    /// Aggregator routes serve vendor-prefixed ids (`deepseek/deepseek-v4.1-flash`)
-    /// the price table doesn't carry; a global miss retries the bare id —
-    /// the same one-path-head strip the catalog import normalizes with
-    /// (`crate::prices::bare`).
+    /// Prefer the exact price (including manual promotional prices). On a
+    /// miss, retry a free listing under its underlying model's name.
     fn find(&self, provider_id: i64, model: &str) -> Option<&ModelPrice> {
+        self.find_id(provider_id, model).or_else(|| {
+            let base = crate::prices::without_free_suffix(model)?;
+            self.find_id(provider_id, base).or_else(|| {
+                if base.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                    self.find_id(provider_id, &base.to_ascii_lowercase())
+                } else {
+                    None
+                }
+            })
+        })
+    }
+
+    /// Provider-scoped row first, then global, then the bare global id.
+    fn find_id(&self, provider_id: i64, model: &str) -> Option<&ModelPrice> {
         self.scoped
             .get(&provider_id)
             .and_then(|m| m.get(model))
