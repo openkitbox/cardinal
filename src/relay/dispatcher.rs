@@ -6,12 +6,18 @@
 //! nothing about HTTP, upstreams, or protocols — only slot counts, FIFO
 //! ordering, and the activity sink it announces occupancy to (so the GUI
 //! mirrors live concurrency without polling the admin API).
+//!
+//! Account rest is not copied into the request: the dispatcher reads the live
+//! [`RestCache`] on every assignment, so a rest inserted by one request (or
+//! cleared by an operator) applies to every waiter immediately.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
+use jiff::Timestamp;
 use tokio::sync::{mpsc, oneshot};
 
-use super::opencode_backpressure::{GoBackpressure, GoDenied};
+use super::rest_cache::RestCache;
 use crate::activity::ActivitySink;
 
 /// Events the dispatcher processes.
@@ -75,23 +81,19 @@ pub struct DispatchRequest {
     /// Route/key cap snapshot generation used to prevent stale requests from
     /// replacing a newer dispatcher cap.
     pub cap_generation: u64,
-    /// A local Go denial is distinct from ordinary slot exhaustion.
-    pub reply: oneshot::Sender<Result<Option<Assignment>, GoDenied>>,
+    /// Reply channel: Some(Assignment) = assigned, None = timed out.
+    pub reply: oneshot::Sender<Option<Assignment>>,
 }
 
-/// Concurrency caps for one candidate.
+/// Concurrency caps and rest identity for one candidate.
 #[derive(Clone, Debug)]
 pub struct CandidateCaps {
     /// Key-level cap (None = unlimited).
     pub key_cap: Option<usize>,
     /// Route-entry-level cap (None = unlimited).
     pub entry_cap: Option<usize>,
-    /// Whether this candidate is resting (cooldown). Rested candidates are
-    /// deprioritized behind ready ones but still tried when nothing else is
-    /// available.
-    pub rested: bool,
-    /// Only official Go candidates carry a served-model identity.
-    pub go_model: Option<std::sync::Arc<str>>,
+    /// The candidate's upstream model, needed for a model-scoped rest lookup.
+    pub model: Arc<str>,
 }
 
 /// The dispatcher's assignment of a candidate to a request.
@@ -116,7 +118,7 @@ pub struct DispatchDecision {
 }
 
 /// State of one candidate during dispatch.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CandidateState {
     /// Candidate was available and selected.
     Selected,
@@ -124,7 +126,7 @@ pub enum CandidateState {
     Ready,
     /// Candidate's concurrency cap was full.
     Full,
-    /// Candidate was resting (cooldown).
+    /// Candidate's account was resting (cooldown) and was skipped.
     Rested,
 }
 
@@ -173,35 +175,9 @@ struct SlotState {
 /// A request that couldn't be assigned immediately.
 struct PendingRequest {
     request: DispatchRequest,
-}
-
-#[derive(Default)]
-struct PendingQueue {
-    requests: VecDeque<PendingRequest>,
-    go_count: usize,
-}
-
-impl PendingQueue {
-    fn push(&mut self, request: DispatchRequest) {
-        self.go_count += usize::from(
-            request
-                .order
-                .iter()
-                .any(|&index| request.caps[index].go_model.is_some()),
-        );
-        self.requests.push_back(PendingRequest { request });
-    }
-
-    fn remove(&mut self, index: usize) -> Option<DispatchRequest> {
-        let request = self.requests.remove(index)?.request;
-        self.go_count -= usize::from(
-            request
-                .order
-                .iter()
-                .any(|&index| request.caps[index].go_model.is_some()),
-        );
-        Some(request)
-    }
+    /// When the earliest covering rest expires; `None` = waiting on capacity
+    /// only, which a `Release` or `SyncKeyCaps` event wakes.
+    wake_at: Option<std::time::Instant>,
 }
 
 /// Create a dispatcher channel pair. The sender is shared with the relay
@@ -222,10 +198,10 @@ pub async fn run(
     mut rx: mpsc::UnboundedReceiver<DispatchEvent>,
     release_tx: mpsc::UnboundedSender<DispatchEvent>,
     sink: ActivitySink,
-    go_gate: GoBackpressure,
+    rest_cache: RestCache,
 ) {
     let mut slots: HashMap<SlotKey, SlotState> = HashMap::new();
-    let mut pending = PendingQueue::default();
+    let mut pending: VecDeque<PendingRequest> = VecDeque::new();
     let mut cap_generation = 0;
     // Once a route snapshot is synchronized, this is the sole authority for
     // initializing a slot. Request-local caps are only a bootstrap fallback
@@ -233,52 +209,62 @@ pub async fn run(
     // failover: the reacquire request may still carry the caps captured for
     // candidate A, while candidate B is a previously unseen slot.
     let mut authoritative_caps: Option<HashMap<SlotKey, Option<usize>>> = None;
-    while let Some(event) = rx.recv().await {
-        match event {
-            DispatchEvent::Request(req) => {
-                match try_assign(&req, &mut slots, authoritative_caps.as_ref(), &go_gate) {
-                    Ok(Some((index, decision))) => {
-                        let key_slot = req.slot_keys[index].0;
-                        let slot = make_slot_guard(&req, index, &release_tx);
-                        let _ = req.reply.send(Ok(Some(Assignment {
-                            index,
-                            slot,
-                            decision,
-                        })));
-                        publish_slot(&sink, &slots, key_slot);
-                    }
-                    Err(denial) => {
-                        let _ = req.reply.send(Err(denial));
-                    }
-                    Ok(None) if !has_possible_candidate(&req, authoritative_caps.as_ref()) => {
-                        let _ = req.reply.send(Ok(None));
-                    }
-                    Ok(None) => pending.push(req),
-                }
+    loop {
+        // Register for rest-map changes BEFORE reading the map: a clear or a new
+        // rest that lands between the drain and the wait must still wake us.
+        let changed = rest_cache.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+
+        // Assign whatever is assignable now. This runs after every event, so a
+        // release, a cap change, a rest insert/clear and the rest timer all
+        // funnel through one admission pass.
+        drain_pending(
+            &mut pending,
+            &mut slots,
+            authoritative_caps.as_ref(),
+            &release_tx,
+            &sink,
+            &rest_cache,
+        );
+
+        // One merged timer for the whole queue: the earliest rest expiry.
+        // Capacity-only waits have no deadline and are woken by their events.
+        let wake = pending.iter().filter_map(|entry| entry.wake_at).min();
+        let timer = async {
+            match wake {
+                Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+                None => std::future::pending::<()>().await,
             }
+        };
+        tokio::pin!(timer);
+
+        let next = tokio::select! {
+            event = rx.recv() => event,
+            () = &mut changed => continue,
+            () = &mut timer => continue,
+        };
+        let Some(event) = next else {
+            // The relay dropped its sender: the dispatcher is shutting down.
+            break;
+        };
+
+        match event {
+            DispatchEvent::Request(req) => pending.push_back(PendingRequest {
+                request: req,
+                wake_at: None,
+            }),
             DispatchEvent::Release { key } => {
                 if let Some(state) = slots.get_mut(&key) {
                     state.inflight = state.inflight.saturating_sub(1);
                 }
                 publish_slot(&sink, &slots, key);
-                // Try to assign pending requests
-                drain_pending(
-                    &mut pending,
-                    &mut slots,
-                    authoritative_caps.as_ref(),
-                    &release_tx,
-                    &sink,
-                    &go_gate,
-                );
             }
             DispatchEvent::Timeout { request_id } => {
-                if let Some(pos) = pending
-                    .requests
-                    .iter()
-                    .position(|p| p.request.id == request_id)
+                if let Some(pos) = pending.iter().position(|p| p.request.id == request_id)
                     && let Some(req) = pending.remove(pos)
                 {
-                    let _ = req.reply.send(Ok(None));
+                    let _ = req.request.reply.send(None);
                 }
             }
             DispatchEvent::QueryInflight { reply } => {
@@ -313,22 +299,9 @@ pub async fn run(
                     for key in changed_keys {
                         publish_slot(&sink, &slots, key);
                     }
-                    update_pending_caps(
-                        &mut pending.requests,
-                        cap_generation,
-                        &slots,
-                        authoritative_caps,
-                    );
+                    update_pending_caps(&mut pending, cap_generation, &slots, authoritative_caps);
                 }
                 let _ = reply.send(());
-                drain_pending(
-                    &mut pending,
-                    &mut slots,
-                    authoritative_caps.as_ref(),
-                    &release_tx,
-                    &sink,
-                    &go_gate,
-                );
             }
         }
     }
@@ -351,85 +324,83 @@ fn make_slot_guard(
 /// Try to assign a request to a candidate. Returns (index, decision) on success.
 /// The caller (run) constructs the SlotGuard.
 ///
-/// Implements restLast: first tries ready (non-rested) candidates in order;
-/// if none are available, falls back to rested candidates in order.
+/// One pass over the dispatch order: a candidate whose account is resting is
+/// skipped outright (no fallback pass — a resting account must not be sent),
+/// and the first candidate that is not resting and has room is selected.
 fn try_assign(
     req: &DispatchRequest,
     slots: &mut HashMap<SlotKey, SlotState>,
     authoritative_caps: Option<&HashMap<SlotKey, Option<usize>>>,
-    go_gate: &GoBackpressure,
-) -> Result<Option<(usize, DispatchDecision)>, GoDenied> {
+    rest_cache: &RestCache,
+    now: Timestamp,
+) -> Option<(usize, DispatchDecision)> {
     // Build the full state vector, indexed by candidate index (not order
-    // position) so consumers can look up states directly by candidate.
+    // position) so consumers can look up states directly by candidate. Sized by
+    // caps, not by `order`: states are indexed by the candidate index, and a
+    // non-dense order would otherwise leave later indices out of bounds.
     let mut states = vec![CandidateState::Ready; req.caps.len()];
-    // Pass 1: try ready candidates in order.
+
     for &index in &req.order {
-        let caps = &req.caps[index];
-        if caps.rested || go_denial(req, index, go_gate).is_some() {
+        if is_resting(req, index, rest_cache, now) {
             states[index] = CandidateState::Rested;
             continue;
         }
         if let Some(result) = try_one(req, index, slots, authoritative_caps, &mut states) {
-            return Ok(Some(result));
+            return Some(result);
         }
     }
 
-    // Pass 2: fall back to rested candidates in order.
-    for &index in &req.order {
-        let caps = &req.caps[index];
-        if !caps.rested || go_denial(req, index, go_gate).is_some() {
-            continue; // already tried in pass 1
-        }
-        if let Some(result) = try_one(req, index, slots, authoritative_caps, &mut states) {
-            return Ok(Some(result));
-        }
-    }
+    // No candidate available.
+    None
+}
 
-    // Re-read after the slot walk: a concurrent 429 may have arrived.
-    match blocked_request(req, authoritative_caps, go_gate) {
-        Some(denial) => Err(denial),
-        None => Ok(None),
+/// Whether the candidate's account is currently resting. The rest is keyed by
+/// (key, model): a whole-key row covers every model, a model row only its own.
+fn is_resting(req: &DispatchRequest, index: usize, rest_cache: &RestCache, now: Timestamp) -> bool {
+    key_id(req, index).is_some_and(|key_id| {
+        rest_cache
+            .rest_until(key_id, &req.caps[index].model)
+            .is_some_and(|until| until > now)
+    })
+}
+
+/// The account key a candidate belongs to. The key slot is always `Key`; a
+/// request that names only an entry slot has no account to rest-check.
+fn key_id(req: &DispatchRequest, index: usize) -> Option<i64> {
+    match req.slot_keys[index].0 {
+        SlotKey::Key(id) => i64::try_from(id).ok(),
+        SlotKey::Entry(_) => None,
     }
 }
 
-fn blocked_request(
+/// The earliest future rest deadline among the request's candidates: what the
+/// merged timer must wait for. `None` = nothing to wake for by time; capacity
+/// releases still wake the drain.
+fn rest_wake(
     req: &DispatchRequest,
-    caps: Option<&HashMap<SlotKey, Option<usize>>>,
-    gate: &GoBackpressure,
-) -> Option<GoDenied> {
-    let mut now = None;
-    let mut denial = None;
+    rest_cache: &RestCache,
+    now: Timestamp,
+) -> Option<std::time::Instant> {
+    let mut earliest: Option<Timestamp> = None;
     for &index in &req.order {
-        if candidate_possible(req, index, caps) {
-            let model = req.caps[index].go_model.as_deref()?;
-            let SlotKey::Key(id) = req.slot_keys[index].0 else {
-                return Some(GoDenied::Unavailable);
-            };
-            let now = *now.get_or_insert_with(jiff::Timestamp::now);
-            denial = longer_denial(denial, gate.check(id as i64, model, now).err()?, now);
+        let Some(key_id) = key_id(req, index) else {
+            continue;
+        };
+        if let Some(until) = rest_cache
+            .rest_until(key_id, &req.caps[index].model)
+            .filter(|until| *until > now)
+        {
+            earliest = Some(earliest.map_or(until, |current| current.min(until)));
         }
     }
-    denial
-}
-
-fn go_denial(req: &DispatchRequest, index: usize, gate: &GoBackpressure) -> Option<GoDenied> {
-    let model = req.caps[index].go_model.as_deref()?;
-    let SlotKey::Key(id) = req.slot_keys[index].0 else {
-        return Some(GoDenied::Unavailable);
-    };
-    gate.check(id as i64, model, jiff::Timestamp::now()).err()
-}
-
-fn longer_denial(
-    previous: Option<GoDenied>,
-    current: GoDenied,
-    now: jiff::Timestamp,
-) -> Option<GoDenied> {
-    Some(
-        previous
-            .filter(|old| old.retry_after_secs(now) >= current.retry_after_secs(now))
-            .unwrap_or(current),
-    )
+    earliest.map(|until| {
+        // A future deadline must never collapse into an immediate refire: if the
+        // conversion somehow fails, wait a conservative fixed span instead of
+        // spinning on a zero delay.
+        let delay = std::time::Duration::try_from(until - now)
+            .unwrap_or(std::time::Duration::from_secs(30));
+        std::time::Instant::now() + delay
+    })
 }
 
 /// Try to assign a single candidate. Returns Some((index, decision))
@@ -531,102 +502,73 @@ fn update_pending_caps(
     }
 }
 
-/// Try to assign pending requests after a slot release.
-/// Preserve FIFO for ordinary saturation, but remove fully blocked Go requests
-/// even behind a saturated head. A mixed blocked Go request cannot hold up
-/// otherwise available candidates behind it.
+/// Try to assign every pending request that can run now, in arrival order.
+///
+/// The whole queue is scanned (n is tiny) instead of stopping at the head: a
+/// request waiting on a resting account must not hold up a later request whose
+/// accounts are ready. A request that still cannot run keeps its place and
+/// records its earliest rest deadline for the merged timer; a capacity-only
+/// wait has no deadline and is woken by its `Release`/`SyncKeyCaps` event.
 fn drain_pending(
-    pending: &mut PendingQueue,
+    pending: &mut VecDeque<PendingRequest>,
     slots: &mut HashMap<SlotKey, SlotState>,
     authoritative_caps: Option<&HashMap<SlotKey, Option<usize>>>,
     release_tx: &mpsc::UnboundedSender<DispatchEvent>,
     sink: &ActivitySink,
-    go_gate: &GoBackpressure,
+    rest_cache: &RestCache,
 ) {
-    let mut remaining = pending.requests.len();
-    let mut fifo_full = false;
-    while remaining > 0 {
-        remaining -= 1;
-        let Some(req) = pending.remove(0) else {
+    let now = Timestamp::now();
+    let mut scan = pending.len();
+    while scan > 0 {
+        scan -= 1;
+        let Some(mut entry) = pending.pop_front() else {
             break;
         };
         // The relay may have already timed out waiting and dropped its receiver;
         // skip silently rather than handing a slot to nobody.
-        if req.reply.is_closed() {
+        if entry.request.reply.is_closed() {
             continue;
         }
-        if !has_possible_candidate(&req, authoritative_caps) {
-            let _ = req.reply.send(Ok(None));
+        if !has_possible_candidate(&entry.request, authoritative_caps) {
+            let _ = entry.request.reply.send(None);
             continue;
         }
-        if fifo_full {
-            if let Some(denial) = blocked_request(&req, authoritative_caps, go_gate) {
-                let _ = req.reply.send(Err(denial));
-            } else {
-                pending.push(req);
-            }
-            continue;
-        }
-        match try_assign(&req, slots, authoritative_caps, go_gate) {
-            Ok(Some((index, decision))) => {
-                let key_slot = req.slot_keys[index].0;
-                let slot = make_slot_guard(&req, index, release_tx);
-                let _ = req.reply.send(Ok(Some(Assignment {
+        match try_assign(&entry.request, slots, authoritative_caps, rest_cache, now) {
+            Some((index, decision)) => {
+                let key_slot = entry.request.slot_keys[index].0;
+                let slot = make_slot_guard(&entry.request, index, release_tx);
+                let _ = entry.request.reply.send(Some(Assignment {
                     index,
                     slot,
                     decision,
-                })));
+                }));
                 publish_slot(sink, slots, key_slot);
             }
-            Err(denial) => {
-                let _ = req.reply.send(Err(denial));
-            }
-            Ok(None) => {
-                // A still-valid request is temporarily full: preserve FIFO and
-                // wait for its release. Permanently invalid requests were
-                // removed by `has_possible_candidate` above.
-                fifo_full = !req
-                    .order
-                    .iter()
-                    .any(|&index| go_denial(&req, index, go_gate).is_some());
-                if fifo_full
-                    && pending.go_count == 0
-                    && !req
-                        .order
-                        .iter()
-                        .any(|&index| req.caps[index].go_model.is_some())
-                {
-                    // Pure non-Go saturation: preserve the original O(1)
-                    // stop at the head instead of walking the whole queue.
-                    pending.requests.push_front(PendingRequest { request: req });
-                    break;
-                }
-                pending.push(req);
+            None => {
+                // Still blocked (a rest, capacity, or both): keep its place and
+                // remember when rest admission could change.
+                entry.wake_at = rest_wake(&entry.request, rest_cache, now);
+                pending.push_back(entry);
             }
         }
     }
 }
 
+/// Whether any candidate is still admissible by cap alone. A resting account
+/// counts as possible: its rest expires and the request becomes assignable
+/// again, so only caps set to zero make a request permanently unassignable.
 fn has_possible_candidate(
     req: &DispatchRequest,
     authoritative_caps: Option<&HashMap<SlotKey, Option<usize>>>,
 ) -> bool {
-    req.order
-        .iter()
-        .any(|&index| candidate_possible(req, index, authoritative_caps))
-}
-
-fn candidate_possible(
-    req: &DispatchRequest,
-    index: usize,
-    authoritative_caps: Option<&HashMap<SlotKey, Option<usize>>>,
-) -> bool {
-    let caps = &req.caps[index];
-    let key_cap = slot_cap(req.slot_keys[index].0, caps.key_cap, authoritative_caps);
-    let entry_cap = req.slot_keys[index]
-        .1
-        .map(|key| slot_cap(key, caps.entry_cap, authoritative_caps));
-    key_cap != Some(0) && entry_cap != Some(Some(0))
+    req.order.iter().any(|&index| {
+        let caps = &req.caps[index];
+        let key_cap = slot_cap(req.slot_keys[index].0, caps.key_cap, authoritative_caps);
+        let entry_cap = req.slot_keys[index]
+            .1
+            .map(|key| slot_cap(key, caps.entry_cap, authoritative_caps));
+        key_cap != Some(0) && entry_cap != Some(Some(0))
+    })
 }
 
 /// Announce a key-level slot's occupancy (absolute, after the change) to the

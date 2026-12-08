@@ -13,9 +13,9 @@
 //!   applies the route's strategy to that whole list — Ordered keeps it,
 //!   Rotate moves the cursor over it, Smart ranks it by quota;
 //! - a failure cools at its own granularity (whole key, or one (key, model)
-//!   pair for an unserved model — see `failover`); resting candidates are
-//!   deferred behind ready ones (restLast) instead of being skipped, so a
-//!   lone resting key is still tried.
+//!   pair for an unserved model — see `failover`); the dispatcher skips a
+//!   resting account at assignment time and waits for its expiry, so a resting
+//!   candidate is never sent.
 
 use std::borrow::Cow;
 use std::collections::HashMap;

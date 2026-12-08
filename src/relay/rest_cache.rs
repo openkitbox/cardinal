@@ -1,25 +1,32 @@
 //! In-memory cache of key cooldowns (gateway_key_rests).
 //! Write-through: PG is always written first, then the cache is updated.
+//!
+//! This cache is the single live authority for "is this account resting".
+//! The dispatcher reads it on every assignment and waits on
+//! [`RestCache::notified`]; every mutation (insert, clear, startup load)
+//! wakes that wait, so an admin activation takes effect without polling.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::{Arc, RwLock};
 
 use jiff::Timestamp;
+use tokio::sync::Notify;
 
-use crate::store::{ActiveRestRow, RestRow};
+use crate::store::RestRow;
 
-type RestMap = HashMap<(i64, Option<String>), RestEntry>;
+/// Rest rows keyed by (key, model); `None` is the whole-key row. The value is
+/// the deadline only — the reason text lives in PG for admin display.
+type RestMap = HashMap<(i64, Option<String>), Timestamp>;
 
 #[derive(Clone)]
 pub struct RestCache {
     inner: Arc<RwLock<RestMap>>,
     pool: sqlx::PgPool, // for write-through
-}
-
-#[derive(Clone, Debug)]
-pub struct RestEntry {
-    pub rest_until: Timestamp,
-    pub reason: String,
+    /// Fires whenever the map changes, so a dispatcher waiting for a rest
+    /// deadline re-reads the authority (a manual clear must not wait for the
+    /// cleared rest's original expiry).
+    changed: Arc<Notify>,
 }
 
 impl RestCache {
@@ -27,7 +34,29 @@ impl RestCache {
         Self {
             inner: Arc::new(RwLock::new(HashMap::new())),
             pool,
+            changed: Arc::new(Notify::new()),
         }
+    }
+
+    /// Wait for the next rest-map change. Callers enable the future before
+    /// reading the map so a change landing in between is not lost.
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.changed.notified()
+    }
+
+    /// The latest rest deadline covering `model` on `key_id`: the whole-key row
+    /// (model NULL) or that model's own row. The map is tiny, so the scan
+    /// allocates nothing. `None` = no row covers it; an expired row is returned
+    /// as-is, and the caller compares it with its own clock.
+    pub fn rest_until(&self, key_id: i64, model: &str) -> Option<Timestamp> {
+        let inner = self.inner.read().ok()?;
+        let mut latest: Option<Timestamp> = None;
+        for ((key, row_model), until) in inner.iter() {
+            if *key == key_id && row_model.as_deref().is_none_or(|m| m == model) {
+                latest = Some(latest.map_or(*until, |current| current.max(*until)));
+            }
+        }
+        latest
     }
 
     /// Load from PG at startup. Swap-atomic: the replacement map is built
@@ -37,39 +66,16 @@ impl RestCache {
         let rows = crate::store::active_rest_rows(&self.pool).await?;
         let mut map = RestMap::new();
         for row in rows {
-            map.insert(
-                (row.key_id, row.model.clone()),
-                RestEntry {
-                    rest_until: row.rest_until,
-                    reason: row.reason.unwrap_or_default(),
-                },
-            );
+            map.insert((row.key_id, row.model), row.rest_until);
         }
-        *self
-            .inner
-            .write()
-            .map_err(|e| anyhow::anyhow!("rest cache lock poisoned: {e}"))? = map;
+        {
+            *self
+                .inner
+                .write()
+                .map_err(|e| anyhow::anyhow!("rest cache lock poisoned: {e}"))? = map;
+        }
+        self.changed.notify_waiters();
         Ok(())
-    }
-
-    /// All currently-unexpired rest rows (replaces `active_rest_rows`).
-    pub fn active_rows(&self) -> Vec<ActiveRestRow> {
-        let now = Timestamp::now();
-        self.inner
-            .read()
-            .map(|inner| {
-                inner
-                    .iter()
-                    .filter(|(_, entry)| entry.rest_until > now)
-                    .map(|((key_id, model), entry)| ActiveRestRow {
-                        key_id: *key_id,
-                        model: model.clone(),
-                        rest_until: entry.rest_until,
-                        reason: Some(entry.reason.clone()),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
     }
 
     /// Insert a rest (write-through: PG first, then cache).
@@ -81,17 +87,37 @@ impl RestCache {
         reason: &str,
     ) -> anyhow::Result<()> {
         crate::store::insert_rest(&self.pool, key_id, model, rest_until, reason).await?;
-        let mut inner = self
-            .inner
-            .write()
-            .map_err(|e| anyhow::anyhow!("rest cache lock poisoned: {e}"))?;
-        inner.insert(
-            (key_id, model.map(str::to_owned)),
-            RestEntry {
-                rest_until,
-                reason: reason.to_owned(),
-            },
-        );
+        self.remember(key_id, model.map(str::to_owned), rest_until)
+    }
+
+    /// Install one row in memory (never shortening it) and wake the waiting
+    /// dispatcher. The lock is released before notifying: a woken reader must
+    /// never queue behind us.
+    fn remember(
+        &self,
+        key_id: i64,
+        model: Option<String>,
+        rest_until: Timestamp,
+    ) -> anyhow::Result<()> {
+        {
+            let mut inner = self
+                .inner
+                .write()
+                .map_err(|e| anyhow::anyhow!("rest cache lock poisoned: {e}"))?;
+            // Same rule as the PG upsert: a shorter rest must not shorten an
+            // existing longer one.
+            match inner.entry((key_id, model)) {
+                Entry::Occupied(mut entry) => {
+                    if rest_until > *entry.get() {
+                        *entry.get_mut() = rest_until;
+                    }
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(rest_until);
+                }
+            }
+        }
+        self.changed.notify_waiters();
         Ok(())
     }
 
@@ -116,23 +142,29 @@ impl RestCache {
             return Ok(());
         }
         crate::store::clear_rest_for_model(&self.pool, key_id, model).await?;
-        let mut inner = self
-            .inner
-            .write()
-            .map_err(|e| anyhow::anyhow!("rest cache lock poisoned: {e}"))?;
-        inner.remove(&(key_id, None));
-        inner.remove(&(key_id, Some(model.to_owned())));
+        {
+            let mut inner = self
+                .inner
+                .write()
+                .map_err(|e| anyhow::anyhow!("rest cache lock poisoned: {e}"))?;
+            inner.remove(&(key_id, None));
+            inner.remove(&(key_id, Some(model.to_owned())));
+        }
+        self.changed.notify_waiters();
         Ok(())
     }
 
     /// Clear ALL rest rows for a key (write-through).
     pub async fn clear_key(&self, key_id: i64) -> anyhow::Result<()> {
         crate::store::clear_rest(&self.pool, key_id).await?;
-        let mut inner = self
-            .inner
-            .write()
-            .map_err(|e| anyhow::anyhow!("rest cache lock poisoned: {e}"))?;
-        inner.retain(|(k, _), _| *k != key_id);
+        {
+            let mut inner = self
+                .inner
+                .write()
+                .map_err(|e| anyhow::anyhow!("rest cache lock poisoned: {e}"))?;
+            inner.retain(|(k, _), _| *k != key_id);
+        }
+        self.changed.notify_waiters();
         Ok(())
     }
 

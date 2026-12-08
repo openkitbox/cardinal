@@ -663,7 +663,7 @@ pub struct RequestFilter {
     pub status: RequestStatus,
 }
 
-/// One unexpired cooldown row, as the relay's restLast partition reads it.
+/// One unexpired cooldown row, as the in-memory rest cache seeds itself from PG.
 #[cfg_attr(feature = "sqlx", derive(sqlx::FromRow))]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ActiveRestRow {

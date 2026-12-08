@@ -394,6 +394,11 @@ export function ProvidersPage(props: {
     [ids[index], ids[target]] = [ids[target]!, ids[index]!];
     void run(() => props.gateway.reorderKeys(ids));
   };
+  const activate = (row: AccountView) => {
+    if (busy()) return;
+    menu.set(null);
+    void run(() => props.gateway.clearRest(row.key.id));
+  };
   const saveProvider = () => {
     const p = providerEdit();
     if (!p) return;
@@ -460,14 +465,15 @@ export function ProvidersPage(props: {
         <MenuItem class={menuItemClass} style={{ height: 23 }} disabled={busy()} onSelect={() => selectCurrent(r => void run(() => props.gateway.deleteUpstreamKey(r.key.provider_id, id)))}>{menuLabel("⌫", "确认删除")}</MenuItem>
         <MenuItem class={menuItemClass} style={{ height: 23 }} closeOnSelect={false} onSelect={() => confirmDelete.set(null)}>{menuLabel("×", "取消")}</MenuItem>
       </If>
-      <If when={current()?.resting || (filter() === "all" && rows().length > 1)}>
+      <If when={current()?.resting}>
+        <MenuSeparator class="bg-border" style={{ height: 1, marginVertical: 3 }} />
+        <MenuItem class={menuItemClass} style={{height:23}} disabled={busy()} onSelect={() => selectCurrent(activate)}>{menuLabel("⟳", "清冷却")}</MenuItem>
+      </If>
+      <If when={filter() === "all" && rows().length > 1}>
         <MenuSeparator class="bg-border" style={{ height: 1, marginVertical: 3 }} />
         <Submenu trigger={<View class={menuItemClass} style={{height:23}}>{menuLabel("⋯", "更多")}</View>}>
-          <If when={current()?.resting}><MenuItem class={menuItemClass} style={{height:23}} disabled={busy()} onSelect={() => selectCurrent(() => void run(() => props.gateway.clearRest(id)))}>{menuLabel("⟳", "清冷却")}</MenuItem></If>
-          <If when={filter() === "all" && rows().length > 1}>
-            <MenuItem class={menuItemClass} style={{height:23}} disabled={busy()} onSelect={() => move(id,-1)}>{menuLabel("↑", "上移")}</MenuItem>
-            <MenuItem class={menuItemClass} style={{height:23}} disabled={busy()} onSelect={() => move(id,1)}>{menuLabel("↓", "下移")}</MenuItem>
-          </If>
+          <MenuItem class={menuItemClass} style={{height:23}} disabled={busy()} onSelect={() => move(id,-1)}>{menuLabel("↑", "上移")}</MenuItem>
+          <MenuItem class={menuItemClass} style={{height:23}} disabled={busy()} onSelect={() => move(id,1)}>{menuLabel("↓", "下移")}</MenuItem>
         </Submenu>
       </If>
     </Menu>;
@@ -696,6 +702,8 @@ export function ProvidersPage(props: {
                       row={r()}
                       width={width()}
                       menu={menuFor(r())}
+                      clearRest={() => activate(r())}
+                      busy={busy()}
                       timezone={props.timezone}
                       resetActions={props.resetActions}
                     />

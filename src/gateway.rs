@@ -59,7 +59,6 @@ struct Core {
     /// ([gateway].queue_timeout_secs; at least one second).
     queue_timeout: Duration,
     failover: Arc<relay::Failover>,
-    go_gate: relay::opencode_backpressure::GoBackpressure,
     /// Per-user counts of admitted-but-unsettled requests, the bound on a
     /// billed user's in-flight exposure (`crate::exposure`). Process-wide and
     /// shared by every dispatch entry (HTTP surface and in-process callers), so
@@ -287,7 +286,6 @@ impl Core {
             server_stopped: CancellationToken::new(),
             prober_join: std::sync::Mutex::new(None),
             smart_cache,
-            go_gate: Default::default(),
             prompt_cache: relay::PromptCache::new(),
             rotate_cursors: relay::RotateCursors::new(),
             route_cache,
@@ -503,7 +501,7 @@ impl Gateway {
             dispatcher_rx,
             release_tx,
             core.activity.clone(),
-            core.go_gate.clone(),
+            core.rest_cache.clone(),
         ));
         let admin_key = Arc::new(admin::AdminKey(config.gateway_key.clone()));
         let admin_remote = Arc::new(admin::AdminRemote(config.admin_remote));
@@ -519,7 +517,6 @@ impl Gateway {
             transport: core.transport.clone(),
             queue_timeout: core.queue_timeout,
             failover: Arc::clone(&core.failover),
-            go_gate: core.go_gate.clone(),
             exposure: Arc::clone(&core.exposure),
             dispatcher: dispatcher_tx.clone(),
             trace_ring: Arc::clone(&core.trace_ring),

@@ -5,7 +5,11 @@ use sqlx::PgPool;
 
 // ---------- failure cooldown (rest), identity = (key, model); model NULL = the whole key ----------
 
-/// One unexpired cooldown row, as the relay's restLast partition reads it.
+/// Add or extend one cooldown row (write-through: the cache updates after this).
+///
+/// A rest only ever grows: a short rate-limit cooldown must not cut an existing
+/// quota cooldown short. The longer deadline wins and keeps its own reason (the
+/// row reads the pre-update values, so `SET` order does not matter).
 pub async fn insert_rest(
     pool: &PgPool,
     key_id: i64,
@@ -14,19 +18,22 @@ pub async fn insert_rest(
     reason: &str,
 ) -> anyhow::Result<()> {
     sqlx::query(
-    "INSERT INTO gateway_key_rests (key_id, model, rest_until, reason) VALUES ($1, $2, $3, $4)
-         ON CONFLICT (key_id, (COALESCE(model, ''))) DO UPDATE SET rest_until = EXCLUDED.rest_until, reason = EXCLUDED.reason",
-  )
-  .bind(key_id)
-  .bind(model)
-  .bind(rest_until.to_sqlx())
-  .bind(reason)
-  .execute(pool)
-  .await?;
+        "INSERT INTO gateway_key_rests (key_id, model, rest_until, reason) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (key_id, (COALESCE(model, ''))) DO UPDATE SET
+            reason = CASE WHEN EXCLUDED.rest_until > gateway_key_rests.rest_until
+                          THEN EXCLUDED.reason ELSE gateway_key_rests.reason END,
+            rest_until = GREATEST(gateway_key_rests.rest_until, EXCLUDED.rest_until)",
+    )
+    .bind(key_id)
+    .bind(model)
+    .bind(rest_until.to_sqlx())
+    .bind(reason)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
-/// The currently-unexpired cooldown rows (relay defers matching candidates behind ready ones).
+/// The currently-unexpired cooldown rows: the startup seed for the in-memory rest cache.
 pub async fn active_rest_rows(pool: &PgPool) -> anyhow::Result<Vec<ActiveRestRow>> {
     let rows = sqlx::query_as::<_, ActiveRestRow>(
         "SELECT key_id, model, rest_until, reason FROM gateway_key_rests WHERE rest_until > now()",

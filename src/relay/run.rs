@@ -1,19 +1,19 @@
 //! The dispatch loop: resolution, ordering, attempts and settlement.
 
 use super::attempt::{
-    AntigravityDeps, AttemptContext, CursorDeps, GoDeps, KiroDeps, OpenaiDeps, OpencodeDeps,
-    WorkbuddyDeps, ZcodeDeps, attempt,
+    AntigravityDeps, AttemptContext, CursorDeps, KiroDeps, OpenaiDeps, OpencodeDeps, WorkbuddyDeps,
+    ZcodeDeps, attempt,
 };
-use super::candidates;
 use super::dialects::{
     ChatFixups, conversation_seed, is_deepseek_model, is_glm_upstream, is_opencode_upstream,
     vendor_thinking_off_fields,
 };
 use super::streaming::spawn_stream_pump;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use super::dispatch::{
-    DispatchDeps, DispatchOutcome, DispatchTimeoutGuard, Observability, ReacquireError,
+    DispatchDeps, DispatchOutcome, DispatchTimeoutGuard, DispatcherGone, Observability,
     RelayRequest, acquire_remaining_candidate_slot, no_active_entry_detail,
 };
 
@@ -76,8 +76,7 @@ struct AbandonGuard<'a> {
     started: std::time::Instant,
     ledger: &'a LedgerWriter,
     activity: &'a ActivitySink,
-    seq: &'a std::sync::OnceLock<u64>,
-    go_status: &'a std::sync::atomic::AtomicU16,
+    seq: u64,
     armed: bool,
 }
 
@@ -94,10 +93,7 @@ impl Drop for AbandonGuard<'_> {
         if !self.armed {
             return;
         }
-        let Some(&seq) = self.seq.get() else {
-            return;
-        };
-        let error = abandoned_attempt_error(self.go_status.load(Ordering::Relaxed));
+        let error = failover::AttemptError::Transport(transport::TransportError::ClientGone);
         let row = AttemptLog::from_error(
             self.protocol,
             self.alias,
@@ -123,15 +119,7 @@ impl Drop for AbandonGuard<'_> {
             "client closed before the attempt settled"
         );
         self.ledger.push(vec![row]);
-        self.activity.end(seq, EndStatus::Error, metrics);
-    }
-}
-
-fn abandoned_attempt_error(go_status: u16) -> failover::AttemptError {
-    if go_status == 429 {
-        failover::AttemptError::Go429(super::opencode_backpressure::GoDenied::RecoveryBusy)
-    } else {
-        failover::AttemptError::Transport(transport::TransportError::ClientGone)
+        self.activity.end(self.seq, EndStatus::Error, metrics);
     }
 }
 
@@ -142,20 +130,6 @@ pub(super) static DISPATCH_EVENT_ID: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn next_dispatch_event_id() -> u64 {
     DISPATCH_EVENT_ID.fetch_add(1, Ordering::Relaxed)
-}
-
-fn go_denied(denial: super::opencode_backpressure::GoDenied) -> DispatchOutcome {
-    let retry_after_secs = denial.retry_after_secs(jiff::Timestamp::now());
-    tracing::debug!(
-        ?denial,
-        retry_after_secs,
-        "Go request refused by backpressure"
-    );
-    DispatchOutcome::Failed {
-        status: 429,
-        message: "OpenCode Go is rate limited; retry later".into(),
-        retry_after_secs: Some(retry_after_secs),
-    }
 }
 /// Ask the vendor's own quota endpoint when a quota-refused key's window
 /// resets (the `quota.rs` per-vendor source, previously admin-plane only).
@@ -182,12 +156,7 @@ pub(super) async fn probe_quota_reset(
     )
     .await?;
     let now = jiff::Timestamp::now();
-    let reset = quota
-        .windows
-        .iter()
-        .filter_map(|w| w.resets_at)
-        .filter(|t| *t > now)
-        .max()?;
+    let reset = exhausted_reset(&quota.windows, now)?;
     tracing::info!(provider = provider_name, %reset, "quota refused: resting until the vendor's stated window reset");
     Some(reset)
 }
@@ -208,7 +177,6 @@ pub async fn dispatch_at(
         queue_timeout,
         dispatcher,
         failover,
-        go_gate,
         exposure,
         kiro_tokens,
         prompt_cache,
@@ -478,57 +446,31 @@ pub async fn dispatch_at(
     let mut retry_after_hint: Option<u64> = None;
     let mut terminal_concurrency_busy = false;
 
-    // restLast: a resting candidate is not skipped but deferred behind the ready
-    // ones — a lone resting candidate is still tried, and its fresh error is what
-    // the client gets when everything fails. The match is model-aware: a row
-    // rests the candidate when it is a whole-key row (model NULL) or names the
-    // candidate's own upstream model — a (key, m1) cooldown never defers (key, m2).
-    let rest_rows = rest_cache.active_rows();
-    let is_resting = |candidate: &candidates::Candidate| {
-        rest_rows.iter().any(|row| {
-            row.key_id == candidate.rest_key()
-                && row
-                    .model
-                    .as_deref()
-                    .is_none_or(|model| model == candidate.upstream_model)
-        })
-    };
-
-    let (ready, resting): (Vec<_>, Vec<_>) = expanded
-        .into_iter()
-        .partition(|candidate| !is_resting(candidate));
-    for candidate in &resting {
-        // Per-request bookkeeping for every rested candidate: steady noise on
-        // a resting provider (one line per request per rested key) — DEBUG.
-        tracing::debug!(
-            provider = candidate.provider.name.as_str(),
-            key = candidate.key.label.as_str(),
-            "candidate resting, deferred behind ready keys"
-        );
-    }
-    // Order the READY partition by the route's strategy (one candidate per
-    // entry). Dispatch must never fail because of a quota lookup: when no
-    // snapshots exist yet (or the cache lock is poisoned) the candidates keep
-    // their stored order for this request — `order_ready` logs the empty cache
-    // at debug, and the cache warns on a poisoned lock.
-    let (ready, reasons) = order_ready(
+    // Rest admission belongs to the dispatcher: it reads the live rest cache at
+    // assignment time and skips a resting account (waiting for its expiry), so
+    // the route only orders candidates here.
+    //
+    // Order the candidates by the route's strategy (one candidate per entry).
+    // Dispatch must never fail because of a quota lookup: when no snapshots
+    // exist yet (or the cache lock is poisoned) the candidates keep their
+    // stored order for this request — `order_ready` logs the empty cache at
+    // debug, and the cache warns on a poisoned lock.
+    let (candidates, reasons) = order_ready(
         smart_cache,
         rotate_cursors,
         strategy,
         weighted.as_ref(),
         alias.as_deref(),
-        ready,
+        expanded,
         jiff::Timestamp::now(),
     );
     debug_assert!(
-        reasons.is_empty() || reasons.len() == ready.len(),
-        "verdict reasons must be position-aligned with the ready list: {} reasons for {} ready",
+        reasons.is_empty() || reasons.len() == candidates.len(),
+        "verdict reasons must be position-aligned with the candidate list: {} reasons for {} candidates",
         reasons.len(),
-        ready.len()
+        candidates.len()
     );
-    // A pinned upstream is hoisted only while it is still in the ready set and
-    // its quota is not exhausted. Resting candidates are partitioned behind
-    // ready long before this point, so a pinned resting entry reads as gone.
+    // A pinned upstream is hoisted only while its quota is not exhausted.
     let pinned_exhausted = pin.as_ref().is_some_and(|pin| {
         let now = jiff::Timestamp::now();
         smart_cache.with_snapshots(|snapshots| {
@@ -544,11 +486,11 @@ pub async fn dispatch_at(
     } else {
         PinState::Ready
     };
-    let (ready, reasons, sticky_why) = if sticky_enabled {
-        promote(ready, reasons, pin.as_ref(), state)
+    let (candidates, reasons, sticky_why) = if sticky_enabled {
+        promote(candidates, reasons, pin.as_ref(), state)
     } else {
         // This route switched affinity off: no pin was read for this request.
-        (ready, reasons, "off")
+        (candidates, reasons, "off")
     };
     tracing::debug!(
         route = alias.as_deref().unwrap_or(""),
@@ -560,15 +502,6 @@ pub async fn dispatch_at(
         sticky_why,
         "session affinity candidate order"
     );
-    // Rest-first invariant: rest overrides strategy order BY CONSTRUCTION —
-    // the partition above ran BEFORE this ordering, so a resting candidate can
-    // only ever trail the Smart (or stored) order of the ready set. Rest is
-    // judged once per request here, exactly as on an ordered route: a
-    // candidate that starts resting while the quota read below runs is still
-    // tried this request (the ledger's post-failure rest takes effect on the
-    // NEXT request, when its row shows up in the partition).
-    let candidates: Vec<_> = ready.into_iter().chain(resting).collect();
-
     // Set when at least one candidate was skipped because none of its
     // capabilities can serve the client protocol (shapes the final error).
     let mut unserved = false;
@@ -593,25 +526,21 @@ pub async fn dispatch_at(
     // to the dispatcher task and wait for an assignment. The dispatcher owns
     // all slot state and the pending queue.
 
-    // Build CandidateCaps for all candidates (computed once per dispatch).
-    // is_resting is judged per candidate HERE, on the final vector — flags
-    // captured before the partition/Smart reorder would misalign with the
-    // positions below (a rest flag from stored order would land on a
-    // different candidate).
+    // Build CandidateCaps for all candidates (computed once per dispatch). The
+    // model travels as a shared name: the dispatcher needs it for a
+    // model-scoped rest lookup, and every copy is an Arc bump, not a string.
     let candidate_caps: Vec<CandidateCaps> = candidates
         .iter()
         .map(|c| CandidateCaps {
             key_cap: c.key.max_concurrency.map(|n| n as usize),
             entry_cap: c.entry_cap.map(|n| n as usize),
-            rested: is_resting(c),
-            go_model: crate::opencode::is_opencode_go_url(&c.provider.base_url)
-                .then(|| std::sync::Arc::from(c.upstream_model.as_str())),
+            model: Arc::from(c.upstream_model.as_str()),
         })
         .collect();
 
     // The dispatcher's walk order (indices into the candidates vector). The
-    // vector is already in dispatch order — `order_ready` ranked the ready
-    // set and the resting tail trails it — so the walk is the identity.
+    // vector is already in dispatch order — `order_ready` (and the sticky
+    // promotion) ranked it — so the walk is the identity.
     let order: Vec<usize> = (0..candidates.len()).collect();
 
     // Precompute the dispatcher's slot keys: the dispatcher only needs the
@@ -668,12 +597,11 @@ pub async fn dispatch_at(
 
     // Wait for assignment with timeout.
     let assignment = match tokio::time::timeout(queue_timeout, reply_rx).await {
-        Ok(Ok(Ok(Some(assignment)))) => {
+        Ok(Ok(Some(assignment))) => {
             timeout_guard.disarm();
             assignment
         }
-        Ok(Ok(Err(denial))) => return go_denied(denial),
-        Ok(Ok(Ok(None))) | Err(_) => {
+        Ok(Ok(None)) | Err(_) => {
             retry_after_hint = Some(queue_timeout.as_secs());
             return DispatchOutcome::Failed {
                 status: 429,
@@ -709,7 +637,6 @@ pub async fn dispatch_at(
     trace_ring.push(trace);
 
     let mut index = start_index;
-    let mut local_go_denial = None;
     'candidates: loop {
         if slot.is_none() {
             match acquire_remaining_candidate_slot(
@@ -719,7 +646,6 @@ pub async fn dispatch_at(
                 &slot_keys,
                 &candidate_caps,
                 route_cache.generation(),
-                local_go_denial.is_some(),
             )
             .await
             {
@@ -728,20 +654,12 @@ pub async fn dispatch_at(
                     index = assigned_index;
                     slot = Some(candidate_slot);
                 }
-                Err(ReacquireError::GoBlocked(denial)) => {
-                    ledger.push(std::mem::take(&mut attempts));
-                    return go_denied(denial);
-                }
                 Ok(None) => {
-                    if let Some(denial) = local_go_denial {
-                        ledger.push(std::mem::take(&mut attempts));
-                        return go_denied(denial);
-                    }
                     terminal_concurrency_busy = true;
                     retry_after_hint = Some(queue_timeout.as_secs());
                     break;
                 }
-                Err(ReacquireError::Unavailable) => {
+                Err(DispatcherGone) => {
                     return DispatchOutcome::Failed {
                         status: 500,
                         message: "dispatcher unavailable".into(),
@@ -942,9 +860,11 @@ pub async fn dispatch_at(
                 None
             }
         };
-        // In-place retries (last candidate: Rate ×3, Other ×2; a 429 不冷却
-        // account: Rate ×3 anywhere) run inside this loop; the dispatcher slot
-        // guard is held across them.
+        // In-place retries (`Failure::in_place_retries`) run inside this loop
+        // with the dispatcher slot guard held: Rate ×3 only for an account set
+        // to 429 不冷却 (`rest_on_429 = false`, `RetryInPlace`) — a `Rest`
+        // account's 429 rests immediately and fails over with no in-place
+        // retry — and Other ×2 on the last candidate.
         let mut retried = 0u32;
         let mut codex_failed_terminal_retries = 0;
         // Zhipu GLM passthrough fixup: the 5.x always-thinking models reject
@@ -992,31 +912,21 @@ pub async fn dispatch_at(
             // Live-activity feed: one Start per attempt (each retry is its own
             // ledger row, so it gets its own seq). Published fire-and-forget;
             // nothing here can stall the request.
-            let activity_start = || {
-                activity.start(crate::activity::AttemptStart {
-                    client_model: &model,
-                    route: alias.as_deref(),
-                    account: Some(candidate.key.label.as_str()),
-                    served_model: target_model,
-                    protocol: protocol.as_str(),
-                    client_protocol: Some(request.protocol.as_str()),
-                    effort: effort.as_deref(),
-                    caller: caller_key,
-                    caller_key_id: principal.map(|principal| principal.key_id),
-                    caller_user_id: principal.map(|principal| principal.user_id),
-                    agent: request.agent.as_deref(),
-                    key_id: Some(candidate.key.id),
-                    stream: request.stream,
-                })
-            };
-            let seq = std::sync::OnceLock::new();
-            let go_status = std::sync::atomic::AtomicU16::new(0);
-            let start = || {
-                seq.get_or_init(activity_start);
-            };
-            if candidate_caps[index].go_model.is_none() {
-                start();
-            }
+            let seq = activity.start(crate::activity::AttemptStart {
+                client_model: &model,
+                route: alias.as_deref(),
+                account: Some(candidate.key.label.as_str()),
+                served_model: target_model,
+                protocol: protocol.as_str(),
+                client_protocol: Some(request.protocol.as_str()),
+                effort: effort.as_deref(),
+                caller: caller_key,
+                caller_key_id: principal.map(|principal| principal.key_id),
+                caller_user_id: principal.map(|principal| principal.user_id),
+                agent: request.agent.as_deref(),
+                key_id: Some(candidate.key.id),
+                stream: request.stream,
+            });
             // The client-closed watchdog covers the in-flight attempt only: once
             // `attempt` returns, the pump owns client-gone (pre-commit via its own
             // hold verdict, post-commit via the stream) and the arm below writes
@@ -1040,19 +950,11 @@ pub async fn dispatch_at(
                     started,
                     ledger,
                     activity,
-                    seq: &seq,
-                    go_status: &go_status,
+                    seq,
                     armed: true,
                 };
                 let settled = attempt(
                     &AttemptContext {
-                        go: candidate_caps[index].go_model.is_some().then_some(GoDeps {
-                            gate: go_gate,
-                            quotas: smart_cache,
-                            key_id: candidate.key.id,
-                            start: &start,
-                            status: &go_status,
-                        }),
                         transport,
                         capability,
                         provider_name: &provider.name,
@@ -1155,13 +1057,6 @@ pub async fn dispatch_at(
                 watchdog.disarm();
                 settled
             };
-            if let Err(failover::AttemptError::GoBlocked(denial)) = settled {
-                drop(slot.take());
-                local_go_denial = Some(denial);
-                index = if attempts.is_empty() { 0 } else { index + 1 };
-                continue 'candidates;
-            }
-            let seq = *seq.get_or_init(activity_start);
             // Streaming hold: a streaming attempt counts as
             // successful only past the pump's commit point — the 200 headers alone
             // no longer lock the attempt in. Before the commit point, an upstream
@@ -1174,21 +1069,16 @@ pub async fn dispatch_at(
                     status,
                     body,
                     observed,
-                    go_permit,
-                }) => {
-                    settle_go_json(go_permit, observed.terminal);
-                    Ok(AttemptSuccess::Json {
-                        status,
-                        body,
-                        observed,
-                    })
-                }
+                }) => Ok(AttemptSuccess::Json {
+                    status,
+                    body,
+                    observed,
+                }),
                 Ok(RelayOutcome::Stream {
                     status,
                     reader,
                     pump,
                     cursor,
-                    go_permit,
                 }) => {
                     let (usage_tx, usage_rx) = tokio::sync::oneshot::channel();
                     let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
@@ -1205,7 +1095,6 @@ pub async fn dispatch_at(
                         commit_tx,
                         slot_rx,
                         PumpSide {
-                            go_permit,
                             payload_log: request.payload_log,
                             captured,
                             activity: Some((activity.clone(), seq)),
@@ -1459,16 +1348,6 @@ pub async fn dispatch_at(
                     // The attempt resolved in failure: drop its live row (the row it
                     // just pushed is persisted at the terminal insert below).
                     activity.end(seq, EndStatus::Error, metrics);
-                    if let failover::AttemptError::Go429(denial)
-                    | failover::AttemptError::GoRetryBlocked { denial, .. } = error
-                    {
-                        drop(slot.take());
-                        ledger.push(std::mem::take(&mut attempts));
-                        if let Some(capture) = capture {
-                            push_capture(body_log, &request_id, capture, None);
-                        }
-                        return go_denied(denial);
-                    }
                     // A Codex stream that reports Failed before its commit point
                     // is safe to replay on the same candidate. Keep this outside
                     // the generic failover taxonomy: it neither cools the key nor
@@ -1547,16 +1426,19 @@ pub async fn dispatch_at(
                             retry_after_secs: None,
                         };
                     }
-                    // In-place retry: the last candidate retries Rate (up to 3) and
-                    // Other (up to 2) before the request fails; an account set to
-                    // 429 不冷却 (`rest_on_429 = false`) retries Rate at any position
-                    // (`Failure::in_place_retries`). Pause: doubling backoff from `retry_pause`,
-                    // overridden by Retry-After when present, never beyond 8s or the
-                    // request budget. Each try is its own attempt row; the rest and the
-                    // counter bump happen once, after the final failure. The permit is
-                    // held across the sleeps — releasing it would break FIFO fairness,
-                    // at the cost of a queued waiter on a saturated key possibly timing
-                    // out (and logging a spurious Timeout row) during the pause.
+                    // In-place retry (`Failure::in_place_retries`): Rate ×3 only
+                    // for an account set to 429 不冷却 (`rest_on_429 = false`,
+                    // `RetryInPlace`); under `Rest` a 429 rests the key and fails
+                    // over at once with no in-place retry, even on the last
+                    // candidate. Other keeps ×2 on the last candidate. Pause:
+                    // doubling backoff from `retry_pause`, overridden by
+                    // Retry-After when present, never beyond 8s or the request
+                    // budget. Each try is its own attempt row; the rest and the
+                    // counter bump happen once, after the final failure. The
+                    // dispatcher slot guard is held across the sleeps: the retry
+                    // sends to the account this request was admitted for, so it
+                    // keeps its slot instead of freeing capacity it is about to
+                    // reuse (a queued waiter on the key may time out meanwhile).
                     let rate_policy = if candidate.key.rest_on_429 {
                         failover::RateLimitPolicy::Rest
                     } else {
@@ -1589,7 +1471,6 @@ pub async fn dispatch_at(
                             continue;
                         }
                     }
-                    drop(slot.take()); // accounting must not hold the slots
                     // Neither the key nor the model is at fault (request shape / channel
                     // refusal): fail over without resting anyone, and don't bump the
                     // failure counter.
@@ -1603,6 +1484,8 @@ pub async fn dispatch_at(
                             "attempt failed without blaming the key, failing over: {}",
                             error.message()
                         );
+                        // Nobody rests, so the slot may be released before moving on.
+                        drop(slot.take());
                         index += 1;
                         continue 'candidates;
                     }
@@ -1633,6 +1516,8 @@ pub async fn dispatch_at(
                                 error.message()
                             );
                         }
+                        // No rest to publish: release before moving on.
+                        drop(slot.take());
                         index += 1;
                         continue 'candidates;
                     };
@@ -1641,9 +1526,22 @@ pub async fn dispatch_at(
                         failover::RestTarget::KeyModel(duration) => (duration, Some(target_model)),
                     };
                     let until = jiff::Timestamp::now() + duration;
-                    let _ = rest_cache
+                    // Publish the rest BEFORE releasing the slot: a waiter the
+                    // dispatcher admits in the gap would otherwise be sent to the
+                    // account that just refused. This write-through insert (like
+                    // the quota probe above it on a Quota failure) is failure-path
+                    // work held under the guard, not an unrelated wait.
+                    if let Err(persist_error) = rest_cache
                         .insert(key_id, rest_model, until, error.code())
-                        .await;
+                        .await
+                    {
+                        tracing::warn!(
+                            key_id,
+                            error = %persist_error,
+                            "failed to persist account rest; the account may be retried"
+                        );
+                    }
+                    drop(slot.take()); // accounting must not hold the slots
                     tracing::warn!(
                         request_id = %request_id,
                         provider = provider.name.as_str(),
@@ -1706,7 +1604,6 @@ pub async fn dispatch_at(
         // No attempt ran and at least one candidate was skipped for capability
         // reasons: nobody can serve this protocol (e.g. an Anthropic client with
         // only Responses-capable candidates — that pair is not translatable).
-        None if let Some(denial) = local_go_denial => go_denied(denial),
         None if unpriced => DispatchOutcome::Failed {
             status: 503,
             message: format!("model {model} is not priced yet; try again later"),
@@ -1733,13 +1630,16 @@ pub async fn dispatch_at(
     }
 }
 
-fn settle_go_json(
-    permit: Option<super::opencode_backpressure::GoPermit>,
-    terminal: crate::protocol::Terminal,
-) {
-    if terminal == crate::protocol::Terminal::Completed
-        && let Some(permit) = permit
-    {
-        permit.success();
-    }
+/// The latest vendor-stated reset among windows that are actually exhausted.
+/// A window with unused allowance is no evidence of when a refusal lifts.
+fn exhausted_reset(
+    windows: &[crate::quota::QuotaWindow],
+    now: jiff::Timestamp,
+) -> Option<jiff::Timestamp> {
+    windows
+        .iter()
+        .filter(|w| w.used_pct.is_finite() && w.used_pct >= 100.)
+        .filter_map(|w| w.resets_at)
+        .filter(|t| *t > now)
+        .max()
 }

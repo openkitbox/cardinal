@@ -5,7 +5,6 @@ use super::dialects::{
     join_split_tool_call_turns, join_split_tool_call_turns_pending, opencode_headers,
 };
 use super::dispatch::RelayRequest;
-use super::opencode_backpressure::{GoBackpressure, GoPermit};
 use super::payload::{PAYLOAD_TARGET, truncate_payload};
 use super::policy::service_tier_forced;
 use super::vendor_auth::{
@@ -176,7 +175,6 @@ pub(super) struct ZcodeDeps<'a> {
 /// OpenCode upstreams — the conversation seed computed once per dispatch.
 /// Bundled so the attempt functions stay under clippy's argument ceiling.
 pub(super) struct AttemptContext<'a> {
-    pub(super) go: Option<GoDeps<'a>>,
     pub(super) transport: &'a Transport,
     pub(super) capability: &'a capabilities::Capability,
     pub(super) provider_name: &'a str,
@@ -237,15 +235,6 @@ pub(super) struct AttemptContext<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct GoDeps<'a> {
-    pub(super) gate: &'a GoBackpressure,
-    pub(super) quotas: &'a super::smart_cache::SmartCache,
-    pub(super) key_id: i64,
-    pub(super) start: &'a (dyn Fn() + Sync),
-    pub(super) status: &'a std::sync::atomic::AtomicU16,
-}
-
-#[derive(Clone, Copy)]
 pub(super) struct SendContext<'a> {
     request_id: &'a str,
     stream: bool,
@@ -275,7 +264,6 @@ pub(super) async fn send_attempt(
         fresh_connection,
     } = send;
     let AttemptContext {
-        go,
         transport,
         capability,
         provider_name,
@@ -697,49 +685,31 @@ pub(super) async fn send_attempt(
     loop {
         let fresh = use_fresh_connection;
         use_fresh_connection = false;
-        let before_send = || {
-            let permit = go
-                .map(|deps| {
-                    deps.gate
-                        .try_acquire(deps.key_id, target_model, jiff::Timestamp::now())
-                })
-                .transpose()
-                .map_err(|denial| {
-                    go_admission_error(
-                        denial,
-                        go.map_or(0, |deps| {
-                            deps.status.load(std::sync::atomic::Ordering::Relaxed)
-                        }),
-                    )
-                })?;
-            if let Some(deps) = go {
-                (deps.start)();
-            }
-            Ok::<_, failover::AttemptError>(permit)
-        };
-        let (response, permit) = transport
-            .send_with_headers_mode(
-                &prepared,
-                dns,
-                &headers,
-                &query_pairs,
-                deadline,
-                transport::SendOptions {
+        let response = if fresh {
+            transport
+                .send_with_headers_with_proxy_fresh(
+                    &prepared,
+                    dns,
+                    &headers,
+                    &query_pairs,
                     proxy,
-                    mode: if fresh {
-                        transport::ClientMode::Fresh
-                    } else {
-                        transport::ClientMode::Pooled
-                    },
-                    before_send,
-                },
-            )
-            .await?;
-        let status = response.status().as_u16();
-        if let Some(deps) = go {
-            deps.status
-                .store(status, std::sync::atomic::Ordering::Relaxed);
+                    deadline,
+                )
+                .await
+        } else {
+            transport
+                .send_with_headers_with_proxy(
+                    &prepared,
+                    dns,
+                    &headers,
+                    &query_pairs,
+                    proxy,
+                    deadline,
+                )
+                .await
         }
+        .map_err(failover::AttemptError::Transport)?;
+        let status = response.status().as_u16();
         // Only 2xx is a success. Redirects are never followed (the credential
         // must not reach another authority), so a 3xx is a failed attempt too.
         if (200..300).contains(&status) {
@@ -756,7 +726,6 @@ pub(super) async fn send_attempt(
                 upstream: Upstream::Http(response),
                 protocol,
                 cache_read,
-                go_permit: permit,
             });
         }
         if !antigravity_retried
@@ -784,44 +753,10 @@ pub(super) async fn send_attempt(
         // still yields the Status error, just without evidence) so the relay can
         // classify the failure and the attempt log shows the vendor's own words.
         let response_headers = response.headers().clone();
-        let mut rejection = if status == 429
-            && let Some(mut permit) = permit
-        {
-            let now = jiff::Timestamp::now();
-            let fallback = classify_go_response(base_url, &response_headers, &[], &[], now);
-            permit.observe_429(fallback, now);
-            Some((permit, fallback, now))
-        } else {
-            None
-        };
-        // A slow error body must not keep an observed 429 unpublished for the
-        // full generation budget. Fall back to the conservative service scope.
-        let error_deadline = if rejection.is_some() {
-            deadline.min(std::time::Instant::now() + std::time::Duration::from_secs(1))
-        } else {
-            deadline
-        };
         let body = transport
-            .read_body(response, transport::MAX_ERROR_BODY, error_deadline)
+            .read_body(response, transport::MAX_ERROR_BODY, deadline)
             .await
             .unwrap_or_default();
-        if let (Some(deps), Some((permit, fallback, observed_at))) = (go, rejection.take()) {
-            let now = jiff::Timestamp::now();
-            let mut facts = deps.quotas.with_snapshots(|quotas| {
-                classify_go_response(
-                    base_url,
-                    &response_headers,
-                    &body,
-                    quotas
-                        .get(&deps.key_id)
-                        .map_or(&[], |q| q.windows.as_slice()),
-                    observed_at,
-                )
-            });
-            facts.retry_at = facts.retry_at.max(fallback.retry_at);
-            facts.reset_at = facts.reset_at.max(fallback.reset_at);
-            return Err(failover::AttemptError::Go429(permit.reject(facts, now)));
-        }
         // WorkBuddy licences exactly one forced refresh after a 401, but only
         // when the rejected bearer is still the one this attempt presented.
         if !workbuddy_retried
@@ -1100,46 +1035,6 @@ pub(super) async fn send_attempt(
     }
 }
 
-fn go_admission_error(
-    denial: super::opencode_backpressure::GoDenied,
-    status: u16,
-) -> failover::AttemptError {
-    if status == 0 {
-        failover::AttemptError::GoBlocked(denial)
-    } else {
-        failover::AttemptError::GoRetryBlocked { denial, status }
-    }
-}
-
-fn classify_go_response(
-    base_url: &str,
-    headers: &reqwest::header::HeaderMap,
-    body: &[u8],
-    windows: &[crate::quota::QuotaWindow],
-    now: jiff::Timestamp,
-) -> crate::opencode::Go429 {
-    let retry = headers.get("retry-after").and_then(|v| v.to_str().ok());
-    let mut facts = crate::opencode::classify_go_429(
-        base_url, 429, body, retry, None, windows, now,
-    )
-    .unwrap_or(crate::opencode::Go429 {
-        scope: crate::opencode::Go429Scope::Service,
-        retry_at: None,
-        reset_at: None,
-    });
-    for (name, value) in headers {
-        if name.as_str().contains("reset")
-            && name.as_str().contains("ratelimit")
-            && let Ok(raw) = value.to_str()
-            && let Some(header) =
-                crate::opencode::classify_go_429(base_url, 429, &[], None, Some(raw), &[], now)
-        {
-            facts.reset_at = facts.reset_at.max(header.reset_at);
-        }
-    }
-    facts
-}
-
 /// The Cursor leg of [`send_attempt`]: open the Run and apply the two retries
 /// the reference allows — one refresh-and-resend after Cursor rejects the
 /// bearer (401, either as the downlink's status or as the Run's first frame),
@@ -1171,7 +1066,6 @@ pub(super) async fn send_cursor(
                     },
                     protocol: ProtocolId::Cursor,
                     cache_read: None,
-                    go_permit: None,
                 });
             }
             Err(error) => error,
@@ -1246,7 +1140,6 @@ pub(super) async fn attempt_stream(
         upstream,
         protocol,
         cache_read,
-        go_permit,
     } = send_attempt(
         ctx,
         target_model,
@@ -1303,7 +1196,6 @@ pub(super) async fn attempt_stream(
         reader,
         pump,
         cursor,
-        go_permit,
     })
 }
 
@@ -1338,7 +1230,6 @@ pub(super) async fn attempt_json(
         upstream,
         protocol,
         cache_read,
-        go_permit,
     } = send_attempt(
         ctx,
         target_model,
@@ -1433,7 +1324,6 @@ pub(super) async fn attempt_json(
                 terminal,
                 upstream_model: reported_model.then_some(ir.model),
             },
-            go_permit,
         });
     };
     if observed.terminal != protocol::Terminal::Completed
@@ -1456,12 +1346,10 @@ pub(super) async fn attempt_json(
         status,
         body,
         observed,
-        go_permit,
     })
 }
 /// A send the upstream accepted (2xx), still unread.
 pub(super) struct Sent {
-    go_permit: Option<GoPermit>,
     status: u16,
     upstream: Upstream,
     protocol: ProtocolId,

@@ -30,7 +30,6 @@ pub struct AppState {
     pub queue_timeout: std::time::Duration,
     /// Failover state: consecutive-failure counters + the last-candidate retry pause.
     pub failover: Arc<relay::Failover>,
-    pub go_gate: relay::opencode_backpressure::GoBackpressure,
     /// Per-user in-flight exposure counts (in-process; no DB, no persistence).
     pub exposure: Arc<crate::exposure::Exposure>,
     /// Centralized dispatcher for slot assignment.
@@ -287,7 +286,6 @@ async fn relay_dispatch(
         queue_timeout: state.queue_timeout,
         dispatcher: &state.dispatcher,
         failover: &state.failover,
-        go_gate: &state.go_gate,
         exposure: &state.exposure,
         kiro_tokens: state.kiro_tokens.as_ref(),
         prompt_cache: &state.prompt_cache,

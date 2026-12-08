@@ -1,6 +1,6 @@
 //! Account presentation: derives display values from the bootstrap snapshot only.
 import { Canvas, computed, Image, type JSX, Text, View, signal } from "nsh";
-import type { Bootstrap, Provider, ProviderKey, KeyGroupView, KeyQuotaSnapshotRow, QuotaHistoryPoint, BalanceHistoryPoint, QuotaWindow } from "../api";
+import type { Bootstrap, Provider, ProviderKey, KeyGroupView, KeyQuotaSnapshotRow, QuotaHistoryPoint, BalanceHistoryPoint, QuotaWindow, RestRow } from "../api";
 import { activityInflight } from "../activity";
 import { displayOffsetMinutes, displayTimestamp } from "../format";
 import { windowTrend, quotaBand, resetLine, shortDate, type Trend as TrendData } from "./account_trend";
@@ -29,9 +29,21 @@ export interface AccountView {
   quotaHistory: QuotaHistoryPoint[];
   balanceHistory: BalanceHistoryPoint[];
   resting: boolean;
+  /** Latest still-active whole-account rest, as epoch milliseconds. */
+  restUntil?: number;
 }
 export function accountGroups(data?: Bootstrap): AccountGroup[] {
   return data?.key_groups ?? [];
+}
+/** Model-scoped rests leave the account usable, so only whole-key rests count. */
+function activeRest(rests: readonly RestRow[], keyId: number, now: number): number | undefined {
+  let latest: number | undefined;
+  for (const rest of rests) {
+    if (rest.key_id !== keyId || rest.model != null) continue;
+    const until = Date.parse(rest.rest_until);
+    if (Number.isFinite(until) && until > now && (latest === undefined || until > latest)) latest = until;
+  }
+  return latest;
 }
 export function accounts(data?: Bootstrap): AccountView[] {
   const groups = accountGroups(data);
@@ -39,19 +51,22 @@ export function accounts(data?: Bootstrap): AccountView[] {
   const quotaHistory = data?.quota_history ?? [];
   const balanceHistory = data?.balance_history ?? [];
   const rests = data?.rests ?? [];
+  const now = Date.now();
   return [...(data?.keys ?? [])]
     .sort((a, b) => a.position - b.position || a.id - b.id)
-    .map((key) => ({
-      key,
-      provider: data?.providers.find((p) => p.id === key.provider_id),
-      groups: groups.filter((g) => g.key_ids.includes(key.id)),
-      snapshot: snapshots.find((s) => s.key_id === key.id),
-      quotaHistory: quotaHistory.filter((p) => p.key_id === key.id),
-      balanceHistory: balanceHistory.filter((p) => p.key_id === key.id),
-      resting: rests.some(
-        (r) => r.key_id === key.id && Date.parse(r.rest_until) > Date.now(),
-      ),
-    }));
+    .map((key) => {
+      const restUntil = activeRest(rests, key.id, now);
+      return {
+        key,
+        provider: data?.providers.find((p) => p.id === key.provider_id),
+        groups: groups.filter((g) => g.key_ids.includes(key.id)),
+        snapshot: snapshots.find((s) => s.key_id === key.id),
+        quotaHistory: quotaHistory.filter((p) => p.key_id === key.id),
+        balanceHistory: balanceHistory.filter((p) => p.key_id === key.id),
+        resting: restUntil !== undefined,
+        restUntil,
+      };
+    });
 }
 export function providerTitle(name: string): string {
   return (
@@ -100,6 +115,16 @@ function probeAge(row: AccountView): string {
       : elapsed >= 60000
         ? `${Math.floor(elapsed / 60000)} 分钟前`
         : "刚刚";
+}
+/** Cooldown end as a wall-clock time in the display timezone; a later day keeps its date. */
+function cooldownUntil(row: AccountView, timezone?: string): string | undefined {
+  if (row.restUntil === undefined) return undefined;
+  // displayTimestamp only yields "—" for a missing value, and activeRest keeps a valid epoch ms.
+  const stamp = displayTimestamp(new Date(row.restUntil).toISOString(), timezone);
+  const today = displayTimestamp(new Date().toISOString(), timezone).slice(0, 10);
+  return stamp.slice(0, 10) === today
+    ? `冷却至 ${stamp.slice(11, 16)}`
+    : `冷却至 ${stamp.slice(5, 16)}`;
 }
 function mask(value: string): string {
   const parts = value.split("@");
@@ -441,6 +466,8 @@ export function AccountCard(props: {
   row: AccountView;
   width: number;
   menu: JSX.Element;
+  clearRest: () => void;
+  busy: boolean;
   timezone?: string;
   resetActions: CodexResetActions;
 }): JSX.Element {
@@ -479,22 +506,40 @@ export function AccountCard(props: {
           </If>
         </View>
       </If>
+      <If when={Boolean(props.row.key.archived_at) || !props.row.key.enabled}>
+        <Tag label={props.row.key.archived_at ? "归档" : "停用"} />
+      </If>
       <If
         when={
-          Boolean(props.row.key.archived_at) ||
-          !props.row.key.enabled ||
-          props.row.resting
+          props.row.resting &&
+          !props.row.key.archived_at &&
+          props.row.key.enabled
         }
       >
-        <Tag
-          label={
-            props.row.key.archived_at
-              ? "归档"
-              : !props.row.key.enabled
-                ? "停用"
-                : "冷却"
-          }
-        />
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Tag
+            id={`rest-${props.row.key.id}`}
+            label={cooldownUntil(props.row, props.timezone) ?? "冷却"}
+          />
+          <View
+            testID={`clear-rest-${props.row.key.id}`}
+            accessibilityLabel="清除冷却并激活账号"
+            role="button"
+            onPress={props.busy ? undefined : props.clearRest}
+            class="rounded border border-border hover:bg-secondary"
+            style={{
+              paddingHorizontal: 6,
+              height: 19,
+              flexShrink: 0,
+              justifyContent: "center",
+              opacity: props.busy ? 0.5 : 1,
+            }}
+          >
+            <Text class="text-[11px] text-foreground" style={{ numberOfLines: 1 }}>
+              激活
+            </Text>
+          </View>
+        </View>
       </If>
       <Quotas row={props.row} timezone={props.timezone} resetActions={props.resetActions} />
       <View style={{ flex: 1 }} />
@@ -589,13 +634,16 @@ export function AccountList(props: {
             >
               {summary(row())}
             </Text>
-            <Text class="text-xs text-foreground" style={{ width: "8%" }}>
+            <Text
+              class="text-xs text-foreground"
+              style={{ width: "8%", numberOfLines: 1 }}
+            >
               {row().key.archived_at
                 ? "归档"
                 : !row().key.enabled
                   ? "停用"
                   : row().resting
-                    ? "冷却"
+                    ? cooldownUntil(row(), props.timezone) ?? "冷却"
                     : "启用"}
             </Text>
             <Text

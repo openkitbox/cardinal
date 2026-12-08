@@ -58,7 +58,6 @@ pub(super) enum RelayOutcome {
         status: u16,
         body: Vec<u8>,
         observed: protocol::ObservedResponse,
-        go_permit: Option<super::opencode_backpressure::GoPermit>,
     },
     /// Streaming: the upstream 200 response is ready; the handler takes over streaming from here.
     Stream {
@@ -69,7 +68,6 @@ pub(super) enum RelayOutcome {
         /// Cursor only: what the settlement needs to reconcile the usage of
         /// a Run that reported none inline.
         cursor: Option<CursorHandle>,
-        go_permit: Option<super::opencode_backpressure::GoPermit>,
     },
 }
 
@@ -533,7 +531,6 @@ impl PumpActivity {
 /// ttft baseline — the pump reads frames after connect+opening, so it cannot
 /// re-derive this).
 pub(super) struct PumpSide {
-    pub(super) go_permit: Option<super::opencode_backpressure::GoPermit>,
     pub(super) payload_log: bool,
     pub(super) captured: Option<CapturedBody>,
     pub(super) activity: Option<(ActivitySink, u64)>,
@@ -626,7 +623,6 @@ async fn drive_stream(
     Option<String>,
 ) {
     let PumpSide {
-        go_permit,
         payload_log,
         mut captured,
         activity,
@@ -657,7 +653,7 @@ async fn drive_stream(
     // the allocation is reused (held frames re-render from their own `RawFrame`
     // clones — `split()` is what makes that safe).
     let mut wire = bytes::BytesMut::new();
-    let terminal = match pump {
+    match pump {
         StreamPump::PassThrough {
             mut decoder,
             cloudcode,
@@ -946,7 +942,6 @@ async fn drive_stream(
                     }
                 }
             }
-            decoder.finish()
         }
         StreamPump::Translated {
             upstream: upstream_protocol,
@@ -1527,30 +1522,15 @@ async fn drive_stream(
             if let Some(counts) = prompt_cache::with_hit(upstream.usage(), cache_hit) {
                 usage = Some(counts);
             }
-            upstream.finish()
         }
-    };
+    }
     // A client that left is not an upstream truncation: its stream's
     // interruption note never reaches the ledger.
-    if !client_gone
-        && interrupted.is_none()
-        && !server_stopped.is_cancelled()
-        && !tx.is_closed()
-        && let Some(permit) = go_permit
-    {
-        settle_go_stream(permit, terminal);
-    }
     if client_gone {
         interrupted = None;
     }
     let usage = usage.map(StreamUsage::from);
     (usage, ttft_ms, captured, interrupted)
-}
-
-fn settle_go_stream(permit: super::opencode_backpressure::GoPermit, terminal: Terminal) {
-    if terminal == Terminal::Completed {
-        permit.success();
-    }
 }
 
 /// Send one post-commit frame to the client. After the first failed send the

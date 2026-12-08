@@ -47,15 +47,6 @@ fn as_protocol_error(error: &TransportError) -> ProtocolError {
 /// The failure of one attempt. `Protocol` means the request itself is at fault.
 #[derive(Debug)]
 pub enum AttemptError {
-    /// A real HTTP 429, already published to the Go gate.
-    Go429(super::opencode_backpressure::GoDenied),
-    /// Local admission refused before sending; never a ledger attempt.
-    GoBlocked(super::opencode_backpressure::GoDenied),
-    /// A real response preceded a locally refused internal resend.
-    GoRetryBlocked {
-        denial: super::opencode_backpressure::GoDenied,
-        status: u16,
-    },
     Transport(TransportError),
     /// The stream's upstream died before the pump's commit point (the 200
     /// headers were out but nothing reached the client): the attempt may fail
@@ -110,8 +101,6 @@ impl AttemptError {
     /// (an unfollowed 3xx) is no verdict to forward: the client gets 502.
     pub fn client_status(&self) -> u16 {
         match self {
-            Self::Go429(_) | Self::GoBlocked(_) => 429,
-            Self::GoRetryBlocked { .. } => 429,
             Self::Transport(TransportError::Status { status, .. }) if *status >= 400 => *status,
             Self::Transport(error) => as_protocol_error(error).status(),
             // An abort only ever surfaces when every candidate died pre-commit: the
@@ -136,7 +125,6 @@ impl AttemptError {
     /// is a record, not a wire status.
     pub fn ledger_status(&self) -> u16 {
         match self {
-            Self::GoRetryBlocked { status, .. } => *status,
             Self::Transport(TransportError::ClientGone) => 499,
             other => other.client_status(),
         }
@@ -144,8 +132,6 @@ impl AttemptError {
 
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Go429(_) | Self::GoBlocked(_) => ProtocolError::UpstreamRateLimited.code(),
-            Self::GoRetryBlocked { .. } => ProtocolError::UpstreamRateLimited.code(),
             Self::Transport(error) => as_protocol_error(error).code(),
             Self::AbortedStream => ProtocolError::UpstreamError.code(),
             Self::UpstreamTerminal { .. } => ProtocolError::UpstreamError.code(),
@@ -161,8 +147,6 @@ impl AttemptError {
 
     pub fn message(&self) -> String {
         match self {
-            Self::Go429(_) | Self::GoBlocked(_) => "OpenCode Go is rate limited; retry later".into(),
-            Self::GoRetryBlocked { status, .. } => format!("upstream HTTP {status}; resend refused by Go backpressure"),
             Self::Transport(error) => error.to_string(),
             Self::AbortedStream => "upstream stream died before the response committed".to_owned(),
             Self::UpstreamTerminal { terminal, .. } => {
@@ -269,16 +253,17 @@ impl Failure {
         !matches!(self, Self::Request)
     }
 
-    /// How many in-place retries this failure earns on its candidate. The last
-    /// candidate retries Rate ×3 and Other ×2 (nothing else is left to try); a
-    /// `RetryInPlace` account retries Rate ×3 at any position, because it will
-    /// not rest and failing over at once would make the setting a no-op for
-    /// every candidate but the last.
+    /// How many in-place retries this failure earns on its candidate. A rate
+    /// limit rests the account and moves on, so it never retries in place: the
+    /// account is cooling down, and a same-account resend would only spend the
+    /// remaining budget against the vendor's limit. A `RetryInPlace` account
+    /// does not rest, so it retries Rate ×3 at any position (failing over at
+    /// once would make the setting a no-op for every candidate but the last).
+    /// The last candidate still retries Other ×2 — nothing else is left to try.
     #[must_use]
     pub fn in_place_retries(&self, is_last: bool, policy: RateLimitPolicy) -> u32 {
         match (self, is_last, policy) {
-            (Self::Rate { .. }, true, _)
-            | (Self::Rate { .. }, _, RateLimitPolicy::RetryInPlace) => 3,
+            (Self::Rate { .. }, _, RateLimitPolicy::RetryInPlace) => 3,
             (Self::Other, true, _) => 2,
             _ => 0,
         }
@@ -374,9 +359,6 @@ fn hits(table: &Option<Regex>, text: &str) -> bool {
 /// priority order against the lossy-borrowed text); this is the error path.
 pub fn classify(error: &AttemptError) -> Failure {
     let (status, retry_after_raw, reset_header_raw, body) = match error {
-        AttemptError::Go429(_)
-        | AttemptError::GoBlocked(_)
-        | AttemptError::GoRetryBlocked { .. } => return Failure::Request,
         AttemptError::Transport(TransportError::Status {
             status,
             retry_after,
