@@ -484,14 +484,10 @@ export class Gateway {
   revealUpstreamKey(providerId: number, keyId: number): Promise<Record<string, unknown>> {
     return this.request<Record<string, unknown>>(`/api/providers/${providerId}/keys/${keyId}/reveal`);
   }
-  probeKey(providerId: number, keyId: number): Promise<Record<string, unknown>> {
-    return this.request<Record<string, unknown>>(`/api/providers/${providerId}/keys/${keyId}/models`);
-  }
-  saveKeyModels(providerId: number, keyId: number, models: string[]): Promise<void> {
-    return this.request<void>(`/api/providers/${providerId}/keys/${keyId}/models`, {
-      method: "PUT",
-      body: JSON.stringify({ models }),
-    });
+  /** A saved key's model catalogue; the server re-probes the provider, so this
+   *  is a write as well as a read (it refreshes the persisted snapshot). */
+  probeKey(keyId: number): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>(`/api/keys/${keyId}/models`);
   }
   validateKey(key: string): Promise<Record<string, unknown>> {
     return this.request<Record<string, unknown>>("/api/keys/validate", { method: "POST", body: JSON.stringify({ key }) });
@@ -544,7 +540,14 @@ export class Gateway {
 
   /* ---------------- device / OAuth login flows ---------------- */
 
+  /** Start a login flow. Every kind is provider-scoped except the OpenAI Codex
+   *  one: its start endpoint is fixed and takes the provider in the body. */
   loginStart(kind: string, providerId: number, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (kind === "openai")
+      return this.request<Record<string, unknown>>("/api/openai-logins", {
+        method: "POST",
+        body: JSON.stringify({ ...body, provider_id: providerId }),
+      });
     return this.request<Record<string, unknown>>(`/api/providers/${providerId}/${kind}-login`, {
       method: "POST",
       body: JSON.stringify(body),

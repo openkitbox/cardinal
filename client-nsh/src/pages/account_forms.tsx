@@ -121,6 +121,7 @@ export function AccountForm(props: {
   select: (id: number, kind?: string) => void;
   cancel: () => void;
   save: () => void;
+  relogin: () => void;
   probe: () => void;
   reveal: () => void;
   credentialPreview: string;
@@ -135,6 +136,12 @@ export function AccountForm(props: {
   const staticKey = () => props.draft.kind === "static";
   const ag = () => props.draft.kind === "antigravity";
   const kiro = () => props.draft.kind === "kiro";
+  /** Kinds this client can re-authorize through a login flow. Kiro and
+   *  Antigravity re-authenticate by re-importing a credential instead, and
+   *  ZCode logins need a family/plan this form does not collect. */
+  const canRelogin = () =>
+    !creation() &&
+    ["openai", "opencode", "cursor", "workbuddy"].includes(props.draft.kind);
   const choices = () =>
     props.draft.catalog.filter((m) =>
       modelId(m).toLowerCase().includes(query().toLowerCase()),
@@ -237,6 +244,28 @@ export function AccountForm(props: {
           </Text>
           <Button label="显示凭据" variant="quiet" onPress={props.reveal} />
         </View>
+      </If>
+      <If when={canRelogin()}>
+        <Row label="登录">
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+              flexWrap: "wrap",
+            }}
+          >
+            <Button
+              label="重新登录"
+              variant="quiet"
+              disabled={props.busy}
+              onPress={props.relogin}
+            />
+            <Text class="text-[11px] text-muted-foreground">
+              只替换凭据，label、分组与并发上限保持不变
+            </Text>
+          </View>
+        </Row>
       </If>
       <Row label="Label">
         <Entry

@@ -46,6 +46,8 @@ interface LoginState {
   session: string;
   status: string;
   candidates: Array<Record<string, unknown>>;
+  /** A re-login re-authorizes an existing account instead of creating one. */
+  relogin: boolean;
 }
 const loginKind = (p?: Provider) =>
   p &&
@@ -62,6 +64,21 @@ const loginKind = (p?: Provider) =>
       ? "openai"
       : p.name
     : "static";
+/** The login flow a saved account's credential kind re-authenticates through.
+ *  Exported for the dispatch test: a wrong entry sends the re-login to another
+ *  provider's endpoint. */
+const KIND_BY_AUTH: Record<string, string> = {
+  static: "static",
+  kiro_oidc: "kiro",
+  opencode_oauth: "opencode",
+  cursor_oauth: "cursor",
+  openai_oauth: "openai",
+  workbuddy_oauth: "workbuddy",
+  antigravity_oauth: "antigravity",
+  zcode_oauth: "zcode",
+};
+export const accountKind = (authKind: string) =>
+  KIND_BY_AUTH[authKind] ?? "static";
 const newDraft = (providerId: number, kind = "static"): AccountDraft => ({
   id: null,
   providerId,
@@ -199,6 +216,7 @@ export function ProvidersPage(props: {
       models: [...(k.allowed_models ?? [])],
       catalog: k.models ?? [],
       authKind: k.auth_kind,
+      kind: accountKind(k.auth_kind),
     });
     menu.set(null);
     if (k.auth_kind === "static")
@@ -242,11 +260,43 @@ export function ProvidersPage(props: {
       return;
     }
     void run(async () => {
-      const result = await props.gateway.probeKey(d.providerId, d.id!);
+      const result = await props.gateway.probeKey(d.id!);
       const models = Array.isArray(result) ? result : result.models;
       if (Array.isArray(models) && models.length && draft()?.id === d.id)
         change({ catalog: models });
     });
+  };
+  const startLogin = (
+    d: AccountDraft,
+    body: Record<string, unknown>,
+    relogin: boolean,
+  ) => {
+    busy.set(true);
+    error.set("");
+    void props.gateway
+      .loginStart(d.kind, d.providerId, body)
+      .then((r) => {
+        if (draft() !== d) return;
+        login.set({
+          kind: d.kind,
+          session: String(r.session ?? ""),
+          status:
+            [r.user_code, r.verification_url, r.login_url]
+              .filter((v) => typeof v === "string")
+              .join(" · ") || "等待登录",
+          candidates: [],
+          relogin,
+        });
+      })
+      .catch(() => error.set("登录失败，请重试"))
+      .finally(() => busy.set(false));
+  };
+  /** Re-authorize an existing account: the server replaces that key's
+   *  credential and leaves its label, groups and concurrency cap alone. */
+  const relogin = () => {
+    const d = draft();
+    if (!d || d.id === null || !d.providerId) return;
+    startLogin(d, { key_id: d.id }, true);
   };
   const save = () => {
     const d = draft();
@@ -340,27 +390,14 @@ export function ProvidersPage(props: {
       );
       return;
     }
-    busy.set(true);
-    error.set("");
-    void props.gateway
-      .loginStart(d.kind, d.providerId, {
+    startLogin(
+      d,
+      {
         ...base,
         ...(d.entrance ? { region: d.entrance } : {}),
-      })
-      .then((r) => {
-        if (draft() !== d) return;
-        login.set({
-          kind: d.kind,
-          session: String(r.session ?? ""),
-          status:
-            [r.user_code, r.verification_url, r.login_url]
-              .filter((v) => typeof v === "string")
-              .join(" · ") || "等待登录",
-          candidates: [],
-        });
-      })
-      .catch(() => error.set("登录失败，请重试"))
-      .finally(() => busy.set(false));
+      },
+      false,
+    );
   };
   const poll = () => {
     const l = login();
@@ -372,7 +409,7 @@ export function ProvidersPage(props: {
         if (r.key_id) {
           draft.set(null);
           login.set(null);
-          notify("账号已保存");
+          notify(l.relogin ? "已重新登录" : "账号已保存");
           props.reload();
           return;
         }
@@ -488,6 +525,7 @@ export function ProvidersPage(props: {
       select={select}
       cancel={close}
       save={save}
+      relogin={relogin}
       probe={probe}
       reveal={reveal}
       credentialPreview={preview()}
