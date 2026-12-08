@@ -111,12 +111,6 @@ export function OverviewPage(props: CommonProps & { config: AppConfig; visible: 
       || previous.split!==split() || previous.timezone!==props.config.timezone);
   };
   return <PageBody>
-    {/* Use the existing top margin rather than inserting a row into the page. */}
-    <If when={data()!==undefined && (data.error()!==undefined || (data.loading() && selectionPending()))}>
-      <View style={{position:"absolute",top:4,right:PAGE_MARGIN,left:PAGE_MARGIN,alignItems:"flex-end",pointerEvents:"none"}}>
-        <Text class={data.loading()?"text-[11px] text-muted-foreground":"text-[11px] text-destructive"} style={{numberOfLines:1}}>{data.loading()?"用量刷新中，显示上次结果…":"用量刷新失败，显示上次结果"}</Text>
-      </View>
-    </If>
     <StateView loading={data.loading() && data()===undefined} error={data()===undefined && data.error()!==undefined?"用量加载失败，请刷新重试":""} empty={usage()?.requests===0} emptyText="暂无用量">
       <View style={{gap:16}}>
         <View style={{display:"grid",gridTemplateColumns:`minmax(max-content, 1fr) repeat(${props.config.salesMode?5:4}, minmax(0, 1fr))`,gap:16}}>
