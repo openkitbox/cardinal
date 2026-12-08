@@ -236,6 +236,14 @@ pub struct RouteRow {
     /// `translation::ir::Effort::route_levels` 归一化。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub efforts: Option<Vec<String>>,
+    /// Session affinity (sticky) for this route. `true` — the default, and the
+    /// value rows predating the column and clients omitting the field get —
+    /// keeps a conversation on the upstream it last succeeded on. `false`
+    /// disables affinity for this route only: dispatch derives no pin key,
+    /// promotes nothing and remembers nothing. It never changes which
+    /// candidates are ready, only their order.
+    #[serde(default = "default_sticky")]
+    pub sticky: bool,
 }
 
 #[cfg_attr(feature = "sqlx", derive(sqlx::FromRow))]
@@ -1009,6 +1017,12 @@ pub struct BalanceHistoryPoint {
 
 fn default_route_weight() -> u16 {
     1
+}
+
+/// Session affinity is on unless a row or client says otherwise: off is an
+/// explicit per-route choice, never the implied state.
+fn default_sticky() -> bool {
+    true
 }
 
 fn is_not_paused(paused: &bool) -> bool {

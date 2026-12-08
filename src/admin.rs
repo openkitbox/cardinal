@@ -47,6 +47,7 @@
 //!   as a model id; each entry names one account (`gateway_provider_keys` row) and the model it serves;
 //!   PUT body `{entries: [{key_id, model, paused?}], context_window?, strategy?}` (`paused` default false; a paused entry stays in the route but is never dispatched;
 //!   `strategy` = `ordered`|`smart`|`rotate`, absent = `ordered`;
+//!   `sticky` = session affinity for this route, absent = `true`;
 //!   400 when the body is malformed, a referenced key does not exist, or a (key, model) pair repeats). PUT is a full
 //!   replace: a strategy-preserving client MUST send it back, or the save resets to `ordered`
 //! - `GET /api/rests`, `DELETE /api/rests/keys/:key_id`, `DELETE /api/rests/providers/:provider_id` — cooldowns, identity = key
@@ -583,6 +584,10 @@ struct RouteBody {
     /// derivation, array = set the list.
     #[serde(default, deserialize_with = "crate::tri_state::deserialize")]
     efforts: Option<Option<Vec<String>>>,
+    /// Session affinity. Absent means `true` — the same default rows and old
+    /// clients get — so a full replace can never silently switch affinity off.
+    #[serde(default = "default_true")]
+    sticky: bool,
 }
 
 /// The 400 body for a malformed `PUT /api/routes/{alias}`. An unknown
@@ -628,17 +633,16 @@ async fn put_route(request: &mut Request, depot: &mut Depot, response: &mut Resp
         Some(None) => store::EffortsUpdate::Set(None),
         Some(Some(names)) => store::EffortsUpdate::Set(Some(names)),
     };
-    match store::put_route(
-        pool,
-        &alias,
-        &body.entries,
-        body.context_window,
-        body.strategy,
-        body.note,
+    let spec = store::RouteSpec {
+        alias: &alias,
+        entries: &body.entries,
+        context_window: body.context_window,
+        strategy: body.strategy,
+        note: body.note,
         efforts,
-    )
-    .await
-    {
+        sticky: body.sticky,
+    };
+    match store::put_route(pool, spec).await {
         Ok(()) => {
             let _ = admin(depot).refresh_route_cache().await;
             state(depot).admin_snapshot.invalidate().await;

@@ -11,7 +11,7 @@ import { RouteStage, accountName, stoppedReason, useEntryDrag, DragGrip, Inserti
 
 interface RuleDraft { start:string; end:string; days:string; effect:"allow"|"deny" }
 interface EntryDraft { keyId:string; model:string; weight:string; label:string; concurrency:string; paused:boolean; tier:string; rules:RuleDraft[]; manual:boolean; }
-interface RouteDraft { original?:string; alias:string; strategy:string; context:string; note:string; efforts:string; initialEfforts:string; entries:EntryDraft[] }
+interface RouteDraft { original?:string; alias:string; strategy:string; sticky:boolean; context:string; note:string; efforts:string; initialEfforts:string; entries:EntryDraft[] }
 interface Picker { id:number; keyId?:number; open:boolean; loading:boolean; error:string; models?:AccountModel[]; request?:number }
 function ruleDays(value:string):number[]|undefined {
   if(!value.trim())return undefined;
@@ -28,10 +28,10 @@ function entryDraft(value:Record<string,unknown>):EntryDraft {
 }
 function routeDraft(row?:RouteRow):RouteDraft {
   const efforts=(row?.efforts??[]).join(",");
-  return {original:row?.alias,alias:row?.alias ?? "",strategy:row?.strategy ?? "ordered",context:String(row?.context_window ?? ""),note:row?.note ?? "",efforts,initialEfforts:efforts,entries:(row?.entries ?? []).map(entryDraft)};
+  return {original:row?.alias,alias:row?.alias ?? "",strategy:row?.strategy ?? "ordered",sticky:row?.sticky ?? true,context:String(row?.context_window ?? ""),note:row?.note ?? "",efforts,initialEfforts:efforts,entries:(row?.entries ?? []).map(entryDraft)};
 }
 function routeBody(row:RouteRow, entries:RouteRow["entries"], efforts?:string[]):Record<string,unknown> {
-  return {entries,strategy:row.strategy,context_window:row.context_window ?? null,note:row.note ?? null,...(efforts===undefined?{}:{efforts})};
+  return {entries,strategy:row.strategy,sticky:row.sticky ?? true,context_window:row.context_window ?? null,note:row.note ?? null,...(efforts===undefined?{}:{efforts})};
 }
 function Line(props:{label:string;children?:JSX.Element}):JSX.Element {
   return <View style={{flexDirection:"row",alignItems:"center",gap:8,flexWrap:"wrap"}}><Text class="text-xs text-muted-foreground" style={{width:72,flexShrink:0}}>{props.label}</Text>{props.children}</View>;
@@ -121,7 +121,7 @@ export function RoutesPage(props:{gateway:Gateway;bootstrap:()=>Bootstrap|undefi
     const context=value.context.trim()?Number(value.context):null;
     if(context!==null&&(!Number.isSafeInteger(context)||context<=0)){error.set("上下文必须为正整数");return;}
     const efforts=value.efforts===value.initialEfforts?undefined:value.efforts.split(/[,，\s]+/).filter(Boolean);
-    const row:RouteRow={alias:value.alias.trim(),entries,strategy:value.strategy,context_window:context,note:value.note.trim()||null};
+    const row:RouteRow={alias:value.alias.trim(),entries,strategy:value.strategy,sticky:value.sticky,context_window:context,note:value.note.trim()||null};
     void write(()=>props.gateway.putRoute(row.alias,routeBody(row,entries,efforts)),true);
   };
   const offeredModels=(picker:Picker)=>{
@@ -156,6 +156,7 @@ export function RoutesPage(props:{gateway:Gateway;bootstrap:()=>Bootstrap|undefi
         <Line label="备注"><EditInput value={draft()?.note ?? ""} onChange={v=>patch("note",v)}/></Line>
         <Line label="最大上下文"><Each of={presets}>{preset=><Button label={preset()[1]} variant={draft()?.context===preset()[0]?"primary":"quiet"} onPress={()=>patch("context",draft()?.context===preset()[0]?"":preset()[0])}/>}</Each><EditInput width={100} value={draft()?.context??""} placeholder="自定义" onChange={v=>patch("context",v)}/><Text class="text-xs text-muted-foreground">单选；不选 = 不声明</Text></Line>
         <Line label="策略"><Each of={strategies}>{strategy=><Button label={strategy()[1]} variant={draft()?.strategy===strategy()[0]?"primary":"quiet"} onPress={()=>patch("strategy",strategy()[0])}/>}</Each><Text class="text-xs text-muted-foreground">每个条目 = 一个账号 × 一个模型</Text></Line>
+        <Line label="粘性"><Button label="开启" variant={draft()?.sticky?"primary":"quiet"} onPress={()=>draft.update(d=>d&&!busy()?{...d,sticky:true}:d)}/><Button label="关闭" variant={draft()?.sticky?"quiet":"primary"} onPress={()=>draft.update(d=>d&&!busy()?{...d,sticky:false}:d)}/><Text class="text-xs text-muted-foreground">同一会话优先复用上次成功的账号；关闭后完全不记录偏好，只按策略分配</Text></Line>
         <Line label="档位"><EditInput value={draft()?.efforts ?? ""} placeholder="low,medium,high" onChange={v=>patch("efforts",v)}/></Line>
         <If when={draft()?.strategy==="ordered"}><Text class="text-xs text-muted-foreground">列表顺序 = 派发顺序（用 ↑↓ 调整）</Text></If>
         <If when={draft()?.strategy==="weighted"}><Text class="text-xs text-muted-foreground">权重为 1–1000 的整数，比例为全部条目的静态首选目标；冷却、并发限制及失败回退会改变实际分配。</Text></If>

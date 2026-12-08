@@ -45,6 +45,7 @@ export interface RouteRow {
   note?: string | null;
   context_window?: number | null;
   efforts?: string[] | null;
+  sticky?: boolean;
 }
 
 export interface GatewayKey {

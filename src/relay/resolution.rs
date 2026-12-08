@@ -39,6 +39,11 @@ pub(super) enum Resolution {
         /// `Some` = 路由已配置(含显式空表 = 不 clamp),`None` = 直连路径
         /// 或 legacy 路由(快照 clamp)。每次请求解析一次,各 attempt 共享引用。
         efforts: Option<Box<[Effort]>>,
+        /// Session affinity switch (`RouteRow.sticky`). A route can turn it
+        /// off; the direct `provider/model` path has no route to configure and
+        /// stays sticky. Off means dispatch derives no pin key and neither
+        /// reads, promotes, records nor clears a pin.
+        sticky: bool,
     },
     /// `"provider/"` — the direct path with an empty upstream model.
     EmptySuffix,
@@ -210,6 +215,7 @@ pub(super) fn resolve(
                 window_skipped: 0,
                 secret_skipped,
                 efforts: None,
+                sticky: true,
             });
         }
         // No enabled provider with this name: fall through to the route lookup
@@ -261,6 +267,7 @@ pub(super) fn resolve(
                 window_skipped: expansion.window_skipped,
                 secret_skipped,
                 efforts,
+                sticky: route.sticky,
             })
         }
         None => Ok(Resolution::NoRoute),

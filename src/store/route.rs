@@ -64,52 +64,26 @@ type RawRouteRow = (
     String,
     Option<String>,
     Option<serde_json::Value>,
+    bool,
 );
 
 pub async fn list_routes(pool: &PgPool) -> anyhow::Result<Vec<RouteRow>> {
     let rows: Vec<RawRouteRow> = sqlx::query_as(
-        "SELECT incarnation, alias, entries, context_window, strategy, note, efforts FROM gateway_routes ORDER BY alias",
+        "SELECT incarnation, alias, entries, context_window, strategy, note, efforts, sticky FROM gateway_routes ORDER BY alias",
     )
     .fetch_all(pool)
     .await?;
-    rows.into_iter()
-        .map(
-            |(incarnation, alias, entries, context_window, strategy, note, efforts)| {
-                parse_route(
-                    incarnation,
-                    alias,
-                    entries,
-                    context_window,
-                    &strategy,
-                    note,
-                    efforts,
-                )
-            },
-        )
-        .collect()
+    rows.into_iter().map(parse_route).collect()
 }
 
 pub async fn get_route(pool: &PgPool, alias: &str) -> anyhow::Result<Option<RouteRow>> {
     let row: Option<RawRouteRow> = sqlx::query_as(
-            "SELECT incarnation, alias, entries, context_window, strategy, note, efforts FROM gateway_routes WHERE alias = $1",
+            "SELECT incarnation, alias, entries, context_window, strategy, note, efforts, sticky FROM gateway_routes WHERE alias = $1",
         )
     .bind(alias)
     .fetch_optional(pool)
     .await?;
-    row.map(
-        |(incarnation, alias, entries, context_window, strategy, note, efforts)| {
-            parse_route(
-                incarnation,
-                alias,
-                entries,
-                context_window,
-                &strategy,
-                note,
-                efforts,
-            )
-        },
-    )
-    .transpose()
+    row.map(parse_route).transpose()
 }
 
 /// `PUT /api/routes` 的 efforts 三态:字段缺席保留库值(旧客户端重存不抹掉
@@ -131,20 +105,34 @@ pub fn duplicate_entry(entries: &[RouteEntry]) -> Option<(i64, &str)> {
         .find(|pair| !seen.insert(*pair))
 }
 
+/// One full route write. Grouped so the call site names every replaced field in
+/// one place — a route PUT replaces all of them, including [`Self::sticky`].
+pub struct RouteSpec<'a> {
+    pub alias: &'a str,
+    pub entries: &'a [RouteEntry],
+    pub context_window: Option<i64>,
+    pub strategy: RouteStrategy,
+    pub note: Option<String>,
+    pub efforts: EffortsUpdate,
+    /// Session affinity for this route; `false` disables it entirely.
+    pub sticky: bool,
+}
+
 /// Validate and write one route: every referenced account must exist and each
 /// (key, model) pair may appear only once (the same account may appear
 /// repeatedly, one entry per model; enabled is irrelevant — disabled accounts
 /// are skipped at dispatch). Validation and write share one transaction so a key
 /// deleted mid-flight cannot leave a dangling entry.
-pub async fn put_route(
-    pool: &PgPool,
-    alias: &str,
-    entries: &[RouteEntry],
-    context_window: Option<i64>,
-    strategy: RouteStrategy,
-    note: Option<String>,
-    efforts: EffortsUpdate,
-) -> anyhow::Result<()> {
+pub async fn put_route(pool: &PgPool, spec: RouteSpec<'_>) -> anyhow::Result<()> {
+    let RouteSpec {
+        alias,
+        entries,
+        context_window,
+        strategy,
+        note,
+        efforts,
+        sticky,
+    } = spec;
     anyhow::ensure!(!alias.is_empty(), "route alias must not be empty");
     anyhow::ensure!(!entries.is_empty(), "route entries must not be empty");
     anyhow::ensure!(
@@ -220,8 +208,8 @@ pub async fn put_route(
     };
     let json = serde_json::to_value(entries)?;
     sqlx::query(
-    "INSERT INTO gateway_routes (alias, entries, context_window, strategy, note, efforts) VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (alias) DO UPDATE SET entries = EXCLUDED.entries, context_window = EXCLUDED.context_window, strategy = EXCLUDED.strategy, note = EXCLUDED.note, efforts = CASE WHEN $7 THEN gateway_routes.efforts ELSE EXCLUDED.efforts END",
+    "INSERT INTO gateway_routes (alias, entries, context_window, strategy, note, efforts, sticky) VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (alias) DO UPDATE SET entries = EXCLUDED.entries, context_window = EXCLUDED.context_window, strategy = EXCLUDED.strategy, note = EXCLUDED.note, efforts = CASE WHEN $8 THEN gateway_routes.efforts ELSE EXCLUDED.efforts END, sticky = EXCLUDED.sticky",
   )
   .bind(alias)
   .bind(json)
@@ -229,6 +217,7 @@ pub async fn put_route(
   .bind(strategy.as_str())
   .bind(note)
   .bind(efforts_json)
+  .bind(sticky)
   .bind(preserve)
   .execute(&mut *tx)
   .await?;
@@ -245,13 +234,7 @@ pub async fn delete_route(pool: &PgPool, alias: &str) -> anyhow::Result<bool> {
 }
 
 fn parse_route(
-    incarnation: i64,
-    alias: String,
-    entries: serde_json::Value,
-    context_window: Option<i64>,
-    strategy: &str,
-    note: Option<String>,
-    efforts: Option<serde_json::Value>,
+    (incarnation, alias, entries, context_window, strategy, note, efforts, sticky): RawRouteRow,
 ) -> anyhow::Result<RouteRow> {
     // Empty entries are a legitimate state: deleting a key cascades it out of
     // every route, and the emptied route keeps its alias so it can be
@@ -265,7 +248,7 @@ fn parse_route(
         "route {alias} has an invalid entry weight"
     );
     let strategy =
-        RouteStrategy::from_column(strategy).map_err(|e| anyhow::anyhow!("route {alias}: {e}"))?;
+        RouteStrategy::from_column(&strategy).map_err(|e| anyhow::anyhow!("route {alias}: {e}"))?;
     // 读路径宽容:手写过 SQL 的坏 JSON 不阻塞启动,降级为 legacy 派生并告警。
     let efforts = efforts.and_then(|value| {
         serde_json::from_value::<Vec<String>>(value)
@@ -285,5 +268,6 @@ fn parse_route(
         strategy,
         note,
         efforts,
+        sticky,
     })
 }

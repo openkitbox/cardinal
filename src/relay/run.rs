@@ -341,6 +341,7 @@ pub async fn dispatch_at(
         window_skipped,
         secret_skipped,
         efforts,
+        sticky_enabled,
     ) = match resolve(route_cache, &model, now) {
         Ok(Resolution::Candidates {
             alias,
@@ -351,6 +352,7 @@ pub async fn dispatch_at(
             window_skipped,
             secret_skipped,
             efforts,
+            sticky,
         }) => (
             alias,
             strategy,
@@ -360,6 +362,7 @@ pub async fn dispatch_at(
             window_skipped,
             secret_skipped,
             efforts,
+            sticky,
         ),
         Ok(Resolution::EmptySuffix) => {
             return DispatchOutcome::Failed {
@@ -386,15 +389,19 @@ pub async fn dispatch_at(
     };
     // Session affinity is a preference, never a routing authority: the key is
     // looked up once here and only reorders candidates already judged ready.
-    let sticky_caller = principal.map_or_else(|| "local".to_owned(), |p| p.key_id.to_string());
-    let sticky_scope = alias.as_deref().unwrap_or(model.as_str());
-    let pin_key = session_key(
-        sticky_scope,
-        &sticky_caller,
-        request.session.as_deref(),
-        &request.body,
-    );
-    let pin = sticky.get(&pin_key);
+    // A route with affinity switched off derives no key at all, so this
+    // request neither reads a pin nor writes one back.
+    let pin_key = sticky_enabled.then(|| {
+        let sticky_caller = principal.map_or_else(|| "local".to_owned(), |p| p.key_id.to_string());
+        let sticky_scope = alias.as_deref().unwrap_or(model.as_str());
+        session_key(
+            sticky_scope,
+            &sticky_caller,
+            request.session.as_deref(),
+            &request.body,
+        )
+    });
+    let pin = pin_key.as_deref().and_then(|key| sticky.get(key));
     if secret_skipped > 0 {
         tracing::warn!(
             model = model.as_str(),
@@ -537,7 +544,12 @@ pub async fn dispatch_at(
     } else {
         PinState::Ready
     };
-    let (ready, reasons, sticky_why) = promote(ready, reasons, pin.as_ref(), state);
+    let (ready, reasons, sticky_why) = if sticky_enabled {
+        promote(ready, reasons, pin.as_ref(), state)
+    } else {
+        // This route switched affinity off: no pin was read for this request.
+        (ready, reasons, "off")
+    };
     tracing::debug!(
         route = alias.as_deref().unwrap_or(""),
         session_source = if request.session.is_some() {
@@ -1283,7 +1295,9 @@ pub async fn dispatch_at(
                     // (other (key, model) rows stand — they are about other models).
                     failover.failures().clear(key_id);
                     let _ = rest_cache.clear_for_model(key_id, target_model).await;
-                    sticky.record(&pin_key, key_id, target_model, candidate.service_tier);
+                    if let Some(pin_key) = pin_key.as_deref() {
+                        sticky.record(pin_key, key_id, target_model, candidate.service_tier);
+                    }
                     // Queue the attempt rows for the batched ledger write — the
                     // request path no longer blocks on the INSERT (the Persisted
                     // activity event fires from the flush task, per batch).
@@ -1306,7 +1320,9 @@ pub async fn dispatch_at(
                 }) => {
                     // The stream commit point: the upstream accepted and the client
                     // will receive frames, so this attempt is the session's winner.
-                    sticky.record(&pin_key, key_id, target_model, candidate.service_tier);
+                    if let Some(pin_key) = pin_key.as_deref() {
+                        sticky.record(pin_key, key_id, target_model, candidate.service_tier);
+                    }
                     let (finalize_tx, finalize_rx) = tokio::sync::oneshot::channel();
                     // Streaming post-processing: after the pump ends, take usage → account → clear the rest → queue the ledger rows, all in a background task,
                     // so neither the HTTP nor the in-process entry has to duplicate this.
@@ -1668,8 +1684,10 @@ pub async fn dispatch_at(
     // Only a real failed attempt invalidates the pin. A 429 from the user's
     // concurrency cap or an unserved/unpriced route says nothing about the
     // remembered upstream, so keep the hint for the next request.
-    if !attempts.is_empty() {
-        sticky.clear(&pin_key);
+    if !attempts.is_empty()
+        && let Some(pin_key) = pin_key.as_deref()
+    {
+        sticky.clear(pin_key);
     }
     ledger.push(attempts);
     match outcome {
