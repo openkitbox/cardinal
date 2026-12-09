@@ -68,22 +68,39 @@ export function accounts(data?: Bootstrap): AccountView[] {
       };
     });
 }
+/** Display names from the old GPUI provider catalog. Stored rows keep their
+ *  raw names (including region variants), so translate here instead of
+ *  showing internal identifiers to administrators. */
+const PROVIDER_TITLES: Record<string, string> = {
+  openai: "OpenAI",
+  anthropic: "Anthropic",
+  gemini: "Gemini",
+  antigravity: "Antigravity",
+  kiro: "Kiro",
+  cursor: "Cursor",
+  opencode: "OpenCode Go",
+  "opencode-go": "OpenCode Go",
+  workbuddy: "WorkBuddy",
+  "workbuddy-intl": "WorkBuddy · 国际",
+  codex: "Codex",
+  "openai-codex": "ChatGPT Codex",
+  glm: "智谱",
+  "glm-intl": "智谱 · 国际",
+  "glm-code": "智谱 Coding",
+  "glm-code-intl": "智谱 Coding · 国际",
+  deepseek: "DeepSeek",
+  kimi: "Kimi",
+  "kimi-intl": "Kimi · 国际",
+  "kimi-code": "Kimi Code",
+  "kimi-code-intl": "Kimi Code · 国际",
+  commandcode: "Command Code",
+  "openai-embed": "OpenAI 向量",
+  "zcode-zai-code": "ZCode · Z.ai",
+  "zcode-bigmodel-code": "ZCode · BigModel",
+  "zcode-start": "ZCode · Start",
+};
 export function providerTitle(name: string): string {
-  return (
-    (
-      {
-        openai: "OpenAI",
-        anthropic: "Anthropic",
-        gemini: "Gemini",
-        antigravity: "Antigravity",
-        kiro: "Kiro",
-        cursor: "Cursor",
-        opencode: "OpenCode",
-        workbuddy: "WorkBuddy",
-        codex: "Codex",
-      } as Record<string, string>
-    )[name] ?? name
-  );
+  return PROVIDER_TITLES[name] ?? name;
 }
 const logos = { anthropic, commandcode, cursor, deepseek, gemini, antigravity: gemini, kimi, kiro, openai, codex: openai, opencode, workbuddy, glm: zhipu, zcode: zhipu };
 function Brand(props: { name: string }): JSX.Element {

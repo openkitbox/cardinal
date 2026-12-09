@@ -9,7 +9,7 @@ import {
   keymap,
 } from "nsh";
 import { Menu, MenuItem, MenuSeparator, Submenu } from "nsh/base";
-import { type Bootstrap, type Gateway, type Provider } from "../api";
+import { type Bootstrap, GatewayError, type Gateway, type Provider } from "../api";
 import { Button, ConfirmButton, PageBody, Segment } from "../ui";
 import { usePageActions } from "../page_actions";
 import { notify } from "../toast";
@@ -27,6 +27,7 @@ import {
   AccountForm,
   type AccountDraft,
   Chip,
+  customProviderBody,
   Entry,
   Panel,
   Row,
@@ -49,21 +50,28 @@ interface LoginState {
   /** A re-login re-authorizes an existing account instead of creating one. */
   relogin: boolean;
 }
+/** Stored provider rows for one vendor (including its region variants) all
+ *  offer the vendor's login flow. This lets the picker hide the redundant
+ *  standalone login shortcuts. */
+const LOGIN_KIND_BY_PROVIDER: Record<string, string> = {
+  antigravity: "antigravity",
+  kiro: "kiro",
+  "kiro-eu-central-1": "kiro",
+  "kiro-us-east-1": "kiro",
+  opencode: "opencode",
+  "opencode-go": "opencode",
+  workbuddy: "workbuddy",
+  "workbuddy-intl": "workbuddy",
+  cursor: "cursor",
+  codex: "openai",
+  "openai-codex": "openai",
+  zcode: "zcode",
+  "zcode-zai-code": "zcode",
+  "zcode-bigmodel-code": "zcode",
+  "zcode-start": "zcode",
+};
 const loginKind = (p?: Provider) =>
-  p &&
-  [
-    "antigravity",
-    "kiro",
-    "opencode",
-    "workbuddy",
-    "cursor",
-    "codex",
-    "zcode",
-  ].includes(p.name)
-    ? p.name === "codex"
-      ? "openai"
-      : p.name
-    : "static";
+  p ? (LOGIN_KIND_BY_PROVIDER[p.name] ?? "static") : "static";
 /** The login flow a saved account's credential kind re-authenticates through.
  *  Exported for the dispatch test: a wrong entry sends the re-login to another
  *  provider's endpoint. */
@@ -95,6 +103,10 @@ const newDraft = (providerId: number, kind = "static"): AccountDraft => ({
   entrance: "",
   credential: "",
   authKind: "static",
+  custom: false,
+  customProtocol: "openai_chat",
+  customBaseUrl: "",
+  customDns: "overseas",
 });
 const providerDraft = (p?: Provider): ProviderDraft =>
   p
@@ -113,7 +125,7 @@ const providerDraft = (p?: Provider): ProviderDraft =>
         protocol: "openai_chat",
         baseUrl: "",
         authScheme: "bearer",
-        dns: "global",
+        dns: "overseas",
       enabled: true,
       };
 
@@ -173,7 +185,18 @@ export function ProvidersPage(props: {
   const width = () => accountWidth(windowSize().width);
   const change = (patch: Partial<AccountDraft>) =>
     draft.update((d) => (d ? { ...d, ...patch } : d));
-  const fail = () => error.set("操作失败，请检查配置后重试");
+  /** Show the gateway's own validation message when it names the bad field;
+   *  keep failures opaque only for transport/unexpected errors. */
+  const fail = (cause?: unknown) => {
+    if (cause instanceof GatewayError && cause.status < 500) {
+      const detail = (cause.message.trim().split("\n")[0] ?? "").slice(0, 200);
+      if (detail) {
+        error.set(detail);
+        return;
+      }
+    }
+    error.set("操作失败，请检查配置后重试");
+  };
   const run = async (action: () => Promise<unknown>, success?: () => void) => {
     busy.set(true);
     error.set("");
@@ -181,8 +204,8 @@ export function ProvidersPage(props: {
       await action();
       success?.();
       props.reload();
-    } catch {
-      fail();
+    } catch (cause) {
+      fail(cause);
     } finally {
       busy.set(false);
     }
@@ -248,9 +271,15 @@ export function ProvidersPage(props: {
       catalog: [],
       models: [],
       entrance: "",
+      custom: false,
     });
     login.set(null);
     preview.set("");
+  };
+  const selectCustom = () => {
+    close();
+    draft.set({ ...newDraft(0, "static"), custom: true });
+    menu.set(null);
   };
   const probe = () => {
     const d = draft();
@@ -340,11 +369,41 @@ export function ProvidersPage(props: {
       );
       return;
     }
-    if (!d.providerId) {
+    if (!d.custom && !d.providerId) {
       error.set("请先选择供应商");
       return;
     }
+    let customBody: Record<string, unknown> | null = null;
+    if (d.custom) {
+      try {
+        customBody = customProviderBody({
+          name: label,
+          protocol: d.customProtocol,
+          baseUrl: d.customBaseUrl,
+          dns: d.customDns,
+        });
+      } catch (e) {
+        error.set(e instanceof Error ? e.message : "自定义 endpoint 无效");
+        return;
+      }
+    }
     if (d.kind === "static") {
+      if (customBody) {
+        void run(async () => {
+          const provider = await props.gateway.createProvider(customBody);
+          try {
+            await props.gateway.createUpstreamKey(provider.id, {
+              ...base,
+              api_key: d.apiKey.trim(),
+              allowed_models: d.models.length ? d.models : null,
+            });
+          } catch (e) {
+            await props.gateway.deleteProvider(provider.id).catch(() => {});
+            throw e;
+          }
+        }, completed);
+        return;
+      }
       void run(
         () =>
           props.gateway.createUpstreamKey(d.providerId, {
@@ -523,6 +582,7 @@ export function ProvidersPage(props: {
       width={w}
       change={change}
       select={select}
+      selectCustom={selectCustom}
       cancel={close}
       save={save}
       relogin={relogin}
