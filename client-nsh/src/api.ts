@@ -129,6 +129,7 @@ export interface KeyQuota {
   details?: string[];
   codex_resets?: CodexResetSummary | null;
   active_until?: string | null;
+  account_email?: string | null;
 }
 
 export interface KeyQuotaSnapshotRow {

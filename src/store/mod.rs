@@ -49,11 +49,11 @@ pub use key::{
     insert_opencode_provider_key, insert_provider_key, insert_workbuddy_provider_key,
     insert_workbuddy_provider_key_with_groups, key_api_key, kiro_oauth, kiro_upsert_expectation,
     list_all_key_models, list_all_keys, list_enabled_key_models, list_keys_by_ids,
-    list_limited_keys, list_provider_keys, list_quota_reset_anchors, openai_oauth, opencode_oauth,
-    patch_provider_key, provider_key_view, reorder_keys, replace_antigravity_oauth,
-    replace_cursor_oauth, replace_kiro_oauth, replace_openai_oauth, replace_opencode_oauth,
-    replace_workbuddy_oauth, update_key_models, update_key_models_for_oauth, update_provider_key,
-    upsert_kiro_key_by_label, workbuddy_oauth,
+    list_limited_keys, list_provider_keys, openai_oauth, opencode_oauth, patch_provider_key,
+    provider_key_view, reorder_keys, replace_antigravity_oauth, replace_cursor_oauth,
+    replace_kiro_oauth, replace_openai_oauth, replace_opencode_oauth, replace_workbuddy_oauth,
+    update_key_models, update_key_models_for_oauth, update_provider_key, upsert_kiro_key_by_label,
+    workbuddy_oauth,
 };
 pub use key_group::{
     KeyGroupError, KeyGroupView, create_key_group, delete_key_group, key_groups_exist,

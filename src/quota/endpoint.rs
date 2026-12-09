@@ -4,7 +4,6 @@
 use super::KeyQuota;
 use super::QuotaWindow;
 
-use super::commandcode::parse_commandcode_quota;
 use super::deepseek::parse_deepseek_balance;
 use super::glm::parse_glm_quota;
 use super::kimi::parse_kimi_balance;
@@ -173,15 +172,11 @@ fn quota_endpoint(provider_name: &str, base_url: &str) -> Option<Endpoint> {
             parse: parse_opencode_go_quota,
         },
         ("opencode", _) => return None,
-        // Command Code: a plan key (Studio / sign-in) reports its 5-hour and
-        // weekly windows plus the dollars left on the month's credits; a
-        // pay-as-you-go key has no windows (and only ever a balance).
-        ("commandcode", _) => Endpoint {
-            url: format!("{origin}/alpha/billing/credits"),
-            bare_auth: false,
-            speculative: false,
-            parse: parse_commandcode_quota,
-        },
+        // Command Code's account reading needs four endpoints in sequence (the
+        // billing period lives on the subscription, not on the credits answer),
+        // which this single-request table cannot express. The dedicated
+        // `quota::fetch_commandcode_quota` owns it.
+        ("commandcode", _) => return None,
         // Official vendor APIs expose no per-key balance.
         ("anthropic" | "openai" | "gemini" | "kiro" | "workbuddy", _) => return None,
         // Any other (custom) name: many third-party relays run sub2api,

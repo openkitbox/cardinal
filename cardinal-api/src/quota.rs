@@ -67,8 +67,9 @@ pub struct KeyQuota {
     pub balance: Option<Balance>,
     /// The vendor's name for the plan the account is on ("Pro"), when it
     /// names one. A badge beside the account rather than a meter: it says
-    /// which plan the windows below belong to. Only the Cursor probe fills
-    /// it; the sub2api relay keeps its plan, status and expiry as one
+    /// which plan the windows below belong to. The Cursor probe fills it from
+    /// the dashboard; Command Code fills it from the subscription's plan id.
+    /// The sub2api relay keeps its plan, status and expiry as one
     /// composed details line, where the name alone would read as half a
     /// sentence.
     #[serde(default)]
@@ -87,6 +88,12 @@ pub struct KeyQuota {
     /// vendor (Codex or OpenCode Go OAuth). Not a renewal or quota reset date.
     #[serde(default)]
     pub active_until: Option<Timestamp>,
+    /// The account's e-mail, when the vendor's account reading names one
+    /// (Command Code's `whoami`). Identity decoration for the card, beside
+    /// `plan`; a static key has no OAuth bundle to carry it, so it rides the
+    /// reading that is already persisted per key.
+    #[serde(default)]
+    pub account_email: Option<String>,
 }
 
 /// Display-safe summary of the reset credits reported by ChatGPT WHAM.

@@ -252,6 +252,7 @@ fn parse_start_balance(body: &str) -> Option<KeyQuota> {
         details: Vec::new(),
         active_until: None,
         codex_resets: None,
+        account_email: None,
     })
 }
 

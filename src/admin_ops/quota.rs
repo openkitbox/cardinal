@@ -131,6 +131,10 @@ pub(super) enum QuotaSource {
     /// The process-wide ZCode token manager: the account's PAT or JWT, at the
     /// pinned Coding Plan monitor or Start Plan balance endpoint.
     Zcode,
+    /// The row's own api_key, at Command Code's account endpoints (billing
+    /// period, allowance and rate windows) — a sequence the generic endpoint
+    /// table cannot express.
+    Commandcode(String),
 }
 
 /// The decision is shared by the full fan-out and the single-key refresh:
@@ -228,10 +232,20 @@ pub(super) fn quota_source(
         })
     } else {
         match key.api_key.take() {
+            // Command Code reads four account endpoints in sequence for its
+            // billing period and allowance; the generic single-request table
+            // cannot express that, so it takes the dedicated path.
+            Some(api_key) if is_commandcode(&provider.name) => {
+                QuotaSourceDecision::Source(QuotaSource::Commandcode(api_key))
+            }
             Some(api_key) => QuotaSourceDecision::Source(QuotaSource::Static(api_key)),
             None => QuotaSourceDecision::SkipKey, // no credential — nothing to probe
         }
     }
+}
+
+fn is_commandcode(provider_name: &str) -> bool {
+    crate::capabilities::provider_kind(provider_name).0 == "commandcode"
 }
 
 /// One key's vendor read, with the vendor's own instant taken before any DB
@@ -243,12 +257,11 @@ pub(super) async fn probe_key_reading(
     key: &store::ProviderKeyRow,
     provider: &store::ProviderRow,
     source: QuotaSource,
-    anchor: Option<u32>,
     proxy: Option<&crate::upstream::ProxySpec>,
 ) -> (i64, jiff::Timestamp, Option<KeyQuota>) {
     let key_id = key.id;
     let provider_dns = provider.dns;
-    let mut quota = match &source {
+    let quota = match &source {
         QuotaSource::Antigravity(tokens) => {
             let client = crate::antigravity::cloudcode::CloudCode::new(Arc::new(transport.clone()));
             quota::fetch_antigravity_quota(
@@ -356,14 +369,22 @@ pub(super) async fn probe_key_reading(
             )
             .await
         }
+        QuotaSource::Commandcode(api_key) => {
+            quota::fetch_commandcode_quota(
+                key_id,
+                &provider.base_url,
+                api_key,
+                provider_dns,
+                transport,
+                proxy,
+            )
+            .await
+        }
     };
     // The vendor read's own instant, taken before any DB work: the
     // balance history orders readings by it, so a probe that
     // finishes late cannot overwrite a newer one.
     let probed_at = jiff::Timestamp::now();
-    if let (Some(day), Some(quota)) = (anchor, quota.as_mut()) {
-        quota::apply_monthly_anchor(quota, day, probed_at);
-    }
     (key_id, probed_at, quota)
 }
 
@@ -410,14 +431,6 @@ pub async fn probe_all_quotas(
         }
     };
     let mut tasks = tokio::task::JoinSet::new();
-    // Per-key quota anchors (quota_overrides) fill vendor-hidden monthly
-    // resets; a store failure leaves every reading as the vendor reported it.
-    let anchors = store::list_quota_reset_anchors(pool)
-        .await
-        .unwrap_or_else(|error| {
-            tracing::warn!(error = %format!("{error:#}"), "quota probe: reset anchors unavailable");
-            std::collections::HashMap::new()
-        });
     for provider in providers.iter().filter(|provider| provider.enabled) {
         let keys = match store::list_provider_keys(pool, provider.id).await {
             Ok(keys) => keys,
@@ -436,7 +449,6 @@ pub async fn probe_all_quotas(
                 QuotaSourceDecision::SkipProvider => break,
             };
             let provider = provider.clone();
-            let anchor = anchors.get(&key.id).copied();
             // Parse the account proxy once at the probe boundary; every send
             // for this key (credential + vendor call) reuses it.
             let key_proxy =
@@ -450,7 +462,6 @@ pub async fn probe_all_quotas(
                     &key,
                     &provider,
                     source,
-                    anchor,
                     key_proxy.as_ref(),
                 )
                 .await

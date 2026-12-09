@@ -13,7 +13,9 @@
 //! an openai-codex (ChatGPT subscription) account its 5-hour and weekly usage
 //! windows from `wham/usage`; WorkBuddy's account credits come from its own
 //! billing meter through the dedicated [`fetch_workbuddy_quota`] path (the
-//! generic endpoint below deliberately does not handle it).
+//! generic endpoint below deliberately does not handle it). Command Code's
+//! billing period and allowance come from its account endpoints through the
+//! dedicated [`fetch_commandcode_quota`] path, likewise not the generic one.
 //! Any other name has no vendor source and falls back to a speculative sub2api
 //! relay probe (`/v1/usage`) — except the official vendors (anthropic, openai,
 //! gemini, kiro), whose APIs expose no key balance.
@@ -35,7 +37,6 @@ mod glm;
 mod key_quota;
 mod kimi;
 mod kiro;
-mod monthly_anchor;
 mod openai_codex;
 mod opencode;
 mod sub2api;
@@ -45,6 +46,7 @@ pub mod zcode;
 pub use antigravity::fetch_antigravity_quota;
 pub use balance::BalanceStep;
 pub use balance::classify;
+pub(crate) use commandcode::fetch_commandcode_quota;
 pub use cursor::fetch_cursor_quota;
 pub use endpoint::fetch_quota;
 pub(crate) use endpoint::is_opencode_go;
@@ -54,8 +56,6 @@ pub use key_quota::CodexResetSummary;
 pub use key_quota::KeyQuota;
 pub use key_quota::QuotaWindow;
 pub use kiro::fetch_kiro_quota;
-pub use monthly_anchor::apply_monthly_anchor;
-pub use monthly_anchor::next_monthly_reset;
 pub use openai_codex::CodexResetConsumeRequest;
 pub use openai_codex::CodexResetCredit;
 pub use openai_codex::CodexResetDetails;

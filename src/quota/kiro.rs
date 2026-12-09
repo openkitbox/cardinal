@@ -320,6 +320,7 @@ fn parse_kiro_quota(body: &str) -> Option<KeyQuota> {
         details,
         active_until: None,
         codex_resets: None,
+        account_email: None,
     })
 }
 

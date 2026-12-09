@@ -219,6 +219,7 @@ pub(super) fn parse_sub2api_usage(body: &str) -> Option<KeyQuota> {
         details,
         active_until: None,
         codex_resets: None,
+        account_email: None,
     })
 }
 

@@ -242,6 +242,7 @@ pub async fn fetch_cursor_quota(
         details,
         active_until: None,
         codex_resets: None,
+        account_email: None,
     })
 }
 
@@ -606,6 +607,7 @@ fn parse_cursor_quota(
         details,
         active_until: None,
         codex_resets: None,
+        account_email: None,
     })
 }
 

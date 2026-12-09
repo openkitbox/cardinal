@@ -70,6 +70,7 @@ pub(super) fn parse_opencode_go_quota(body: &str) -> Option<KeyQuota> {
             details: Vec::new(),
             active_until: None,
             codex_resets: None,
+            account_email: None,
         })
     }
 }

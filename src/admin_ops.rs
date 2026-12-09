@@ -918,14 +918,6 @@ impl Admin {
             QuotaSourceDecision::Source(source) => source,
             QuotaSourceDecision::SkipKey | QuotaSourceDecision::SkipProvider => return Ok(None),
         };
-        let anchor = store::list_quota_reset_anchors(&self.pool)
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(error = %format!("{error:#}"), "quota probe: reset anchors unavailable");
-                std::collections::HashMap::new()
-            })
-            .get(&key_id)
-            .copied();
         let key_proxy = crate::upstream::ProxySpec::from_stored(key.proxy_url.as_deref(), key.id);
         let (key_id, probed_at, quota) = probe_key_reading(
             &self.pool,
@@ -933,7 +925,6 @@ impl Admin {
             &key,
             &provider,
             source,
-            anchor,
             key_proxy.as_ref(),
         )
         .await;

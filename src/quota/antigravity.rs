@@ -54,5 +54,6 @@ pub async fn fetch_antigravity_quota(
         details: Vec::new(),
         active_until: None,
         codex_resets: None,
+        account_email: None,
     })
 }

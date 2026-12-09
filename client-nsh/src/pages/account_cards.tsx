@@ -188,7 +188,13 @@ function Label(props: { row: AccountView }): JSX.Element {
 }
 function Identity(props: { row: AccountView }): JSX.Element {
   const visible = signal(false);
-  const name = () => props.row.key.email ?? props.row.key.account ?? "";
+  const name = () =>
+    props.row.key.email ??
+    props.row.key.account ??
+    // Static-key providers (Command Code) have no OAuth bundle; the account
+    // reading carries the e-mail instead.
+    props.row.snapshot?.quota.account_email ??
+    "";
   const plan = () => props.row.key.plan_type ?? props.row.snapshot?.quota.plan;
   return (
     <If when={name() !== "" || Boolean(plan())}>

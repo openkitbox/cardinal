@@ -90,6 +90,7 @@ pub(crate) fn parse_codex_usage(body: &[u8], now: Timestamp) -> Option<KeyQuota>
             details: Vec::new(),
             active_until: None,
             codex_resets: None,
+            account_email: None,
         });
     }
     let rate_limit = root.get("rate_limit")?.as_object()?;
@@ -116,6 +117,7 @@ pub(crate) fn parse_codex_usage(body: &[u8], now: Timestamp) -> Option<KeyQuota>
         details: Vec::new(),
         active_until: None,
         codex_resets: None,
+        account_email: None,
     })
 }
 
