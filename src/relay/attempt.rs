@@ -40,6 +40,18 @@ use crate::upstream::transport;
 use crate::upstream::transport::Transport;
 use crate::upstream::zcode_tokens::ZcodeTokens;
 use serde_json::Value;
+
+/// WorkBuddy's front door reads this much of a request before refusing the
+/// sign-in. A larger refused request is reset without a response, so that
+/// transport failure needs the billing meter's second opinion too.
+const WORKBUDDY_EDGE_READS: usize = 2 * 1024 * 1024;
+
+/// Whether a WorkBuddy failure needs the billing meter's second opinion.
+/// `None` is a send failure, where only an oversized body gets asked about.
+fn workbuddy_billing_needed(status: Option<u16>, body_len: usize) -> bool {
+    matches!(status, Some(550)) || (status.is_none() && body_len > WORKBUDDY_EDGE_READS)
+}
+
 /// Execute one relay attempt (non-streaming and streaming share preparation and send; streaming only takes response headers).
 pub(super) async fn attempt(
     ctx: &AttemptContext<'_>,
@@ -685,7 +697,7 @@ pub(super) async fn send_attempt(
     loop {
         let fresh = use_fresh_connection;
         use_fresh_connection = false;
-        let response = if fresh {
+        let sent = if fresh {
             transport
                 .send_with_headers_with_proxy_fresh(
                     &prepared,
@@ -707,8 +719,35 @@ pub(super) async fn send_attempt(
                     deadline,
                 )
                 .await
-        }
-        .map_err(failover::AttemptError::Transport)?;
+        };
+        let response = match sent {
+            Ok(response) => response,
+            Err(error) => {
+                if !workbuddy_retried
+                    && matches!(&error, transport::TransportError::InvalidBody)
+                    && workbuddy_billing_needed(None, prepared.body.len())
+                    && let Some(deps) = workbuddy
+                    && let Some(presented) = workbuddy_bundle.as_deref()
+                    && deps
+                        .tokens
+                        .billing_refused(presented, deps.build, dns, proxy)
+                        .await
+                {
+                    workbuddy_retried = true;
+                    let (next_headers, bundle) =
+                        refresh_workbuddy(deps, presented, dns, proxy, session_seed).await?;
+                    headers = next_headers;
+                    workbuddy_bundle = Some(bundle);
+                    tracing::warn!(
+                        key_id = deps.key_id,
+                        body_bytes = prepared.body.len(),
+                        "WorkBuddy reset a refused oversized request; refreshed once, resending the same call"
+                    );
+                    continue;
+                }
+                return Err(failover::AttemptError::Transport(error));
+            }
+        };
         let status = response.status().as_u16();
         // Only 2xx is a success. Redirects are never followed (the credential
         // must not reach another authority), so a 3xx is a failed attempt too.
@@ -757,40 +796,38 @@ pub(super) async fn send_attempt(
             .read_body(response, transport::MAX_ERROR_BODY, deadline)
             .await
             .unwrap_or_default();
-        // WorkBuddy licences exactly one forced refresh after a 401, but only
-        // when the rejected bearer is still the one this attempt presented.
+        // WorkBuddy licences exactly one forced refresh after a 401. An empty
+        // 550 is only an authentication failure when the billing meter, asked
+        // with the same sign-in, also returns 401.
+        let workbuddy_550_refused =
+            if !workbuddy_retried && workbuddy_billing_needed(Some(status), prepared.body.len()) {
+                if let Some(deps) = workbuddy
+                    && let Some(presented) = workbuddy_bundle.as_deref()
+                {
+                    deps.tokens
+                        .billing_refused(presented, deps.build, dns, proxy)
+                        .await
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
         if !workbuddy_retried
-            && status == 401
+            && (status == 401 || workbuddy_550_refused)
             && let Some(deps) = workbuddy
             && let Some(presented) = workbuddy_bundle.as_deref()
         {
             workbuddy_retried = true;
-            let bundle = deps
-                .tokens
-                .resolve_forced_with_build(
-                    deps.pool,
-                    deps.key_id,
-                    &presented.access_token,
-                    dns,
-                    deps.build,
-                    proxy,
-                )
-                .await
-                .map_err(failover::AttemptError::WorkbuddyTokenError)?;
-            headers = capabilities::workbuddy_headers(
-                deps.build,
-                capabilities::WorkbuddyCredential::Account {
-                    access_token: &bundle.access_token,
-                    uid: &bundle.uid,
-                    domain: bundle.domain.as_deref(),
-                },
-                session_seed,
-            );
+            let (next_headers, bundle) =
+                refresh_workbuddy(deps, presented, dns, proxy, session_seed).await?;
+            headers = next_headers;
             workbuddy_bundle = Some(bundle);
             tracing::warn!(
                 key_id = deps.key_id,
                 status,
-                "WorkBuddy rejected the bearer; refreshed once, resending the same call"
+                billing_refused = workbuddy_550_refused,
+                "WorkBuddy refused the sign-in; refreshed once, resending the same call"
             );
             continue;
         }
@@ -1033,6 +1070,48 @@ pub(super) async fn send_attempt(
             },
         );
     }
+}
+
+/// Refresh a rejected WorkBuddy bearer once and rebuild the account headers.
+///
+/// The token manager enforces the presented-token check: a bundle another
+/// request already rotated is adopted instead of spending its refresh token
+/// again.
+async fn refresh_workbuddy(
+    deps: WorkbuddyDeps<'_>,
+    presented: &crate::workbuddy::WorkbuddyOAuth,
+    dns: crate::upstream::Dns,
+    proxy: Option<&ProxySpec>,
+    session_seed: Option<&str>,
+) -> Result<
+    (
+        Vec<(&'static str, String)>,
+        std::sync::Arc<crate::workbuddy::WorkbuddyOAuth>,
+    ),
+    failover::AttemptError,
+> {
+    let bundle = deps
+        .tokens
+        .resolve_forced_with_build(
+            deps.pool,
+            deps.key_id,
+            &presented.access_token,
+            dns,
+            deps.build,
+            proxy,
+        )
+        .await
+        .map_err(failover::AttemptError::WorkbuddyTokenError)?;
+    let headers = capabilities::workbuddy_headers(
+        deps.build,
+        capabilities::WorkbuddyCredential::Account {
+            access_token: &bundle.access_token,
+            uid: &bundle.uid,
+            domain: bundle.domain.as_deref(),
+        },
+        session_seed,
+    );
+    Ok((headers, bundle))
 }
 
 /// The Cursor leg of [`send_attempt`]: open the Run and apply the two retries

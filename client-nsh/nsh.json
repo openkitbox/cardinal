@@ -27,6 +27,7 @@
     },
     "windows": true,
     "clipboard": true,
+    "openUrl": { "schemes": ["https"] },
     "application": true
   }
 }

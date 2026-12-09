@@ -34,6 +34,7 @@ nsh test client-nsh
 - `homeDir` + `fs.read/write: ["${homeDir}/.ox"]` — 读取 `[gateway]`、持久化 `[gui]` 的显示设置。
 - `windows` + `application` — 桌面主窗口与应用菜单/退出。
 - `clipboard` — 管理员主动复制表格中的密钥等字段。
+- `openUrl: { schemes: ["https"] }` — 打开 WorkBuddy/Cursor 等浏览器登录页；只允许 HTTPS 链接。
 
 管理员令牌只放在内存里，不写回配置文件，也不在界面上显示明文。`[gui]` 的写回保留其他行和注释。
 

@@ -1,6 +1,7 @@
-import { type JSX, View, Text, signal } from "nsh";
+import { type JSX, View, Text, signal, openUrl, Clipboard } from "nsh";
 import { Input } from "nsh/base";
 import { Button } from "../ui";
+import { notify } from "../toast";
 import { type AccountGroup, providerTitle } from "./account_cards";
 import type { Provider } from "../api";
 
@@ -221,6 +222,10 @@ export function AccountForm(props: {
   reveal: () => void;
   credentialPreview: string;
   loginStatus: string;
+  /** HTTPS page a started login named; empty when there is none or it ended. */
+  loginUrl: string;
+  /** The login reached a terminal state, so polling it again is pointless. */
+  loginTerminal: boolean;
   poll: () => void;
   error: string;
   busy: boolean;
@@ -263,6 +268,24 @@ export function AccountForm(props: {
         ? props.draft.models.filter((m) => m !== id)
         : [...props.draft.models, id],
     });
+  /** A browser or platform can refuse to open the page (no registered handler,
+   *  a sandboxed web target): say so instead of leaving the press silent. */
+  const openLoginPage = () => {
+    void openUrl(props.loginUrl)
+      .then((result) => {
+        if (!result.opened) notify("无法打开登录页，请复制链接手动打开", "error");
+      })
+      .catch(() => notify("无法打开登录页，请复制链接手动打开", "error"));
+  };
+  const copyLoginLink = () => {
+    void Clipboard.writeText(props.loginUrl)
+      .then((write) =>
+        write === "failed"
+          ? notify("复制失败，请重试", "error")
+          : notify("登录链接已复制"),
+      )
+      .catch(() => notify("复制失败，请重试", "error"));
+  };
   return (
     <Panel
       title={creation() ? "添加账号" : "编辑账号"}
@@ -460,27 +483,6 @@ export function AccountForm(props: {
           </View>
         </Row>
       </If>
-      <If
-        when={
-          creation() &&
-          (props.draft.kind === "workbuddy" || props.draft.kind === "zcode")
-        }
-      >
-        <Row label="入口">
-          <View style={{ flexDirection: "row", gap: 6 }}>
-            <Chip
-              label="国内"
-              selected={props.draft.entrance !== "international"}
-              onPress={() => props.change({ entrance: "domestic" })}
-            />
-            <Chip
-              label="国际"
-              selected={props.draft.entrance === "international"}
-              onPress={() => props.change({ entrance: "international" })}
-            />
-          </View>
-        </Row>
-      </If>
       <If when={creation() && staticKey()}>
         <Row label="API Key">
           <Entry
@@ -624,7 +626,15 @@ export function AccountForm(props: {
       </If>
       <If when={props.loginStatus !== ""}>
         <Text class="text-xs text-muted-foreground">{props.loginStatus}</Text>
-        <Button label="查询状态" variant="quiet" onPress={props.poll} />
+        <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
+          <If when={props.loginUrl !== ""}>
+            <Button label="打开登录页" variant="quiet" onPress={openLoginPage} />
+            <Button label="复制链接" variant="quiet" onPress={copyLoginLink} />
+          </If>
+          <If when={!props.loginTerminal}>
+            <Button label="查询状态" variant="quiet" onPress={props.poll} />
+          </If>
+        </View>
       </If>
       <If when={props.error !== ""}>
         <Text class="text-xs text-destructive">{props.error}</Text>

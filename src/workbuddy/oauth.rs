@@ -1,3 +1,5 @@
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::SignedDuration;
 use jiff::Timestamp;
 
@@ -71,4 +73,44 @@ impl WorkbuddyOAuth {
         }
         Ok(())
     }
+
+    /// The access token's own `(issued_at, expires_at)` claims, when it is a
+    /// JWT naming both.
+    ///
+    /// This is timing evidence only; the signature is never checked here.
+    #[must_use]
+    pub(crate) fn access_token_claims(&self) -> Option<(Timestamp, Timestamp)> {
+        let (issued_at, expires_at) = jwt_times(&self.access_token)?;
+        let issued_at = Timestamp::from_second(issued_at).ok()?;
+        let expires_at = Timestamp::from_second(expires_at).ok()?;
+        (expires_at > issued_at).then_some((issued_at, expires_at))
+    }
+}
+
+/// A JWT's `exp` claim, for a rotated refresh token whose response omitted its
+/// new expiry. The signature is not verified: this value only bounds the
+/// refresh attempt's own lifetime.
+pub(crate) fn jwt_expires_at(token: &str) -> Option<Timestamp> {
+    Timestamp::from_second(jwt_number(&jwt_payload(token)?, "exp")?).ok()
+}
+
+fn jwt_times(token: &str) -> Option<(i64, i64)> {
+    let value = jwt_payload(token)?;
+    Some((jwt_number(&value, "iat")?, jwt_number(&value, "exp")?))
+}
+
+fn jwt_payload(token: &str) -> Option<serde_json::Value> {
+    let payload = token
+        .split('.')
+        .nth(1)
+        .filter(|payload| !payload.is_empty())?;
+    let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn jwt_number(value: &serde_json::Value, name: &str) -> Option<i64> {
+    value
+        .get(name)
+        .and_then(serde_json::Value::as_i64)
+        .filter(|value| *value > 0)
 }

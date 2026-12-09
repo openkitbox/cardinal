@@ -30,11 +30,6 @@ use super::endpoint::MAX_BODY;
 use super::endpoint::PROBE_TIMEOUT;
 
 use crate::capabilities::Build;
-use crate::capabilities::WorkbuddyCredential;
-use crate::capabilities::workbuddy::host_allowed;
-use crate::capabilities::workbuddy_headers;
-use crate::protocol::Prepared;
-use crate::protocol::ProtocolId;
 use crate::store;
 use crate::store::ProviderKeyRow;
 use crate::upstream::Dns;
@@ -44,6 +39,7 @@ use crate::upstream::workbuddy_tokens::WorkbuddyTokens;
 use crate::workbuddy::Client as WorkbuddyClient;
 use crate::workbuddy::WorkbuddyOAuth;
 use crate::workbuddy::auth::envelope;
+use crate::workbuddy::meter::MeterRequest;
 
 const MONTH_MINUTES: i64 = 30 * 1440;
 
@@ -77,48 +73,13 @@ pub async fn fetch_workbuddy_quota(
             return None;
         }
     };
-    let mut headers = workbuddy_headers(
-        build,
-        WorkbuddyCredential::Account {
-            access_token: &bundle.access_token,
-            uid: &bundle.uid,
-            domain: bundle.domain.as_deref(),
-        },
-        None,
-    );
-    // The shared header builder fails closed on an untrusted domain by
-    // dropping the auth headers. Without them every meter call would be an
-    // anonymous 401, so stop here instead.
-    if !headers.iter().any(|(name, _)| *name == "authorization") {
+    let Some(meter) = MeterRequest::new(transport, dns, proxy.as_ref(), &bundle, build) else {
         tracing::warn!(
             key_id = key.id,
             "WorkBuddy quota probe: credential domain rejected; no meter call"
         );
         return None;
-    }
-    // The vendor's own client names the enterprise on every request; without
-    // these two headers the meter answers as the personal account and an
-    // enterprise token gets the "uid or enterpriseID is empty" refusal.
-    if let Some(enterprise_id) = bundle
-        .enterprise_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-    {
-        headers.push(("x-enterprise-id", enterprise_id.to_owned()));
-        headers.push(("x-tenant-id", enterprise_id.to_owned()));
-    }
-    let base = build.endpoint().trim_end_matches('/');
-    let host = reqwest::Url::parse(base)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_owned))?;
-    if !host_allowed(build, &host) {
-        tracing::warn!(
-            key_id = key.id,
-            "WorkBuddy quota probe: meter host not allowed for build"
-        );
-        return None;
-    }
+    };
 
     // A key stored before `account_name` existed shows its machine uid on the
     // account card. Backfill the human-readable name once, best-effort: the
@@ -141,15 +102,12 @@ pub async fn fetch_workbuddy_quota(
 
     let now = Timestamp::now();
     let meter = MeterProbe {
-        transport,
-        dns,
-        headers: &headers,
+        meter,
         key_id: key.id,
-        proxy: proxy.as_ref(),
     };
     let summary = meter
         .post(
-            &format!("{base}/billing/meter/get-user-resource-summary"),
+            "/billing/meter/get-user-resource-summary",
             &serde_json::json!({}),
             "resource summary",
         )
@@ -172,7 +130,7 @@ pub async fn fetch_workbuddy_quota(
             .to_string();
         let paid = meter
             .post(
-                &format!("{base}/billing/meter/get-user-resource-paid-packages"),
+                "/billing/meter/get-user-resource-paid-packages",
                 &serde_json::json!({
                     "PageNumber": 1, "PageSize": 200, "Status": [0, 3],
                     "PackageCodes": codes, "NeedRenewInfo": true,
@@ -182,7 +140,7 @@ pub async fn fetch_workbuddy_quota(
             .await?;
         let free = meter
             .post(
-                &format!("{base}/billing/meter/get-user-resource-free-packages"),
+                "/billing/meter/get-user-resource-free-packages",
                 &serde_json::json!({
                     "PageNumber": 1, "PageSize": 200, "Status": [0, 3],
                     "PackageCodes": codes,
@@ -196,7 +154,7 @@ pub async fn fetch_workbuddy_quota(
     } else {
         let usage = meter
             .post(
-                &format!("{base}/billing/meter/get-enterprise-user-usage"),
+                "/billing/meter/get-enterprise-user-usage",
                 &serde_json::json!({}),
                 "enterprise usage",
             )
@@ -278,65 +236,33 @@ async fn backfill_display_name(input: DisplayNameBackfill<'_>) {
     }
 }
 
-/// One probe's shared meter inputs. Bundled so every meter call carries the
-/// account's proxy without pushing the send helper past clippy's argument
-/// ceiling (no lint allow).
+/// One probe's meter sender plus the key id used for fixed, secret-free logs.
 struct MeterProbe<'a> {
-    transport: &'a Transport,
-    dns: Dns,
-    headers: &'a [(&'static str, String)],
+    meter: MeterRequest<'a>,
     key_id: i64,
-    proxy: Option<&'a ProxySpec>,
 }
 
 impl MeterProbe<'_> {
     /// One POST to the billing meter, returning the envelope's `data`.
     ///
-    /// Only the request URL, status and byte count may reach a log line: the
+    /// Only the operation, status and byte count may reach a log line: the
     /// vendor's error bodies can echo account metadata, and the headers carry
     /// the OAuth token.
     async fn post(
         &self,
-        url: &str,
+        path: &str,
         body: &serde_json::Value,
         operation: &'static str,
     ) -> Option<serde_json::Value> {
-        let prepared = Prepared {
-            protocol: ProtocolId::OpenAiChat,
-            url: url.to_owned(),
-            content_type: "application/json",
-            body: bytes::Bytes::from(body.to_string()),
-            stream: false,
-            headers: Vec::new(),
-            cursor: None,
-        };
-        let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
-        let response = match self
-            .transport
-            .send_with_headers_with_proxy(
-                &prepared,
-                self.dns,
-                self.headers,
-                &[],
-                self.proxy,
-                deadline,
-            )
-            .await
-        {
-            Ok(response) => response,
+        let reply = match self.meter.post(path, body, PROBE_TIMEOUT, MAX_BODY).await {
+            Ok(reply) => reply,
             Err(error) => {
-                tracing::warn!(key_id = self.key_id, operation, %error, "WorkBuddy quota probe: meter send failed");
+                tracing::warn!(key_id = self.key_id, operation, %error, "WorkBuddy quota probe: meter call failed");
                 return None;
             }
         };
-        let status = response.status().as_u16();
-        let bytes = match self.transport.read_body(response, MAX_BODY, deadline).await {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                tracing::warn!(key_id = self.key_id, operation, status, %error, "WorkBuddy quota probe: meter response unreadable");
-                return None;
-            }
-        };
+        let status = reply.status;
+        let bytes = reply.body;
         if !(200..300).contains(&status) {
             tracing::warn!(
                 key_id = self.key_id,

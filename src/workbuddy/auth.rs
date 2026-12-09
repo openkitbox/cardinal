@@ -12,7 +12,9 @@ use crate::capabilities::workbuddy::Build;
 use crate::capabilities::workbuddy::validate_base_origin;
 use crate::capabilities::workbuddy::validate_login_url;
 
+use super::meter::MeterRequest;
 use super::oauth::WorkbuddyOAuth;
+use super::oauth::jwt_expires_at;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BODY: usize = 256 << 10;
@@ -277,6 +279,37 @@ impl Client {
         merge_refresh(&data, current, build, domain.as_deref(), Timestamp::now())
     }
 
+    /// Whether the billing meter also answers HTTP 401 for this account.
+    ///
+    /// WorkBuddy's front door sometimes refuses an oversized chat with a
+    /// connection reset or answers a refused sign-in with an empty 550. Only
+    /// this second opinion turns those into an authentication failure; every
+    /// other answer, network failure or shape problem is not a refusal. The
+    /// body is discarded here, and neither token nor vendor text is logged.
+    pub async fn billing_refused(
+        &self,
+        build: Build,
+        current: &WorkbuddyOAuth,
+        proxy: Option<&ProxySpec>,
+    ) -> bool {
+        let Some(meter) = MeterRequest::new(&self.transport, self.dns, proxy, current, build)
+        else {
+            return false;
+        };
+        match meter
+            .post(
+                "/billing/meter/get-user-resource-summary",
+                &serde_json::json!({}),
+                REQUEST_TIMEOUT,
+                MAX_BODY,
+            )
+            .await
+        {
+            Ok(reply) => reply.status == reqwest::StatusCode::UNAUTHORIZED.as_u16(),
+            Err(_) => false,
+        }
+    }
+
     async fn call(
         &self,
         operation: &'static str,
@@ -524,6 +557,7 @@ fn merge_refresh(
     let access_token = text_field(data, "accessToken", "auth/token/refresh")?;
     let refresh_token =
         optional_text(data, "refreshToken").unwrap_or_else(|| current.refresh_token.clone());
+    let rotated_refresh = refresh_token != current.refresh_token;
     let expires_at = epoch_field(data, "expiresAt", "expiresIn", now)
         .map_err(|_| WorkbuddyError::Shape {
             operation: "auth/token/refresh",
@@ -533,7 +567,13 @@ fn merge_refresh(
         .map_err(|_| WorkbuddyError::Shape {
             operation: "auth/token/refresh",
         })?
-        .or(current.refresh_expires_at);
+        .or_else(|| {
+            if rotated_refresh {
+                jwt_expires_at(&refresh_token)
+            } else {
+                current.refresh_expires_at
+            }
+        });
     let domain = optional_text(data, "domain")
         .as_deref()
         .or(current_domain)

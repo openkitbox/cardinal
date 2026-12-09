@@ -6,6 +6,7 @@
 
 pub mod auth;
 pub mod login;
+pub(crate) mod meter;
 pub mod oauth;
 
 pub use auth::{AccountPoll, BuildInfo, Client, LoginStart, TokenPoll, WorkbuddyError};

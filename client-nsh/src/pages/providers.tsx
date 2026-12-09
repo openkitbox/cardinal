@@ -46,10 +46,29 @@ interface LoginState {
   kind: string;
   session: string;
   status: string;
+  /** The HTTPS page that finishes this login, when the vendor's start or
+   *  status answer named one; empty once the login is over. */
+  url: string;
+  /** A terminal state ends the wait: nothing more will arrive for the session. */
+  terminal: boolean;
   candidates: Array<Record<string, unknown>>;
   /** A re-login re-authorizes an existing account instead of creating one. */
   relogin: boolean;
 }
+/** The page a login answer names: `verification_url` when the vendor prefills a
+ *  code, else `login_url`. Anything but an absolute HTTPS URL is refused here,
+ *  so a malformed vendor answer cannot reach the UI as an openable link. */
+const loginUrl = (r: Record<string, unknown>): string =>
+  [r.verification_url, r.login_url].find(
+    (v): v is string => typeof v === "string" && /^https:\/\//i.test(v),
+  ) ?? "";
+/** States after which the login will not change: the form stops polling and
+ *  says why, preferring the gateway's own message when it sent one. */
+const LOGIN_TERMINAL: Record<string, string> = {
+  failed: "登录失败",
+  expired: "登录已过期，请重新发起",
+  cancelled: "登录已取消",
+};
 /** Stored provider rows for one vendor (including its region variants) all
  *  offer the vendor's login flow. This lets the picker hide the redundant
  *  standalone login shortcuts. */
@@ -212,7 +231,8 @@ export function ProvidersPage(props: {
   };
   const close = () => {
     const l = login();
-    if (l?.session)
+    // A finished session has nothing left to cancel and its DELETE answers 404.
+    if (l?.session && !l.terminal)
       void props.gateway.cancelLogin(l.kind, l.session).catch(fail);
     draft.set(null);
     login.set(null);
@@ -313,6 +333,8 @@ export function ProvidersPage(props: {
             [r.user_code, r.verification_url, r.login_url]
               .filter((v) => typeof v === "string")
               .join(" · ") || "等待登录",
+          url: loginUrl(r),
+          terminal: false,
           candidates: [],
           relogin,
         });
@@ -449,14 +471,7 @@ export function ProvidersPage(props: {
       );
       return;
     }
-    startLogin(
-      d,
-      {
-        ...base,
-        ...(d.entrance ? { region: d.entrance } : {}),
-      },
-      false,
-    );
+    startLogin(d, base, false);
   };
   const poll = () => {
     const l = login();
@@ -465,19 +480,31 @@ export function ProvidersPage(props: {
       .loginStatus(l.kind, l.session)
       .then((r) => {
         if (login()?.session !== l.session) return;
-        if (r.key_id) {
+        if (r.key_id || r.state === "succeeded") {
           draft.set(null);
           login.set(null);
           notify(l.relogin ? "已重新登录" : "账号已保存");
           props.reload();
           return;
         }
+        const state = typeof r.state === "string" ? r.state : "";
+        const terminalText = LOGIN_TERMINAL[state];
+        const terminal = terminalText !== undefined;
+        const message = typeof r.message === "string" ? r.message.trim() : "";
+        const waitingStatus = [r.user_code, r.verification_url, r.login_url]
+          .filter((v) => typeof v === "string")
+          .join(" · ");
         login.set({
           ...l,
-          status: r.state === "failed" ? "登录失败" : "等待登录",
-          candidates: Array.isArray(r.candidates)
-            ? (r.candidates as Array<Record<string, unknown>>)
-            : [],
+          status: terminal
+            ? message || terminalText
+            : waitingStatus || l.status || "等待登录",
+          url: terminal ? "" : loginUrl(r) || l.url,
+          terminal,
+          candidates:
+            !terminal && Array.isArray(r.candidates)
+              ? (r.candidates as Array<Record<string, unknown>>)
+              : [],
         });
       })
       .catch(() => error.set("登录失败，请重试"));
@@ -590,6 +617,8 @@ export function ProvidersPage(props: {
       reveal={reveal}
       credentialPreview={preview()}
       loginStatus={login()?.status ?? ""}
+      loginUrl={login()?.url ?? ""}
+      loginTerminal={login()?.terminal ?? false}
       poll={poll}
       error={error()}
       busy={busy()}
