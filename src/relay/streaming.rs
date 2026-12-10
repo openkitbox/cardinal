@@ -1569,6 +1569,14 @@ async fn deliver(
     }
 }
 
+/// Maximum time one frame waits for capacity in the client channel (32 slots).
+/// A downstream that stays connected but stops reading would otherwise park
+/// the pump here forever: no further upstream read, no usage report and no
+/// activity `end`, rendering as an endless "streaming · 0B" row. A timeout is
+/// treated like a client disconnect so the normal settlement path closes the
+/// attempt.
+const CLIENT_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Render one frame into SSE wire bytes. `wire` is a render buffer reused
 /// across frames: each send reserves into it and freezes its bytes out with
 /// `split()`, so the `Bytes` the client channel holds are independent of the
@@ -1588,8 +1596,16 @@ async fn send_frame(
     wire.extend_from_slice(&frame.data);
     wire.extend_from_slice(b"\n\n");
     let len = wire.len();
-    tx.send(Ok(wire.split().freeze()))
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client gone"))?;
-    Ok(len)
+    let ready = Ok(wire.split().freeze());
+    match tokio::time::timeout(CLIENT_SEND_TIMEOUT, tx.send(ready)).await {
+        Ok(Ok(())) => Ok(len),
+        Ok(Err(_)) => Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "client gone",
+        )),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "client send timed out",
+        )),
+    }
 }
