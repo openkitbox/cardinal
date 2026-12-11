@@ -1,13 +1,32 @@
-import { type JSX, View, Text, signal, openUrl, Clipboard } from "nsh";
+import { type JSX, View, Text, signal, effect, openUrl, Clipboard } from "nsh";
 import { Input } from "nsh/base";
 import { Button } from "../ui";
 import { notify } from "../toast";
 import { type AccountGroup, providerTitle } from "./account_cards";
 import type { Provider } from "../api";
+import {
+  CATALOG_VENDORS,
+  hasCodingPlan,
+  hasRegionVariants,
+  loginKindForName,
+  offersDualMode,
+  resolveCatalogTarget,
+  vendorKey,
+} from "./catalog";
+import { parseKiroExport } from "./kiro_import";
 
 export interface AccountDraft {
   id: number | null;
   providerId: number;
+  catalogName: string;
+  credentialMode: "login" | "apiKey";
+  region: string;
+  codingPlan: boolean;
+  zcodeFamily: string;
+  zcodePlan: string;
+  kiroApiRegion: string;
+  kiroCount: number;
+  kiroItems: unknown[];
   label: string;
   apiKey: string;
   concurrency: string;
@@ -85,6 +104,10 @@ const PROVIDER_GROUPS: Record<string, string> = {
   kiro: "kiro",
   "kiro-eu-central-1": "kiro",
   "kiro-us-east-1": "kiro",
+  zcode: "zcode",
+  "zcode-zai-code": "zcode",
+  "zcode-bigmodel-code": "zcode",
+  "zcode-start": "zcode",
   opencode: "opencode",
   "opencode-go": "opencode",
   workbuddy: "workbuddy",
@@ -102,6 +125,14 @@ export function providerChoices(providers: Provider[]): ProviderChoice[] {
       choices.push(choice);
     }
     choice.providers.push(provider);
+  }
+  // Vendors with no stored row yet still appear (GPUI parity): saving finds
+  // or creates the row on demand, so the picker is the full catalog.
+  for (const vendor of CATALOG_VENDORS) {
+    if (index.has(vendor.key)) continue;
+    const choice: ProviderChoice = { key: vendor.key, label: vendor.label, providers: [] };
+    index.set(vendor.key, choice);
+    choices.push(choice);
   }
   return choices;
 }
@@ -213,7 +244,7 @@ export function AccountForm(props: {
   groups: AccountGroup[];
   width?: number;
   change: (patch: Partial<AccountDraft>) => void;
-  select: (id: number, kind?: string) => void;
+  select: (id: number, kind?: string, catalogName?: string) => void;
   selectCustom: () => void;
   cancel: () => void;
   save: () => void;
@@ -222,8 +253,14 @@ export function AccountForm(props: {
   reveal: () => void;
   credentialPreview: string;
   loginStatus: string;
+  /** Short confirmation code (e.g. `VCWZ-SFTC`); empty when the vendor
+   *  named none. Shown as its own copyable chip, not buried in `loginStatus`. */
+  loginCode: string;
   /** HTTPS page a started login named; empty when there is none or it ended. */
   loginUrl: string;
+  /** Deadline (epoch ms) of the login page, from the start answer's
+   *  `expires_in`; null when the vendor named none. Shown as a countdown. */
+  loginExpiresAt: number | null;
   /** The login reached a terminal state, so polling it again is pointless. */
   loginTerminal: boolean;
   poll: () => void;
@@ -231,17 +268,38 @@ export function AccountForm(props: {
   busy: boolean;
 }): JSX.Element {
   const open = signal(false),
-    query = signal("");
+    query = signal(""),
+    now = signal(Date.now());
+  // Tick once a second while a login page is counting down so the remaining
+  // validity stays live without any manual refresh.
+  effect(() => {
+    if (props.loginExpiresAt === null || props.loginTerminal) return;
+    now.set(Date.now());
+    const timer = setInterval(() => now.set(Date.now()), 1000);
+    return () => clearInterval(timer);
+  });
+  const loginCountdown = (): string => {
+    const at = props.loginExpiresAt;
+    if (at === null) return "";
+    const left = Math.max(0, Math.ceil((at - now()) / 1000));
+    if (left === 0) return "已过期";
+    const minutes = Math.floor(left / 60),
+      seconds = left % 60;
+    return minutes > 0
+      ? `${minutes}分${String(seconds).padStart(2, "0")}秒`
+      : `${seconds}秒`;
+  };
   const creation = () => props.draft.id === null;
-  const staticKey = () => props.draft.kind === "static";
+  const staticKey = () =>
+    props.draft.kind === "static" ||
+    (creation() && props.draft.credentialMode === "apiKey");
   const ag = () => props.draft.kind === "antigravity";
   const kiro = () => props.draft.kind === "kiro";
   /** Kinds this client can re-authorize through a login flow. Kiro and
-   *  Antigravity re-authenticate by re-importing a credential instead, and
-   *  ZCode logins need a family/plan this form does not collect. */
+   *  Antigravity re-authenticate by re-importing a credential instead. */
   const canRelogin = () =>
     !creation() &&
-    ["openai", "opencode", "cursor", "workbuddy"].includes(props.draft.kind);
+    ["openai", "opencode", "cursor", "workbuddy", "zcode"].includes(props.draft.kind);
   const choices = () =>
     props.draft.catalog.filter((m) =>
       modelId(m).toLowerCase().includes(query().toLowerCase()),
@@ -286,6 +344,15 @@ export function AccountForm(props: {
       )
       .catch(() => notify("复制失败，请重试", "error"));
   };
+  const copyLoginCode = () => {
+    void Clipboard.writeText(props.loginCode)
+      .then((write) =>
+        write === "failed"
+          ? notify("复制失败，请重试", "error")
+          : notify("验证码已复制"),
+      )
+      .catch(() => notify("复制失败，请重试", "error"));
+  };
   return (
     <Panel
       title={creation() ? "添加账号" : "编辑账号"}
@@ -310,7 +377,7 @@ export function AccountForm(props: {
                   ? "自定义 endpoint"
                   : providerTitle(
                       props.providers.find((p) => p.id === props.draft.providerId)
-                        ?.name ?? "选择 Provider",
+                        ?.name ?? (props.draft.catalogName || "选择 Provider"),
                     )}
                 　⌄
               </Text>
@@ -325,7 +392,14 @@ export function AccountForm(props: {
                     <Chip
                       label={choice().label}
                       onPress={() => {
-                        props.select(choice().providers[0]?.id ?? 0);
+                        props.select(
+                          choice().providers[0]?.id ?? 0,
+                          undefined,
+                          choice().providers[0]?.name ??
+                            CATALOG_VENDORS.find((v) => v.key === choice().key)
+                              ?.catalogName ??
+                            choice().key,
+                        );
                         open.set(false);
                       }}
                     />
@@ -351,6 +425,12 @@ export function AccountForm(props: {
                           props.select(
                             target?.id ?? props.draft.providerId,
                             shortcut().kind,
+                            target?.name ??
+                              CATALOG_VENDORS.find(
+                                (v) =>
+                                  loginKindForName(v.catalogName) ===
+                                  shortcut().kind,
+                              )?.catalogName,
                           );
                           open.set(false);
                         }}
@@ -363,18 +443,112 @@ export function AccountForm(props: {
           </View>
         </Row>
       </If>
-      <If when={creation() && variants().length > 1}>
-        <Row label="入口">
-          <View style={{ flexDirection: "row", gap: 4, flexWrap: "wrap" }}>
-            <Each of={variants()}>
-              {(p) => (
-                <Chip
-                  label={providerTitle(p().name)}
-                  selected={props.draft.providerId === p().id}
-                  onPress={() => props.select(p().id)}
-                />
-              )}
-            </Each>
+      <If
+        when={
+          creation() &&
+          !props.draft.custom &&
+          (hasRegionVariants(props.draft.catalogName || props.draft.kind) ||
+            hasCodingPlan(props.draft.catalogName || props.draft.kind))
+        }
+      >
+        <If when={hasRegionVariants(props.draft.catalogName || props.draft.kind)}>
+          <Row label="区域">
+            <View style={{ flexDirection: "row", gap: 6 }}>
+              <Chip
+                label="国内"
+                selected={props.draft.region !== "international"}
+                onPress={() => props.change({ region: "domestic" })}
+              />
+              <Chip
+                label="国际"
+                selected={props.draft.region === "international"}
+                onPress={() => props.change({ region: "international" })}
+              />
+            </View>
+          </Row>
+        </If>
+        <If when={hasCodingPlan(props.draft.catalogName || props.draft.kind)}>
+          <Row label="Coding Plan">
+            <View style={{ flexDirection: "row", gap: 6 }}>
+              <Chip
+                label="普通"
+                selected={!props.draft.codingPlan}
+                onPress={() => props.change({ codingPlan: false })}
+              />
+              <Chip
+                label="Coding Plan"
+                selected={props.draft.codingPlan}
+                onPress={() => props.change({ codingPlan: true })}
+              />
+            </View>
+          </Row>
+        </If>
+      </If>
+      <If
+        when={
+          creation() &&
+          !props.draft.custom &&
+          vendorKey(props.draft.catalogName || props.draft.kind) === "zcode"
+        }
+      >
+        <Row label="渠道">
+          <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
+            <Chip
+              label="Z.ai"
+              selected={props.draft.zcodeFamily === "zai"}
+              onPress={() => props.change({ zcodeFamily: "zai" })}
+            />
+            <Chip
+              label="BigModel"
+              selected={props.draft.zcodeFamily === "bigmodel"}
+              onPress={() => props.change({ zcodeFamily: "bigmodel" })}
+            />
+            <Chip
+              label="中国区"
+              selected={props.draft.zcodeFamily === "zai_cn"}
+              onPress={() => props.change({ zcodeFamily: "zai_cn" })}
+            />
+          </View>
+        </Row>
+        <Row label="套餐">
+          <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
+            <Chip
+              label="个人"
+              selected={props.draft.zcodePlan === "individual"}
+              onPress={() => props.change({ zcodePlan: "individual" })}
+            />
+            <Chip
+              label="团队"
+              selected={props.draft.zcodePlan === "team"}
+              onPress={() => props.change({ zcodePlan: "team" })}
+            />
+            <Chip
+              label="Start"
+              selected={props.draft.zcodePlan === "start"}
+              onPress={() => props.change({ zcodePlan: "start" })}
+            />
+          </View>
+        </Row>
+      </If>
+      <If
+        when={
+          creation() &&
+          !props.draft.custom &&
+          offersDualMode(props.draft.catalogName || props.draft.kind)
+        }
+      >
+        <Row label="凭据方式">
+          <View style={{ flexDirection: "row", gap: 6 }}>
+            <Chip
+              label="账号登录"
+              selected={props.draft.credentialMode === "login"}
+              onPress={() => props.change({ credentialMode: "login" })}
+            />
+            <Chip
+              label="API Key"
+              selected={props.draft.credentialMode === "apiKey"}
+              onPress={() => props.change({ credentialMode: "apiKey" })}
+            />
           </View>
         </Row>
       </If>
@@ -467,7 +641,7 @@ export function AccountForm(props: {
           onChange={(label) => props.change({ label })}
         />
       </Row>
-      <If when={creation() && ag()}>
+      <If when={ag()}>
         <Row label="客户端">
           <View style={{ flexDirection: "row", gap: 6 }}>
             <Chip
@@ -522,7 +696,7 @@ export function AccountForm(props: {
           />
         </If>
       </If>
-      <If when={creation() && (ag() || kiro())}>
+      <If when={(creation() && (ag() || kiro())) || (!creation() && ag())}>
         <View style={{ flexDirection: "row", gap: 4, flexWrap: "wrap" }}>
           <Each of={props.groups}>
             {(g) => (
@@ -546,6 +720,18 @@ export function AccountForm(props: {
         <Text class="text-xs text-muted-foreground">
           仅保存到服务端，界面不会显示 access token、project 或代理内容
         </Text>
+        <If when={creation() && kiro() && props.draft.credential.trim() !== ""}>
+          <Text class="text-[11px] text-muted-foreground">
+            {(() => {
+              try {
+                const parsed = parseKiroExport(props.draft.credential);
+                return `已解析：${parsed.count} 个账号 · 区域 ${parsed.apiRegion} · 行名 kiro-${parsed.apiRegion}`;
+              } catch (e) {
+                return e instanceof Error ? e.message : "JSON 无效";
+              }
+            })()}
+          </Text>
+        </If>
       </If>
       <Row label={creation() ? "代理" : "新代理"}>
         <Entry
@@ -555,7 +741,7 @@ export function AccountForm(props: {
           onChange={(proxy) => props.change({ proxy, proxyClear: false })}
         />
       </Row>
-      <If when={!creation() || (!ag() && !kiro() && props.groups.length > 0)}>
+      <If when={!creation() ? !ag() : !ag() && !kiro() && props.groups.length > 0}>
         <Row label="分组">
           <Text class="text-xs text-muted-foreground">
             不选 = 不属于任何分组
@@ -625,14 +811,74 @@ export function AccountForm(props: {
         </If>
       </If>
       <If when={props.loginStatus !== ""}>
-        <Text class="text-xs text-muted-foreground">{props.loginStatus}</Text>
-        <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
-          <If when={props.loginUrl !== ""}>
-            <Button label="打开登录页" variant="quiet" onPress={openLoginPage} />
-            <Button label="复制链接" variant="quiet" onPress={copyLoginLink} />
-          </If>
+        <View style={{ flexDirection: "column", gap: 6 }}>
+          <View
+            testID="login-row"
+            style={{
+              flexDirection: "row",
+              gap: 8,
+              alignItems: "center",
+              flexWrap: "wrap",
+            }}
+          >
+            <If when={props.loginCode !== "" && !props.loginTerminal}>
+              <View
+                onPress={copyLoginCode}
+                testID="login-code"
+                accessibilityLabel="复制验证码"
+                class="bg-secondary border border-border"
+                style={{
+                  height: 26,
+                  paddingHorizontal: 8,
+                  borderRadius: 6,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  flexShrink: 0,
+                }}
+              >
+                <Text
+                  class="text-xs font-medium text-foreground"
+                  style={{ fontFamily: "Menlo", numberOfLines: 1 }}
+                >
+                  {props.loginCode}
+                </Text>
+              </View>
+            </If>
+            <If when={props.loginCode === "" || props.loginTerminal}>
+              <Text class="text-xs text-muted-foreground">{props.loginStatus}</Text>
+            </If>
+            <If when={props.loginUrl !== ""}>
+              <View
+                onPress={openLoginPage}
+                testID="login-url"
+                style={{
+                  flexShrink: 1,
+                  minWidth: 0,
+                  height: 26,
+                  justifyContent: "center",
+                  paddingHorizontal: 4,
+                  borderRadius: 4,
+                }}
+              >
+                <Text
+                  class="text-xs text-primary underline"
+                  style={{ numberOfLines: 1 }}
+                >
+                  {props.loginUrl}
+                </Text>
+              </View>
+              <Button label="复制链接" variant="quiet" onPress={copyLoginLink} />
+            </If>
+            <If when={props.loginExpiresAt !== null && !props.loginTerminal}>
+              <Text class="text-xs text-muted-foreground" style={{ numberOfLines: 1 }}>
+                {`有效期剩余 ${loginCountdown()}`}
+              </Text>
+            </If>
+          </View>
           <If when={!props.loginTerminal}>
-            <Button label="查询状态" variant="quiet" onPress={props.poll} />
+            <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
+              <Button label="查询状态" variant="quiet" onPress={props.poll} />
+            </View>
           </If>
         </View>
       </If>
@@ -653,7 +899,9 @@ export function AccountForm(props: {
                   : staticKey()
                     ? "保存"
                     : "发起"
-                : "保存"
+                : !creation() && ag()
+                  ? "重新导入"
+                  : "保存"
           }
           onPress={props.save}
           disabled={props.busy}
