@@ -39,7 +39,7 @@ function Line(props:{label:string;children?:JSX.Element}):JSX.Element {
 function EditInput(props:{value:string;onChange:(v:string)=>void;placeholder?:string;width?:number}):JSX.Element {
   return <Input class="rounded-(--radius) border border-border bg-input text-foreground" style={{height:30,paddingHorizontal:8,fontSize:13,...(props.width?{width:props.width}:{flex:1,minWidth:0})}} placeholder={props.placeholder} value={props.value} onChange={e=>props.onChange(e.value)} />;
 }
-const presets = [["128000","128k"],["200000","200k"],["262144","256k"],["600000","600k"],["1048576","1M"]] as const;
+const presets = [["128000","128k"],["200000","200k"],["262144","256k"],["320000","320k"],["480000","480k"],["600000","600k"],["1048576","1M"]] as const;
 const strategies = [["ordered","顺序"],["smart","智能"],["rotate","交替"],["weighted","加权"]] as const;
 export function RoutesPage(props:{gateway:Gateway;bootstrap:()=>Bootstrap|undefined;reload:()=>Promise<void>}):JSX.Element {
   const draft=signal<RouteDraft|null>(null), error=signal(""), busy=signal(false), manage=signal(false);
