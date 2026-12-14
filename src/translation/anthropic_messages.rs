@@ -107,8 +107,10 @@ pub fn to_ir(body: &Value, ceiling: u64) -> Result<(IrRequest, Vec<&'static str>
                         .get("thinking")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
-                    // A signed block's signature is auth material the upstream
-                    // needs on the next turn; no translated target can carry it.
+                    // A signed block's signature is auth material the issuing
+                    // Anthropic upstream needs on the next turn; no translated
+                    // target can carry it. Record the drop as advisory — the
+                    // thinking text still travels in the IR.
                     if block
                         .get("signature")
                         .and_then(Value::as_str)

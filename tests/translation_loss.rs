@@ -1,7 +1,9 @@
 //! Loss-label baseline for the request-conversion hops the critical-loss gate
 //! guards. A benign Chat → Responses replay and benign Messages → Chat /
 //! Messages → Responses replays must report only warnings; signed/redacted
-//! thinking and dropped tool-result error flags report critical labels.
+//! thinking and dropped tool-result error flags are reported as loss labels
+//! (thinking signatures are advisory because the thinking text still
+//! translates; opaque thinking and a lost error flag gate the candidate).
 
 use bytes::Bytes;
 use cardinal::protocol::sse::RawFrame;
@@ -82,7 +84,7 @@ fn native_messages_kernel_keeps_signed_thinking_untouched() {
 }
 
 #[test]
-fn messages_translation_reports_critical_loss_labels() {
+fn messages_translation_reports_loss_labels() {
     let signed = json!({
         "model": "claude-sonnet-4-5",
         "max_tokens": 1024,
@@ -131,6 +133,18 @@ fn messages_translation_reports_critical_loss_labels() {
             "a dropped error flag must be reported on {target:?}"
         );
     }
+    let (ir, _) = (for_protocol(ProtocolId::AnthropicMessages)
+        .expect("messages dialect")
+        .to_ir)(&signed, u64::MAX)
+    .expect("signed Messages body parses");
+    let (chat, _) = (for_protocol(ProtocolId::OpenAiChat)
+        .expect("chat dialect")
+        .from_ir)(&ir, "gpt-5.4")
+    .expect("signed thinking translates to chat");
+    assert_eq!(
+        chat["messages"][1]["reasoning_content"], "draft",
+        "dropping the signature must keep the thinking text for a chat failover"
+    );
 }
 
 #[test]
