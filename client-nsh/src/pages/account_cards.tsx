@@ -46,13 +46,12 @@ function activeRest(rests: readonly RestRow[], keyId: number, now: number): numb
   }
   return latest;
 }
-export function accounts(data?: Bootstrap): AccountView[] {
+export function accounts(data?: Bootstrap, now = Date.now()): AccountView[] {
   const groups = accountGroups(data);
   const snapshots = data?.quota_snapshots ?? [];
   const quotaHistory = data?.quota_history ?? [];
   const balanceHistory = data?.balance_history ?? [];
   const rests = data?.rests ?? [];
-  const now = Date.now();
   return [...(data?.keys ?? [])]
     .sort((a, b) => a.position - b.position || a.id - b.id)
     .map((key) => {

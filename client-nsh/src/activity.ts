@@ -284,7 +284,7 @@ export const activityPersistedRevision = (): number => persistedRevision();
 export const activityResyncRevision = (): number => resyncRevision();
 
 /** App owns the connection; pages only read the shared feed. */
-export function connectActivity(gateway: Gateway, onBootstrap?: (data: Bootstrap) => void, onResync?: () => void, onQuotaRefreshed?: () => void): () => void {
+export function connectActivity(gateway: Gateway, onBootstrap?: (data: Bootstrap) => void, onResync?: () => void, onQuotaRefreshed?: () => void, onRestsChanged?: () => void): () => void {
   rows.set([]);
   clearSlots();
   let received = false;
@@ -304,6 +304,7 @@ export function connectActivity(gateway: Gateway, onBootstrap?: (data: Bootstrap
       updateSlot(event.key_id, event.inflight);
     }
     if (event.t === "quota_refreshed") onQuotaRefreshed?.();
+    if (event.t === "rests_changed") onRestsChanged?.();
     if (event.t === "persisted" || event.t === "persisted_batch") persistedRevision.update(n => n + 1);
     if (event.t === "resync" || (received && event.t === "bootstrap")) resyncRevision.update(n => n + 1);
     if (event.t === "bootstrap" && Array.isArray(event.providers) && Array.isArray(event.keys) && Array.isArray(event.routes) && Array.isArray(event.gateway_keys)) {

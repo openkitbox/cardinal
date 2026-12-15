@@ -71,6 +71,10 @@ pub enum ActivityEvent {
     /// A quota probe round completed (the GUI refreshes its quota cards).
     /// Carries no payload: the reload is a full re-read from the snapshot table.
     QuotaRefreshed,
+    /// The active key cooldown set changed (a key was rested after a failure
+    /// or an operator cleared one). Carries no payload: the GUI re-reads the
+    /// bootstrap document for the authoritative rests.
+    RestsChanged,
     /// The admin bootstrap document: every parameterless read the status pages
     /// render from ([`crate::admin::Bootstrap`]), assembled when a
     /// subscriber connects. Sent as the FIRST frame of a subscription, so

@@ -163,6 +163,9 @@ pub struct DispatchDeps<'a> {
     /// the same reason as `failover`: the streaming settlement task outlives
     /// this call, and that task is what frees the user's slot.
     pub exposure: &'a std::sync::Arc<crate::exposure::Exposure>,
+    /// Process-wide admin bootstrap snapshot: resting a key makes its cached
+    /// document stale so a GUI reload reflects the cooldown immediately.
+    pub admin_snapshot: &'a crate::admin_ops::AdminSnapshot,
     /// Per-key Kiro OIDC token manager (lazy refresh, single-flight, write-back).
     pub kiro_tokens: &'a KiroTokens,
     /// Simulated Kiro prompt cache: remembered prompt prefixes per account and

@@ -437,7 +437,7 @@ async fn create_provider(request: &mut Request, depot: &mut Depot, response: &mu
     match store::insert_provider(pool, &body.spec.input()).await {
         Ok(id) => {
             let _ = admin(depot).refresh_route_cache().await;
-            state(depot).admin_snapshot.invalidate().await;
+            state(depot).admin_snapshot.invalidate();
             response.status_code(StatusCode::CREATED);
             json_response(response, &json!({"id": id}));
         }
@@ -465,7 +465,7 @@ async fn find_or_create_kiro_provider(
             if let Err(error) = admin(depot).refresh_route_cache().await {
                 tracing::warn!(%error, "route cache refresh after Kiro provider find-or-create failed");
             }
-            state(depot).admin_snapshot.invalidate().await;
+            state(depot).admin_snapshot.invalidate();
             response.status_code(if created {
                 StatusCode::CREATED
             } else {
@@ -511,7 +511,7 @@ async fn update_provider(request: &mut Request, depot: &mut Depot, response: &mu
     match store::update_provider(pool, id, &body.spec.input()).await {
         Ok(true) => {
             let _ = admin(depot).refresh_route_cache().await;
-            state(depot).admin_snapshot.invalidate().await;
+            state(depot).admin_snapshot.invalidate();
             json_response(response, &json!({"ok": true}))
         }
         Ok(false) => not_found(response, "provider"),
@@ -531,7 +531,7 @@ async fn delete_provider(request: &mut Request, depot: &mut Depot, response: &mu
         Ok(store::ProviderDeleteOutcome::Deleted { kiro_key_ids }) => {
             state(depot).kiro_tokens.remove_provider(&kiro_key_ids);
             let _ = admin(depot).refresh_route_cache().await;
-            state(depot).admin_snapshot.invalidate().await;
+            state(depot).admin_snapshot.invalidate();
             json_response(response, &json!({"ok": true}))
         }
         Ok(store::ProviderDeleteOutcome::Missing) => not_found(response, "provider"),
@@ -554,7 +554,7 @@ async fn delete_provider_if_empty(
     match store::delete_provider_if_empty(pool, id).await {
         Ok(store::EmptyProviderDeleteOutcome::Deleted) => {
             let _ = admin(depot).refresh_route_cache().await;
-            state(depot).admin_snapshot.invalidate().await;
+            state(depot).admin_snapshot.invalidate();
             json_response(response, &json!({"ok": true}))
         }
         Ok(store::EmptyProviderDeleteOutcome::HasKeys) => {
@@ -646,7 +646,7 @@ async fn put_route(request: &mut Request, depot: &mut Depot, response: &mut Resp
     match store::put_route(pool, spec).await {
         Ok(()) => {
             let _ = admin(depot).refresh_route_cache().await;
-            state(depot).admin_snapshot.invalidate().await;
+            state(depot).admin_snapshot.invalidate();
             json_response(response, &json!({"ok": true}))
         }
         Err(error) => bad_request(response, error),
@@ -1000,7 +1000,7 @@ async fn create_gateway_key(request: &mut Request, depot: &mut Depot, response: 
     };
     match store::create_gateway_key(pool, user_id, label, terms, created_by).await {
         Ok(key) => {
-            state(depot).admin_snapshot.invalidate().await;
+            state(depot).admin_snapshot.invalidate();
             json_response(response, &json!({ "key": key }))
         }
         Err(error) if store::is_label_taken(&error) => {
@@ -1057,7 +1057,7 @@ async fn patch_gateway_key(request: &mut Request, depot: &mut Depot, response: &
     };
     match store::update_gateway_key(pool, id, None, patch).await {
         Ok(true) => {
-            state(depot).admin_snapshot.invalidate().await;
+            state(depot).admin_snapshot.invalidate();
             json_response(response, &json!({ "ok": true }))
         }
         Ok(false) => {
@@ -1580,7 +1580,7 @@ async fn create_user(request: &mut Request, depot: &mut Depot, response: &mut Re
     };
     match store::create_user(pool, user).await {
         Ok(id) => {
-            state(depot).admin_snapshot.invalidate().await;
+            state(depot).admin_snapshot.invalidate();
             respond_user(pool, id, response).await
         }
         Err(error) if store::is_conflict(&error) => {
@@ -1634,7 +1634,7 @@ async fn patch_user(request: &mut Request, depot: &mut Depot, response: &mut Res
     };
     match store::patch_user(pool, id, patch).await {
         Ok(true) => {
-            state(depot).admin_snapshot.invalidate().await;
+            state(depot).admin_snapshot.invalidate();
             respond_user(pool, id, response).await
         }
         Ok(false) => json_error(response, StatusCode::NOT_FOUND, "user not found"),
@@ -1675,7 +1675,7 @@ async fn create_user_group(request: &mut Request, depot: &mut Depot, response: &
     }
     match store::create_group(pool, name, rate_bp, body.route_aliases.as_deref()).await {
         Ok(id) => {
-            state(depot).admin_snapshot.invalidate().await;
+            state(depot).admin_snapshot.invalidate();
             respond_group(pool, id, response).await
         }
         Err(error) if store::is_conflict(&error) => {
@@ -1713,7 +1713,7 @@ async fn patch_user_group(request: &mut Request, depot: &mut Depot, response: &m
     };
     match store::patch_group(pool, id, patch).await {
         Ok(true) => {
-            state(depot).admin_snapshot.invalidate().await;
+            state(depot).admin_snapshot.invalidate();
             respond_group(pool, id, response).await
         }
         Ok(false) => json_error(response, StatusCode::NOT_FOUND, "group not found"),
@@ -1757,7 +1757,7 @@ async fn credit_user(
         .unwrap_or("admin");
     match store::credit(pool, id, kind, amount, note, operator).await {
         Ok(Some(entry)) => {
-            state(depot).admin_snapshot.invalidate().await;
+            state(depot).admin_snapshot.invalidate();
             let balance = entry.balance_after_microus;
             json_response(
                 response,
@@ -3573,7 +3573,7 @@ async fn create_key_group(request: &mut Request, depot: &mut Depot, response: &m
     };
     match store::create_key_group(state_pool(depot), &body.name).await {
         Ok(id) => {
-            state(depot).admin_snapshot.invalidate().await;
+            state(depot).admin_snapshot.invalidate();
             json_response(response, &json!({"id": id}))
         }
         Err(error) => key_group_error(response, error),
@@ -3595,7 +3595,7 @@ async fn rename_key_group(request: &mut Request, depot: &mut Depot, response: &m
     };
     match store::rename_key_group(state_pool(depot), id, &body.name).await {
         Ok(true) => {
-            state(depot).admin_snapshot.invalidate().await;
+            state(depot).admin_snapshot.invalidate();
             json_response(response, &json!({"ok": true}))
         }
         Ok(false) => not_found(response, "key group"),
@@ -3614,7 +3614,7 @@ async fn delete_key_group(request: &mut Request, depot: &mut Depot, response: &m
     };
     match store::delete_key_group(state_pool(depot), id).await {
         Ok(true) => {
-            state(depot).admin_snapshot.invalidate().await;
+            state(depot).admin_snapshot.invalidate();
             json_response(response, &json!({"ok": true}))
         }
         Ok(false) => not_found(response, "key group"),

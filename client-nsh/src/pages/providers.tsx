@@ -215,7 +215,21 @@ export function ProvidersPage(props: {
     busy = signal(false);
   const providers = () => props.bootstrap()?.providers ?? [];
   const groups = () => accountGroups(props.bootstrap());
-  const rows = computed(() => accounts(props.bootstrap()));
+  const clock = signal(Date.now());
+  const rows = computed(() => accounts(props.bootstrap(), clock()));
+  // Cooldowns expire without a server push; arm the next rest deadline so the
+  // card tag drops as soon as the cooldown actually ends.
+  effect(() => {
+    const now = clock();
+    let next = Infinity;
+    for (const rest of props.bootstrap()?.rests ?? []) {
+      const until = Date.parse(rest.rest_until);
+      if (Number.isFinite(until) && until > now && until < next) next = until;
+    }
+    if (!Number.isFinite(next)) return;
+    const timer = setTimeout(() => clock.set(Date.now()), Math.min(2_147_483_647, Math.max(1, next - now)));
+    return () => clearTimeout(timer);
+  });
   const filterSections = computed(() => {
     const accounts = rows();
     const option = (id: AccountFilter, label: string): FilterOption => ({

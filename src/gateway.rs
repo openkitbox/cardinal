@@ -378,7 +378,7 @@ async fn quota_prober(prober: QuotaProber) {
             if !rows.is_empty() {
                 // The round persisted fresh snapshots, so the cached GUI
                 // bootstrap document must be assembled again.
-                admin_snapshot.invalidate().await;
+                admin_snapshot.invalidate();
                 activity.quota_refreshed();
             }
             // Expired cooldown rows have no reader once `rest_until` passes;
@@ -387,6 +387,8 @@ async fn quota_prober(prober: QuotaProber) {
                 Ok(0) => {}
                 Ok(deleted) => {
                     tracing::debug!(deleted, "gateway key rests: expired rows pruned");
+                    admin_snapshot.invalidate();
+                    activity.rests_changed();
                 }
                 Err(error) => {
                     tracing::warn!(error = %format!("{error:#}"), "gateway key rest prune failed");

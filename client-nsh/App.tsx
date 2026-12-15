@@ -48,8 +48,8 @@ let started = false;
 let generation = 0;
 let manualRefresh: number | undefined;
 let refreshInFlight: number | undefined;
-let quotaPending = false;
-let quotaQueued = false;
+let pushPending = false;
+let pushQueued = false;
 
 async function start(): Promise<void> {
   await restoreAppearance();
@@ -66,23 +66,23 @@ async function start(): Promise<void> {
 // Refresh via the same management snapshot as manual reload. Frames from the
 // same SSE chunk merge before the read; a notification during a read leaves
 // one pending refresh, so a newer probe cannot be lost to an older response.
-function queueQuotaRefresh(gateway: Gateway): void {
-  quotaPending = true;
-  if (quotaQueued || refreshInFlight === generation) return;
-  quotaQueued = true;
+function queuePushRefresh(gateway: Gateway): void {
+  pushPending = true;
+  if (pushQueued || refreshInFlight === generation) return;
+  pushQueued = true;
   void Promise.resolve().then(() => {
     if (gateway !== gatewaySignal()) return;
-    quotaQueued = false;
-    if (quotaPending && refreshInFlight !== generation) void reload("quota");
+    pushQueued = false;
+    if (pushPending && refreshInFlight !== generation) void reload("push");
   });
 }
 
-async function reload(source: "manual" | "fallback" | "quota" | "reset" = "manual"): Promise<Bootstrap | undefined> {
+async function reload(source: "manual" | "fallback" | "push" | "reset" = "manual"): Promise<Bootstrap | undefined> {
   if (source === "fallback" && manualRefresh === generation) return;
   const gateway = gatewaySignal();
   const mine = ++generation;
   refreshInFlight = mine;
-  quotaPending = false;
+  pushPending = false;
   if (source === "manual" || source === "reset") manualRefresh = mine;
   if (bootstrap() === undefined) loading.set(true);
   error.set("");
@@ -100,7 +100,7 @@ async function reload(source: "manual" | "fallback" | "quota" | "reset" = "manua
     if (manualRefresh === mine) manualRefresh = undefined;
     if (refreshInFlight === mine) refreshInFlight = undefined;
     if (mine === generation) loading.set(false);
-    if (mine === generation && quotaPending) queueQuotaRefresh(gateway);
+    if (mine === generation && pushPending) queuePushRefresh(gateway);
   }
 }
 
@@ -201,8 +201,8 @@ function App(): JSX.Element {
     const gateway = gatewaySignal();
     resetActions.set(new CodexResetActions(gateway, () => reloadFor(gateway)));
     ++generation;
-    quotaPending = false;
-    quotaQueued = false;
+    pushPending = false;
+    pushQueued = false;
     bootstrap.set(undefined);
     loading.set(true);
     error.set("");
@@ -216,9 +216,10 @@ function App(): JSX.Element {
       bootstrap.set(data);
       loading.set(false);
       error.set("");
-      if (quotaPending) queueQuotaRefresh(gateway);
+      if (pushPending) queuePushRefresh(gateway);
     }, () => { if (gateway === gatewaySignal()) void reload("fallback"); },
-    () => { if (gateway === gatewaySignal()) queueQuotaRefresh(gateway); });
+    () => { if (gateway === gatewaySignal()) queuePushRefresh(gateway); },
+    () => { if (gateway === gatewaySignal()) queuePushRefresh(gateway); });
   });
   if (!started) {
     started = true;

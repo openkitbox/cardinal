@@ -20,6 +20,8 @@ pub use cardinal_api::admin::{
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use jiff::SignedDuration;
 use jiff::Timestamp;
@@ -74,11 +76,16 @@ pub struct AdminSnapshot {
 struct AdminSnapshotInner {
     current: tokio::sync::RwLock<Option<CachedBootstrap>>,
     rebuild: tokio::sync::Mutex<()>,
+    /// Bumped by every invalidation. A cached document is usable only while
+    /// its generation matches, and a rebuild started before an invalidation
+    /// must not republish its stale result.
+    generation: AtomicU64,
 }
 
 struct CachedBootstrap {
     document: Arc<Bootstrap>,
     built_at: tokio::time::Instant,
+    generation: u64,
 }
 
 impl AdminSnapshot {
@@ -89,6 +96,9 @@ impl AdminSnapshot {
     async fn cached(&self, max_age: Option<std::time::Duration>) -> Option<Arc<Bootstrap>> {
         let guard = self.inner.current.read().await;
         let cached = guard.as_ref()?;
+        if cached.generation != self.inner.generation.load(Ordering::Acquire) {
+            return None;
+        }
         if max_age.is_some_and(|max_age| cached.built_at.elapsed() >= max_age) {
             return None;
         }
@@ -130,20 +140,25 @@ impl AdminSnapshot {
         if let Some(document) = self.cached(max_age).await {
             return Ok(document);
         }
+        let generation = self.inner.generation.load(Ordering::Acquire);
         let document = Arc::new(load().await?);
-        *self.inner.current.write().await = Some(CachedBootstrap {
-            document: Arc::clone(&document),
-            built_at: tokio::time::Instant::now(),
-        });
+        // An invalidation landed while the document was loading. Do not
+        // publish that pre-invalidation result; the next read rebuilds.
+        if self.inner.generation.load(Ordering::Acquire) == generation {
+            *self.inner.current.write().await = Some(CachedBootstrap {
+                document: Arc::clone(&document),
+                built_at: tokio::time::Instant::now(),
+                generation,
+            });
+        }
         Ok(document)
     }
 
-    /// Drop the derived document after a successful mutation. Taking the
-    /// rebuild turn prevents an in-flight read from republishing pre-write
-    /// data after this invalidation.
-    pub async fn invalidate(&self) {
-        let _rebuild = self.inner.rebuild.lock().await;
-        *self.inner.current.write().await = None;
+    /// Drop the derived document after a successful mutation. The generation
+    /// bump is synchronous so the request path never waits for an in-flight
+    /// rebuild, and a rebuild that started earlier cannot republish stale data.
+    pub fn invalidate(&self) {
+        self.inner.generation.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -665,7 +680,7 @@ impl Admin {
     /// connect or manual refresh rebuilds it from PostgreSQL instead of serving
     /// the pre-write document.
     pub(crate) async fn refresh_route_cache(&self) -> anyhow::Result<()> {
-        self.invalidate_snapshot().await;
+        self.invalidate_snapshot();
         let Some(dispatcher) = &self.dispatcher else {
             self.route_cache.refresh(&self.pool).await?;
             return Ok(());
@@ -743,10 +758,11 @@ impl Admin {
         })
     }
 
-    /// Mark the shared bootstrap document stale after a configuration write or
-    /// a completed quota probe; the next connection rebuilds it from PostgreSQL.
-    pub async fn invalidate_snapshot(&self) {
-        self.snapshot.invalidate().await;
+    /// Mark the shared bootstrap document stale after a configuration write,
+    /// cooldown change, or completed quota probe; the next connection rebuilds
+    /// it from PostgreSQL.
+    pub fn invalidate_snapshot(&self) {
+        self.snapshot.invalidate();
     }
 
     /// Build the initial process snapshot after all gateway state is wired.
@@ -877,7 +893,7 @@ impl Admin {
         if !rows.is_empty() {
             // The probe persisted fresh quota snapshots, history and balances:
             // the cached bootstrap document predates them.
-            self.invalidate_snapshot().await;
+            self.invalidate_snapshot();
             self.activity.quota_refreshed();
         }
         rows
@@ -937,7 +953,7 @@ impl Admin {
             tracing::debug!(key_id, "single-key quota probe: no reading");
             self.smart_cache.refresh_one(key_id, started_at, None);
         }
-        self.invalidate_snapshot().await;
+        self.invalidate_snapshot();
         self.activity.quota_refreshed();
         Ok(quota.map(|quota| KeyQuotaRow {
             key_id,
@@ -1956,7 +1972,7 @@ impl Admin {
     pub async fn delete_key(&self, provider_id: i64, key_id: i64) -> anyhow::Result<()> {
         let deleted = delete_key(&self.pool, provider_id, key_id).await?;
         anyhow::ensure!(deleted.is_some(), "no such key {key_id}");
-        self.invalidate_snapshot().await;
+        self.invalidate_snapshot();
         Ok(())
     }
 
@@ -1964,7 +1980,8 @@ impl Admin {
     pub async fn clear_rest(&self, key_id: i64) -> anyhow::Result<()> {
         self.failover.failures().clear(key_id);
         self.rest_cache.clear_key(key_id).await?;
-        self.invalidate_snapshot().await;
+        self.invalidate_snapshot();
+        self.activity.rests_changed();
         Ok(())
     }
 
@@ -1976,7 +1993,8 @@ impl Admin {
             self.failover.failures().clear(key.id);
         }
         self.rest_cache.clear_provider(provider_id).await?;
-        self.invalidate_snapshot().await;
+        self.invalidate_snapshot();
+        self.activity.rests_changed();
         Ok(())
     }
 

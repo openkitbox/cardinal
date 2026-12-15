@@ -287,6 +287,7 @@ async fn relay_dispatch(
         dispatcher: &state.dispatcher,
         failover: &state.failover,
         exposure: &state.exposure,
+        admin_snapshot: &state.admin_snapshot,
         kiro_tokens: state.kiro_tokens.as_ref(),
         prompt_cache: &state.prompt_cache,
         opencode_tokens: state.opencode_tokens.as_ref(),

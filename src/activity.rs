@@ -251,6 +251,12 @@ impl ActivitySink {
         self.publish(ActivityEvent::QuotaRefreshed);
     }
 
+    /// A key's cooldown changed: connected GUIs re-read the bootstrap document
+    /// so account cards reflect rests while they are still active.
+    pub fn rests_changed(&self) {
+        self.publish(ActivityEvent::RestsChanged);
+    }
+
     /// Fire-and-forget: the broadcast `send` only fails when no subscriber
     /// exists (nobody listening = the event was decorative anyway — the GUI's
     /// slow poll self-heals any gap). A slow subscriber lags on its own ring

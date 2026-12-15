@@ -286,6 +286,7 @@ pub async fn dispatch_at(
         dispatcher,
         failover,
         exposure,
+        admin_snapshot,
         kiro_tokens,
         prompt_cache,
         opencode_tokens,
@@ -1771,6 +1772,10 @@ pub async fn dispatch_at(
                     let persist_result = rest_cache
                         .insert(key_id, rest_model, until, error.code())
                         .await;
+                    if persist_result.is_ok() {
+                        admin_snapshot.invalidate();
+                        activity.rests_changed();
+                    }
                     drop(rest_gate);
                     if is_429 && let Some(secs) = rest_retry_after_hint(until, now) {
                         retry_after_hint = Some(secs);
