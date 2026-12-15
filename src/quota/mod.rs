@@ -6,10 +6,11 @@
 //! region suffix ("-intl") only changes the base_url host, never the quota
 //! knowledge. "glm" (either variant) exposes plan quota windows, "deepseek"
 //! and the kimi platform expose a prepaid balance, kimi Code exposes its
-//! weekly quota plus short-rate windows, opencode Go its rolling/weekly/
-//! monthly plan usage and subscription validity for OAuth accounts (Zen is
-//! pay-as-you-go — no source), a Cursor account its plan's included usage and
-//! on-demand spend (by protocol, like Kiro),
+//! weekly quota plus short-rate windows, opencode Go its exact console plan
+//! meters and subscription validity for OAuth accounts (console status is
+//! primary, `/zen/go/v1/usage` the static-key and status-failure fallback;
+//! Zen is pay-as-you-go — no source), a Cursor account its plan's included
+//! usage and on-demand spend (by protocol, like Kiro),
 //! an openai-codex (ChatGPT subscription) account its 5-hour and weekly usage
 //! windows from `wham/usage`; WorkBuddy's account credits come from its own
 //! billing meter through the dedicated [`fetch_workbuddy_quota`] path (the
@@ -64,6 +65,7 @@ pub use openai_codex::consume_openai_codex_reset;
 pub use openai_codex::fetch_openai_codex_quota;
 pub use openai_codex::fetch_openai_codex_resets;
 pub use openai_codex::validate_codex_reset_credit;
-pub(crate) use opencode::fetch_opencode_go_active_until;
+pub(crate) use opencode::OpencodeStatusKind;
+pub(crate) use opencode::fetch_opencode_go_status;
 pub use workbuddy::fetch_workbuddy_quota;
 pub use zcode::fetch_zcode_quota;

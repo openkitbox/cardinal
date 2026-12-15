@@ -154,6 +154,12 @@ pub struct RouteEntry {
     /// JSON stays untouched.
     #[serde(default, skip_serializing_if = "is_not_paused")]
     pub paused: bool,
+    /// Fallback entry: only dispatched after every non-fallback entry on the
+    /// route is unavailable (resting, quota-exhausted, excluded, or absent).
+    /// Never ranked, weighted, or rotated with the primary pool. Omitted on
+    /// write when false so legacy JSON and old readers stay untouched.
+    #[serde(default, skip_serializing_if = "is_not_fallback")]
+    pub fallback: bool,
     /// OpenAI-only speed tier for this upstream model. Absent or `None` means
     /// Standard; other providers ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1027,6 +1033,10 @@ fn default_sticky() -> bool {
 
 fn is_not_paused(paused: &bool) -> bool {
     !*paused
+}
+
+fn is_not_fallback(fallback: &bool) -> bool {
+    !*fallback
 }
 
 /// A Claude model whose 1-hour cache-write price was

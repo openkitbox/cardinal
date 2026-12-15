@@ -29,10 +29,13 @@ use super::streaming::{
     AttemptSuccess, HoldSignal, OnClientGone, PumpSide, RelayOutcome, StreamFrames, StreamUsage,
 };
 
+use super::candidates;
 use super::ordering::order_ready;
 use super::prepare::ClientIr;
 use super::resolution::{Resolution, resolve};
-use super::sticky::{PinState, promote, session_key};
+use super::rest_cache::RestCache;
+use super::smart;
+use super::sticky::{Pin, PinState, promote, session_key};
 use super::trace_build::{TraceInputs, build_trace};
 use super::{CandidateCaps, DispatchEvent, DispatchRequest, LedgerWriter, ProtocolId, SlotKey};
 use super::{dispatcher, failover, prompt_cache, trace};
@@ -123,6 +126,109 @@ impl Drop for AbandonGuard<'_> {
     }
 }
 
+/// Sticky state for a pin: an exhausted window (including one with no usable
+/// reset) keeps the pin from being hoisted; a renewed past reset stays Ready.
+fn pin_state(exhausted: bool) -> PinState {
+    if exhausted {
+        PinState::Spent
+    } else {
+        PinState::Ready
+    }
+}
+
+/// The pinned candidate's index in the ordered ready list, matched on the same
+/// identity triple as `sticky::promote`.
+fn pin_position(candidates: &[candidates::Candidate], pin: &Pin) -> Option<usize> {
+    candidates.iter().position(|candidate| {
+        candidate.key.id == pin.key_id
+            && candidate.upstream_model == pin.upstream_model
+            && candidate.service_tier == pin.service_tier
+    })
+}
+
+/// Apply session affinity without ever crossing the primaries/fallbacks
+/// boundary: a pin on a fallback entry leaves the ordered list untouched. The
+/// quota-blocked deadline travels with its candidate when a primary is hoisted.
+fn apply_sticky(
+    candidates: Vec<candidates::Candidate>,
+    reasons: Vec<String>,
+    mut blocked_until: Vec<Option<jiff::Timestamp>>,
+    pin: Option<&Pin>,
+    pin_index: Option<usize>,
+    state: PinState,
+    sticky_enabled: bool,
+) -> (
+    Vec<candidates::Candidate>,
+    Vec<String>,
+    Vec<Option<jiff::Timestamp>>,
+    &'static str,
+) {
+    if !sticky_enabled {
+        // This route switched affinity off: no pin was read for this request.
+        return (candidates, reasons, blocked_until, "off");
+    }
+    let Some(pin) = pin else {
+        return (candidates, reasons, blocked_until, "miss");
+    };
+    let Some(position) = pin_index else {
+        return (candidates, reasons, blocked_until, "gone");
+    };
+    if candidates[position].fallback {
+        return (candidates, reasons, blocked_until, "fallback");
+    }
+    let (candidates, reasons, why) = promote(candidates, reasons, Some(pin), state);
+    if why == "hit" && position > 0 {
+        let deadline = blocked_until.remove(position);
+        blocked_until.insert(0, deadline);
+    }
+    (candidates, reasons, blocked_until, why)
+}
+
+/// Candidate indices not yet attempted, in dispatch order. Reacquire requests
+/// send the full arrays with only this order so an earlier primary skipped for
+/// capacity stays eligible, while attempted candidates are never retried.
+fn remaining_order(attempted: &[bool]) -> Vec<usize> {
+    attempted
+        .iter()
+        .enumerate()
+        .filter_map(|(index, attempted)| (!*attempted).then_some(index))
+        .collect()
+}
+
+/// Whether another unattempted candidate could currently serve: not resting,
+/// not quota-blocked, and not excluded by a zero cap. Capacity-full candidates
+/// stay eligible because a slot may free up; capability/price admissibility is
+/// only known when the loop processes them, so they conservatively count until
+/// attempted. `is_last` uses this so an in-place Other retry is not deferred to
+/// a 30s busy wait when the only remaining candidates are resting or blocked.
+fn has_other_admissible_unattempted(
+    attempted: &[bool],
+    current: usize,
+    candidates: &[candidates::Candidate],
+    caps: &[CandidateCaps],
+    rest_cache: &RestCache,
+    now: jiff::Timestamp,
+) -> bool {
+    candidates.iter().enumerate().any(|(index, candidate)| {
+        if index == current || attempted[index] {
+            return false;
+        }
+        let Some(cap) = caps.get(index) else {
+            return false;
+        };
+        if cap.key_cap == Some(0) || cap.entry_cap == Some(0) {
+            return false;
+        }
+        if cap.blocked_until.is_some_and(|until| until > now) {
+            return false;
+        }
+        let resting = rest_cache
+            .rest_until(candidate.key.id, candidate.upstream_model.as_str())
+            .is_some_and(|until| until > now);
+        !resting
+    })
+}
+
 /// Monotonic, process-local id for dispatcher events (assignment requests
 /// and their timeout tracking). Not the request's idempotency key: it resets
 /// on restart, so the persisted request id is a UUID (see [`dispatch`]).
@@ -134,7 +240,9 @@ pub(super) fn next_dispatch_event_id() -> u64 {
 /// Ask the vendor's own quota endpoint when a quota-refused key's window
 /// resets (the `quota.rs` per-vendor source, previously admin-plane only).
 /// The binding constraint is the latest-stated reset among the windows — a
-/// monthly exhaustion outlasts the weekly one. `None` = no source, probe
+/// monthly exhaustion outlasts the weekly one. This fallback is for static
+/// keys only: an OAuth row has no api_key, and OpenCode Go OAuth 429s refresh
+/// through the shared token manager instead. `None` = no source, probe
 /// failure, or no forward-looking reset; the caller then rests the default.
 pub(super) async fn probe_quota_reset(
     provider_name: &str,
@@ -156,7 +264,7 @@ pub(super) async fn probe_quota_reset(
     )
     .await?;
     let now = jiff::Timestamp::now();
-    let reset = exhausted_reset(&quota.windows, now)?;
+    let reset = smart::exhausted_reset(&quota.windows, now)?;
     tracing::info!(provider = provider_name, %reset, "quota refused: resting until the vendor's stated window reset");
     Some(reset)
 }
@@ -441,8 +549,9 @@ pub async fn dispatch_at(
 
     let deadline = std::time::Instant::now() + call_budget(protocol, &transport.limits());
     let mut attempts: Vec<AttemptLog> = Vec::new();
-    // The last busy-gate verdict's queue wait (None once any real attempt
-    // fails): the Retry-After for the terminal verdict when busy is the end.
+    // Retry-After for the terminal verdict: the busy-gate queue wait when
+    // waiting is the end, otherwise the final 429's remaining rest/header hint
+    // (a non-429 attempt error clears it).
     let mut retry_after_hint: Option<u64> = None;
     let mut terminal_concurrency_busy = false;
 
@@ -455,14 +564,15 @@ pub async fn dispatch_at(
     // exist yet (or the cache lock is poisoned) the candidates keep their
     // stored order for this request — `order_ready` logs the empty cache at
     // debug, and the cache warns on a poisoned lock.
-    let (candidates, reasons) = order_ready(
+    let quota_now = jiff::Timestamp::now();
+    let (candidates, reasons, blocked_until, exhausted) = order_ready(
         smart_cache,
         rotate_cursors,
         strategy,
         weighted.as_ref(),
         alias.as_deref(),
         expanded,
-        jiff::Timestamp::now(),
+        quota_now,
     );
     debug_assert!(
         reasons.is_empty() || reasons.len() == candidates.len(),
@@ -470,28 +580,32 @@ pub async fn dispatch_at(
         reasons.len(),
         candidates.len()
     );
-    // A pinned upstream is hoisted only while its quota is not exhausted.
-    let pinned_exhausted = pin.as_ref().is_some_and(|pin| {
-        let now = jiff::Timestamp::now();
-        smart_cache.with_snapshots(|snapshots| {
-            snapshots.get(&pin.key_id).is_some_and(|quota| {
-                quota.windows.iter().any(|window| {
-                    window.used_pct >= 100.0 && window.resets_at.is_none_or(|reset| reset > now)
-                })
-            })
-        })
-    });
-    let state = if pinned_exhausted {
-        PinState::Spent
-    } else {
-        PinState::Ready
-    };
-    let (candidates, reasons, sticky_why) = if sticky_enabled {
-        promote(candidates, reasons, pin.as_ref(), state)
-    } else {
-        // This route switched affinity off: no pin was read for this request.
-        (candidates, reasons, "off")
-    };
+    debug_assert_eq!(
+        blocked_until.len(),
+        candidates.len(),
+        "blocked deadlines must be position-aligned with the candidate list"
+    );
+    debug_assert_eq!(
+        exhausted.len(),
+        candidates.len(),
+        "pin exhaustion flags must be position-aligned with the candidate list"
+    );
+    // Ordering returned the quota-blocked deadlines and pin exhaustion flags
+    // from its single borrowed snapshot pass; no second cache read is needed
+    // here. A pinned fallback is never hoisted above the primary pool, and the
+    // blocked deadline follows a hoisted primary.
+    let pin_index = pin.as_ref().and_then(|pin| pin_position(&candidates, pin));
+    let pinned_exhausted = pin_index.is_some_and(|index| exhausted[index]);
+    let state = pin_state(pinned_exhausted);
+    let (candidates, reasons, blocked_until, sticky_why) = apply_sticky(
+        candidates,
+        reasons,
+        blocked_until,
+        pin.as_ref(),
+        pin_index,
+        state,
+        sticky_enabled,
+    );
     tracing::debug!(
         route = alias.as_deref().unwrap_or(""),
         session_source = if request.session.is_some() {
@@ -531,17 +645,25 @@ pub async fn dispatch_at(
     // model-scoped rest lookup, and every copy is an Arc bump, not a string.
     let candidate_caps: Vec<CandidateCaps> = candidates
         .iter()
-        .map(|c| CandidateCaps {
+        .zip(blocked_until)
+        .map(|(c, blocked_until)| CandidateCaps {
             key_cap: c.key.max_concurrency.map(|n| n as usize),
             entry_cap: c.entry_cap.map(|n| n as usize),
             model: Arc::from(c.upstream_model.as_str()),
+            blocked_until,
         })
         .collect();
 
     // The dispatcher's walk order (indices into the candidates vector). The
-    // vector is already in dispatch order — `order_ready` (and the sticky
-    // promotion) ranked it — so the walk is the identity.
+    // vector is already in dispatch order — `order_ready` ranks primaries and
+    // appends fallbacks, and sticky promotion never crosses that boundary — so
+    // the walk is the identity. `primary_len` marks the primaries-then-fallbacks
+    // split for the dispatcher's two-stage assignment.
     let order: Vec<usize> = (0..candidates.len()).collect();
+    let primary_len = candidates
+        .iter()
+        .take_while(|candidate| !candidate.fallback)
+        .count();
 
     // Precompute the dispatcher's slot keys: the dispatcher only needs the
     // key id and the route-entry identity, so it never holds the candidates
@@ -577,6 +699,7 @@ pub async fn dispatch_at(
         slot_keys: slot_keys.clone(),
         order,
         caps: candidate_caps.clone(),
+        primary_len,
         cap_generation: route_cache.generation(),
         reply: reply_tx,
     };
@@ -636,21 +759,30 @@ pub async fn dispatch_at(
     });
     trace_ring.push(trace);
 
+    let mut attempted = vec![false; candidates.len()];
     let mut index = start_index;
     'candidates: loop {
         if slot.is_none() {
+            let order = remaining_order(&attempted);
+            if order.is_empty() {
+                break;
+            }
             match acquire_remaining_candidate_slot(
                 dispatcher.clone(),
                 queue_timeout,
-                index,
+                order,
                 &slot_keys,
                 &candidate_caps,
+                primary_len,
                 route_cache.generation(),
             )
             .await
             {
                 Ok(Some((assigned_index, candidate_slot))) => {
-                    debug_assert!(assigned_index >= index);
+                    debug_assert!(
+                        !attempted[assigned_index],
+                        "dispatcher must only assign an unattempted candidate"
+                    );
                     index = assigned_index;
                     slot = Some(candidate_slot);
                 }
@@ -671,7 +803,15 @@ pub async fn dispatch_at(
         let Some(candidate) = candidates.get(index) else {
             break;
         };
-        let is_last = index + 1 == candidates.len();
+        attempted[index] = true;
+        let is_last = !has_other_admissible_unattempted(
+            &attempted,
+            index,
+            &candidates,
+            &candidate_caps,
+            rest_cache,
+            jiff::Timestamp::now(),
+        );
         let provider = &candidate.provider;
         let target_model = candidate.upstream_model.as_str();
         // Parse the account's proxy once at the resolve boundary; the parsed
@@ -715,7 +855,6 @@ pub async fn dispatch_at(
                 );
             }
             drop(slot.take()); // Release the slot before failing over.
-            index += 1;
             continue 'candidates;
         };
         // Gemini bakes the upstream model into the URL; substitute the pattern's
@@ -741,7 +880,6 @@ pub async fn dispatch_at(
                 );
                 unserved = true;
                 drop(slot.take());
-                index += 1;
                 continue 'candidates;
             }
         }
@@ -768,7 +906,6 @@ pub async fn dispatch_at(
                 "service tier is not supported by this upstream; skipping candidate"
             );
             drop(slot.take());
-            index += 1;
             continue 'candidates;
         }
         if codex && !request.stream {
@@ -779,7 +916,6 @@ pub async fn dispatch_at(
                 "the Codex backend only streams; skipping candidate for a non-streaming request"
             );
             drop(slot.take()); // Release the slot before failing over.
-            index += 1;
             continue 'candidates;
         }
         if codex && !capabilities::codex::is_backend_endpoint(&capability.endpoint) {
@@ -791,7 +927,6 @@ pub async fn dispatch_at(
             );
             unserved = true;
             drop(slot.take()); // Release the slot before failing over.
-            index += 1;
             continue 'candidates;
         }
         if session_seed.is_none()
@@ -827,7 +962,6 @@ pub async fn dispatch_at(
                     );
                     unserved = true;
                     drop(slot.take());
-                    index += 1;
                     continue 'candidates;
                 }
             }
@@ -854,7 +988,6 @@ pub async fn dispatch_at(
                     );
                     unpriced = true;
                     drop(slot.take()); // Release the slot before failing over.
-                    index += 1;
                     continue 'candidates;
                 }
                 None
@@ -908,6 +1041,9 @@ pub async fn dispatch_at(
         };
         let request = &request;
         loop {
+            // Failure generation captured before this attempt: a success may
+            // reset the streaks only when no newer failure landed meanwhile.
+            let failure_generation = failover.failures().generation(key_id);
             let started = std::time::Instant::now();
             // Live-activity feed: one Start per attempt (each retry is its own
             // ledger row, so it gets its own seq). Published fire-and-forget;
@@ -1180,10 +1316,11 @@ pub async fn dispatch_at(
                     ));
                     let metrics = attempt.end_metrics();
                     attempts.push(attempt);
-                    // Success resets the failure counter and clears this model's rest
-                    // (other (key, model) rows stand — they are about other models).
-                    failover.failures().clear(key_id);
-                    let _ = rest_cache.clear_for_model(key_id, target_model).await;
+                    // Success breaks the failure streaks only when no newer failure
+                    // landed while this attempt was in flight: an old success must
+                    // not erase a newer 429's backoff level, and it never clears a
+                    // rest (cooldowns end by expiry, admin clear, or pruning).
+                    settle_success_streaks(failover, key_id, failure_generation, true);
                     if let Some(pin_key) = pin_key.as_deref() {
                         sticky.record(pin_key, key_id, target_model, candidate.service_tier);
                     }
@@ -1213,7 +1350,7 @@ pub async fn dispatch_at(
                         sticky.record(pin_key, key_id, target_model, candidate.service_tier);
                     }
                     let (finalize_tx, finalize_rx) = tokio::sync::oneshot::channel();
-                    // Streaming post-processing: after the pump ends, take usage → account → clear the rest → queue the ledger rows, all in a background task,
+                    // Streaming post-processing: after the pump ends, take usage → account → reset the generation-guarded failure streaks → queue the ledger rows, all in a background task,
                     // so neither the HTTP nor the in-process entry has to duplicate this.
                     //
                     // The exposure slot travels with the rows: until this task
@@ -1223,7 +1360,6 @@ pub async fn dispatch_at(
                     let failover = std::sync::Arc::clone(failover);
                     let body_log = body_log.clone();
                     let ledger = ledger.clone();
-                    let rest_cache = rest_cache.clone();
                     let attempt_protocol = capability.protocol;
                     let provider_id = provider.id;
                     let alias = alias.clone();
@@ -1272,6 +1408,8 @@ pub async fn dispatch_at(
                         let interrupted = outcome
                             .as_ref()
                             .and_then(|outcome| outcome.interrupted.clone());
+                        let completed = outcome.as_ref().is_some_and(|outcome| outcome.completed);
+                        let clean_stream = stream_clean(completed, interrupted.as_deref());
                         let attempt = AttemptLog {
                             protocol: attempt_protocol,
                             client_protocol: Some(client_protocol),
@@ -1303,10 +1441,9 @@ pub async fn dispatch_at(
                         .with_charge(billing::certainty(usage.is_some(), attempt_protocol));
                         let metrics = attempt.end_metrics();
                         attempts.push(attempt);
-                        // Success resets the failure counter and clears this model's rest
-                        // (other (key, model) rows stand — they are about other models).
-                        failover.failures().clear(key_id);
-                        let _ = rest_cache.clear_for_model(key_id, &served_model).await;
+                        // Generation-guarded clean success: a post-commit stream
+                        // interruption is not a success, and a rest is never cleared.
+                        settle_success_streaks(&failover, key_id, failure_generation, clean_stream);
                         // Queue the attempt rows for the batched ledger write; the
                         // Persisted event fires from the flush task, per batch.
                         ledger.push(std::mem::take(&mut attempts));
@@ -1327,7 +1464,8 @@ pub async fn dispatch_at(
                 }
                 Err(error) => {
                     terminal_concurrency_busy = false;
-                    retry_after_hint = None;
+                    let is_429 = error.ledger_status() == 429;
+                    retry_after_hint = attempt_retry_after_hint(&error);
                     let attempt = AttemptLog::from_error(
                         capability.protocol,
                         alias.as_deref(),
@@ -1392,26 +1530,84 @@ pub async fn dispatch_at(
                             retry_after_secs: None,
                         };
                     }
-                    let failure = match failover::classify(&error) {
-                        // A quota refusal with no word of when: ask the vendor's own
-                        // quota endpoint (quota.rs knows each vendor's usage source)
-                        // whether a window reports its reset — rest to that instead of
-                        // re-probing every 15 minutes for the rest of the month.
-                        failover::Failure::Quota { reset_until: None } => {
-                            failover::Failure::Quota {
-                                reset_until: probe_quota_reset(
-                                    provider.name.as_str(),
-                                    provider.base_url.as_str(),
-                                    candidate.key.api_key.as_deref(),
-                                    provider.dns,
-                                    transport,
-                                    proxy.as_ref(),
-                                )
-                                .await,
-                            }
+                    let mut failure = failover::classify(&error);
+                    // Every key-blaming failure advances the generation before any
+                    // await in the error path, so an in-flight success that started
+                    // earlier cannot clear the newer streak (Quota/Credit/Unserved
+                    // and coalesced Rate included).
+                    let mut failure_marked = false;
+                    if failure.marks_failure_generation() {
+                        failover.failures().mark_failure(key_id);
+                        failure_marked = true;
+                    }
+                    // OpenCode Go OAuth 429s ask the vendor's exact console status
+                    // before finalizing the failure: an exhausted window earns a
+                    // trusted quota rest at its real reset, while a healthy status
+                    // proves the refusal is a short rate/concurrency limit (not a
+                    // body-word quota rest). The shared admin probe path owns the
+                    // credential, parser, persistence and SmartCache update.
+                    if error.is_rate_limited()
+                        && candidate.key.auth_kind == "opencode_oauth"
+                        && crate::quota::is_opencode_go(&provider.name, &provider.base_url)
+                    {
+                        let refreshed = crate::admin_ops::refresh_opencode_go_status(
+                            crate::admin_ops::OpencodeProbeInput {
+                                pool,
+                                transport,
+                                tokens: opencode_tokens,
+                                key_id,
+                                provider_name: &provider.name,
+                                base_url: &provider.base_url,
+                                dns: provider.dns,
+                                proxy: proxy.as_ref(),
+                            },
+                            smart_cache,
+                        )
+                        .await;
+                        let retry_after = error
+                            .retry_after_duration()
+                            .and_then(|d| jiff::SignedDuration::try_from(d).ok());
+                        let short_failure =
+                            failover::rate_failure_for_429(&error).unwrap_or(failure);
+                        failure = failover::refine_opencode_go_failure(
+                            failure,
+                            refreshed.status,
+                            refreshed.quota.as_ref(),
+                            refreshed.active_until,
+                            retry_after,
+                            short_failure,
+                            jiff::Timestamp::now(),
+                        );
+                    }
+                    if !failure_marked && failure.marks_failure_generation() {
+                        failover.failures().mark_failure(key_id);
+                    }
+                    // A quota refusal with no word of when (static keys only):
+                    // ask the vendor's own quota endpoint whether a window
+                    // reports its reset — rest to that instead of re-probing
+                    // every 15 minutes for the rest of the month.
+                    if matches!(
+                        failure,
+                        failover::Failure::Quota {
+                            reset_until: None,
+                            ..
                         }
-                        failure => failure,
-                    };
+                    ) && let Some(api_key) = candidate.key.api_key.as_deref()
+                    {
+                        let reset = probe_quota_reset(
+                            provider.name.as_str(),
+                            provider.base_url.as_str(),
+                            Some(api_key),
+                            provider.dns,
+                            transport,
+                            proxy.as_ref(),
+                        )
+                        .await;
+                        failure = failover::Failure::Quota {
+                            reset_until: reset,
+                            source: failover::QuotaResetSource::Body,
+                        };
+                    }
                     // The request itself is at fault: no failover, no rest — hand the
                     // upstream's own status and words back (a mapped 5xx would mislead).
                     if !failure.transferable() {
@@ -1486,19 +1682,32 @@ pub async fn dispatch_at(
                         );
                         // Nobody rests, so the slot may be released before moving on.
                         drop(slot.take());
-                        index += 1;
                         continue 'candidates;
                     }
                     // An `Other` failure bumps the key's consecutive-failure counter once
-                    // (after any in-place retries) and drives the backoff; the named
-                    // classes (Credit/Quota/Rate/Unserved) have fixed durations and don't count.
+                    // (after any in-place retries) and drives the backoff. Short rate
+                    // limits keep their own per-key streak, bumped only when no rest
+                    // already covers this model. The whole check/bump/insert critical
+                    // section is serialized per key so simultaneous 429s for one key
+                    // reuse the first deadline instead of all escalating the ladder.
+                    let rest_gate = failover.lock_rest(key_id).await;
+                    let now = jiff::Timestamp::now();
+                    let active_rest = rest_cache
+                        .rest_until(key_id, target_model)
+                        .filter(|until| *until > now);
                     let consecutive = if matches!(failure, failover::Failure::Other) {
                         failover.failures().bump(key_id)
                     } else {
                         1
                     };
+                    let rate_failures =
+                        if failure.advances_rate_streak(rate_policy, active_rest.is_some()) {
+                            failover.failures().bump_rate(key_id)
+                        } else {
+                            failover.failures().rate_streak(key_id)
+                        };
                     let Some(rest_target) =
-                        failure.rest_target(rate_policy, consecutive, jiff::Timestamp::now())
+                        failure.rest_target(rate_policy, consecutive, rate_failures, now)
                     else {
                         // Nobody rests: either the class says so (Credit/Quota/Rate all
                         // rest; Blameless and Request never reach here) or this account's
@@ -1517,24 +1726,56 @@ pub async fn dispatch_at(
                             );
                         }
                         // No rest to publish: release before moving on.
+                        drop(rest_gate);
                         drop(slot.take());
-                        index += 1;
                         continue 'candidates;
                     };
                     let (duration, rest_model) = match rest_target {
                         failover::RestTarget::Key(duration) => (duration, None),
                         failover::RestTarget::KeyModel(duration) => (duration, Some(target_model)),
                     };
-                    let until = jiff::Timestamp::now() + duration;
+                    let Ok(until) = now.checked_add(duration) else {
+                        tracing::warn!(key_id, "rest deadline overflow; skipping cooldown");
+                        drop(rest_gate);
+                        drop(slot.take());
+                        continue 'candidates;
+                    };
+                    // Same-wave coalescing: an active rest covering this model is
+                    // only extended by an explicit Retry-After or a trusted quota
+                    // reset (and only when the new deadline is later); default
+                    // backoff stands down without bumping the streak again.
+                    if let Some(existing) = active_rest
+                        && (!failure.may_extend_active_rest(rate_policy) || until <= existing)
+                    {
+                        if is_429 && let Some(secs) = rest_retry_after_hint(existing, now) {
+                            retry_after_hint = Some(secs);
+                        }
+                        drop(rest_gate);
+                        tracing::info!(
+                            request_id = %request_id,
+                            provider = provider.name.as_str(),
+                            key = candidate.key.label.as_str(),
+                            model = target_model,
+                            code = error.code(),
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            "attempt failed while an active rest already covers this model until {existing}; coalescing"
+                        );
+                        drop(slot.take());
+                        continue 'candidates;
+                    }
                     // Publish the rest BEFORE releasing the slot: a waiter the
                     // dispatcher admits in the gap would otherwise be sent to the
                     // account that just refused. This write-through insert (like
                     // the quota probe above it on a Quota failure) is failure-path
-                    // work held under the guard, not an unrelated wait.
-                    if let Err(persist_error) = rest_cache
+                    // work held under the per-key rest gate, not an unrelated wait.
+                    let persist_result = rest_cache
                         .insert(key_id, rest_model, until, error.code())
-                        .await
-                    {
+                        .await;
+                    drop(rest_gate);
+                    if is_429 && let Some(secs) = rest_retry_after_hint(until, now) {
+                        retry_after_hint = Some(secs);
+                    }
+                    if let Err(persist_error) = persist_result {
                         tracing::warn!(
                             key_id,
                             error = %persist_error,
@@ -1551,7 +1792,6 @@ pub async fn dispatch_at(
                         "attempt failed, failing over: {} (resting until {until})",
                         error.message()
                     );
-                    index += 1;
                     continue 'candidates;
                 }
             }
@@ -1575,7 +1815,7 @@ pub async fn dispatch_at(
                 last.error
                     .clone()
                     .unwrap_or_else(|| "upstream failed".into()),
-                retry_after_hint,
+                terminal_retry_after_hint(last.status, retry_after_hint),
             )
         })
     };
@@ -1630,16 +1870,59 @@ pub async fn dispatch_at(
     }
 }
 
-/// The latest vendor-stated reset among windows that are actually exhausted.
-/// A window with unused allowance is no evidence of when a refusal lifts.
-fn exhausted_reset(
-    windows: &[crate::quota::QuotaWindow],
-    now: jiff::Timestamp,
-) -> Option<jiff::Timestamp> {
-    windows
-        .iter()
-        .filter(|w| w.used_pct.is_finite() && w.used_pct >= 100.)
-        .filter_map(|w| w.resets_at)
-        .filter(|t| *t > now)
-        .max()
+/// Positive whole seconds (rounded up) for a `Retry-After` hint.
+fn retry_after_secs(duration: std::time::Duration) -> Option<u64> {
+    (!duration.is_zero()).then(|| {
+        duration
+            .as_secs()
+            .saturating_add(u64::from(duration.subsec_nanos() > 0))
+    })
+}
+
+/// Initial per-attempt Retry-After hint: only a 429 carries one, from the
+/// upstream header. Non-429 failures clear the hint so a stale earlier 429
+/// never leaks into the terminal verdict.
+fn attempt_retry_after_hint(error: &failover::AttemptError) -> Option<u64> {
+    if error.ledger_status() != 429 {
+        return None;
+    }
+    error.retry_after_duration().and_then(retry_after_secs)
+}
+
+/// Remaining seconds until a computed rest deadline, for the terminal 429.
+fn rest_retry_after_hint(until: jiff::Timestamp, now: jiff::Timestamp) -> Option<u64> {
+    std::time::Duration::try_from(until - now)
+        .ok()
+        .and_then(retry_after_secs)
+}
+
+/// Terminal Retry-After belongs to 429 verdicts only; the busy-queue branch
+/// has its own 429 hint. Any stale hint is dropped for other statuses.
+fn terminal_retry_after_hint(status: u16, hint: Option<u64>) -> Option<u64> {
+    if status == 429 { hint } else { None }
+}
+
+/// A stream is clean only when its pump normally reached upstream completion
+/// and recorded no post-commit interruption. A dropped/cancelled pump (no
+/// outcome) or a client-gone/server-stopped stream is not a clean success for
+/// the streak reset, even though client-gone streams keep `interrupted=None` in
+/// the ledger.
+fn stream_clean(completed: bool, interrupted: Option<&str>) -> bool {
+    completed && interrupted.is_none()
+}
+
+/// Settle a successful attempt's failure streaks: only a clean completion
+/// (no post-commit interruption) with an unchanged failure generation may
+/// reset the streaks.
+fn settle_success_streaks(
+    failover: &failover::Failover,
+    key_id: i64,
+    failure_generation: u64,
+    clean: bool,
+) {
+    if clean {
+        failover
+            .failures()
+            .clear_if_unchanged(key_id, failure_generation);
+    }
 }

@@ -121,8 +121,10 @@ pub struct RouteSpec<'a> {
 /// Validate and write one route: every referenced account must exist and each
 /// (key, model) pair may appear only once (the same account may appear
 /// repeatedly, one entry per model; enabled is irrelevant — disabled accounts
-/// are skipped at dispatch). Validation and write share one transaction so a key
-/// deleted mid-flight cannot leave a dangling entry.
+/// are skipped at dispatch). Entries are serialized verbatim, so the optional
+/// `fallback` flag round-trips through JSONB unchanged. Validation and write
+/// share one transaction so a key deleted mid-flight cannot leave a dangling
+/// entry.
 pub async fn put_route(pool: &PgPool, spec: RouteSpec<'_>) -> anyhow::Result<()> {
     let RouteSpec {
         alias,

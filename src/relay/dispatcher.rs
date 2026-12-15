@@ -9,7 +9,16 @@
 //!
 //! Account rest is not copied into the request: the dispatcher reads the live
 //! [`RestCache`] on every assignment, so a rest inserted by one request (or
-//! cleared by an operator) applies to every waiter immediately.
+//! cleared by an operator) applies to every waiter immediately. Quota-blocked
+//! candidates carry a deadline in [`CandidateCaps::blocked_until`] computed by
+//! the relay and are treated as unavailable until it passes, waking the same
+//! merged timer as resting candidates.
+//!
+//! Assignment is two-stage: the dispatcher serves primaries first and only
+//! tries fallback candidates once every primary is unavailable (resting,
+//! quota-blocked, excluded, or absent). A primary blocked only by concurrency
+//! capacity makes the request wait for primary capacity instead of overflowing
+//! into a fallback.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -78,6 +87,11 @@ pub struct DispatchRequest {
     pub order: Vec<usize>,
     /// Per-candidate concurrency caps (key_cap, entry_cap), pre-computed.
     pub caps: Vec<CandidateCaps>,
+    /// Number of leading candidates (relative to this request's candidate
+    /// slice) that belong to the primary pool. Candidates are ordered
+    /// primaries-then-fallbacks; fallbacks are only tried after every primary
+    /// is unavailable and no primary is waiting on concurrency capacity.
+    pub primary_len: usize,
     /// Route/key cap snapshot generation used to prevent stale requests from
     /// replacing a newer dispatcher cap.
     pub cap_generation: u64,
@@ -94,6 +108,11 @@ pub struct CandidateCaps {
     pub entry_cap: Option<usize>,
     /// The candidate's upstream model, needed for a model-scoped rest lookup.
     pub model: Arc<str>,
+    /// When a quota snapshot reports this candidate's allowance exhausted:
+    /// the latest future reset of any fully-used window. `None` = not quota
+    /// blocked. Computed once per dispatch from the borrowed SmartCache
+    /// snapshots; not a persistent second quota state.
+    pub blocked_until: Option<Timestamp>,
 }
 
 /// The dispatcher's assignment of a candidate to a request.
@@ -175,8 +194,9 @@ struct SlotState {
 /// A request that couldn't be assigned immediately.
 struct PendingRequest {
     request: DispatchRequest,
-    /// When the earliest covering rest expires; `None` = waiting on capacity
-    /// only, which a `Release` or `SyncKeyCaps` event wakes.
+    /// When the earliest covering rest or quota-blocked deadline expires;
+    /// `None` = waiting on capacity only, which a `Release` or `SyncKeyCaps`
+    /// event wakes.
     wake_at: Option<std::time::Instant>,
 }
 
@@ -321,12 +341,31 @@ fn make_slot_guard(
     }
 }
 
+/// Result of trying one candidate's concurrency slots.
+enum OneOutcome {
+    /// The candidate was assigned, carrying its index and decision record.
+    Assigned(usize, DispatchDecision),
+    /// A usable candidate whose concurrency cap is full: wait for capacity
+    /// rather than treating the candidate as unavailable.
+    CapacityFull,
+    /// A cap set to zero excludes the candidate; it is not a capacity wait.
+    Excluded,
+}
+
 /// Try to assign a request to a candidate. Returns (index, decision) on success.
 /// The caller (run) constructs the SlotGuard.
 ///
-/// One pass over the dispatch order: a candidate whose account is resting is
-/// skipped outright (no fallback pass — a resting account must not be sent),
-/// and the first candidate that is not resting and has room is selected.
+/// Two-stage assignment, matching the candidates' primaries-then-fallbacks
+/// order:
+/// 1. Walk the primaries in dispatch order. A resting or quota-blocked
+///    candidate is skipped. If a primary is usable but only blocked by
+///    concurrency capacity, remember it and, when no primary could be selected,
+///    return None to wait for primary capacity — fallbacks are not an overflow
+///    pool. A cap of zero counts as excluded/unusable, not capacity.
+/// 2. Only when every primary is resting, quota-blocked, excluded, or there
+///    are no primaries, try the fallbacks in order. If no fallback can serve
+///    either, return None and let the existing wake timer / queue timeout
+///    handle it.
 fn try_assign(
     req: &DispatchRequest,
     slots: &mut HashMap<SlotKey, SlotState>,
@@ -340,28 +379,68 @@ fn try_assign(
     // non-dense order would otherwise leave later indices out of bounds.
     let mut states = vec![CandidateState::Ready; req.caps.len()];
 
+    let mut primary_capacity_wait = false;
     for &index in &req.order {
-        if is_resting(req, index, rest_cache, now) {
+        if index >= req.primary_len {
+            continue;
+        }
+        if is_unavailable(req, index, rest_cache, now) {
             states[index] = CandidateState::Rested;
             continue;
         }
-        if let Some(result) = try_one(req, index, slots, authoritative_caps, &mut states) {
-            return Some(result);
+        match try_one(req, index, slots, authoritative_caps, &mut states) {
+            OneOutcome::Assigned(index, decision) => return Some((index, decision)),
+            OneOutcome::CapacityFull => primary_capacity_wait = true,
+            OneOutcome::Excluded => {}
+        }
+    }
+    if primary_capacity_wait {
+        return None;
+    }
+
+    for &index in &req.order {
+        if index < req.primary_len {
+            continue;
+        }
+        if is_unavailable(req, index, rest_cache, now) {
+            states[index] = CandidateState::Rested;
+            continue;
+        }
+        match try_one(req, index, slots, authoritative_caps, &mut states) {
+            OneOutcome::Assigned(index, decision) => return Some((index, decision)),
+            OneOutcome::CapacityFull | OneOutcome::Excluded => {}
         }
     }
 
-    // No candidate available.
     None
 }
 
-/// Whether the candidate's account is currently resting. The rest is keyed by
-/// (key, model): a whole-key row covers every model, a model row only its own.
-fn is_resting(req: &DispatchRequest, index: usize, rest_cache: &RestCache, now: Timestamp) -> bool {
-    key_id(req, index).is_some_and(|key_id| {
-        rest_cache
-            .rest_until(key_id, &req.caps[index].model)
-            .is_some_and(|until| until > now)
-    })
+/// When the candidate is unavailable: the later of its account rest (keyed by
+/// (key, model): a whole-key row covers every model, a model row only its own)
+/// and its quota-exhaustion deadline. The caller compares with its clock so an
+/// expired deadline never blocks.
+fn unavailable_until(
+    req: &DispatchRequest,
+    index: usize,
+    rest_cache: &RestCache,
+) -> Option<Timestamp> {
+    let mut deadline = req.caps[index].blocked_until;
+    if let Some(key_id) = key_id(req, index)
+        && let Some(rest) = rest_cache.rest_until(key_id, &req.caps[index].model)
+    {
+        deadline = Some(deadline.map_or(rest, |current| current.max(rest)));
+    }
+    deadline
+}
+
+/// Whether the candidate is currently resting or quota-blocked.
+fn is_unavailable(
+    req: &DispatchRequest,
+    index: usize,
+    rest_cache: &RestCache,
+    now: Timestamp,
+) -> bool {
+    unavailable_until(req, index, rest_cache).is_some_and(|until| until > now)
 }
 
 /// The account key a candidate belongs to. The key slot is always `Key`; a
@@ -373,9 +452,9 @@ fn key_id(req: &DispatchRequest, index: usize) -> Option<i64> {
     }
 }
 
-/// The earliest future rest deadline among the request's candidates: what the
-/// merged timer must wait for. `None` = nothing to wake for by time; capacity
-/// releases still wake the drain.
+/// The earliest future rest or quota-blocked deadline among the request's
+/// candidates: what the merged timer must wait for. `None` = nothing to wake
+/// for by time; capacity releases still wake the drain.
 fn rest_wake(
     req: &DispatchRequest,
     rest_cache: &RestCache,
@@ -383,76 +462,93 @@ fn rest_wake(
 ) -> Option<std::time::Instant> {
     let mut earliest: Option<Timestamp> = None;
     for &index in &req.order {
-        let Some(key_id) = key_id(req, index) else {
-            continue;
-        };
-        if let Some(until) = rest_cache
-            .rest_until(key_id, &req.caps[index].model)
-            .filter(|until| *until > now)
+        if let Some(until) = unavailable_until(req, index, rest_cache).filter(|until| *until > now)
         {
             earliest = Some(earliest.map_or(until, |current| current.min(until)));
         }
     }
-    earliest.map(|until| {
-        // A future deadline must never collapse into an immediate refire: if the
-        // conversion somehow fails, wait a conservative fixed span instead of
-        // spinning on a zero delay.
+    earliest.and_then(|until| {
+        // A future deadline must never collapse into an immediate refire or an
+        // Instant overflow: cap far-future vendor timestamps to a bounded
+        // horizon, and use checked addition for both the capped delay and the
+        // conservative fallback so no unchecked Instant addition remains.
+        const MAX_WAKE_HORIZON: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+        const FALLBACK_WAKE_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
         let delay = std::time::Duration::try_from(until - now)
-            .unwrap_or(std::time::Duration::from_secs(30));
-        std::time::Instant::now() + delay
+            .unwrap_or(FALLBACK_WAKE_DELAY)
+            .min(MAX_WAKE_HORIZON);
+        let base = std::time::Instant::now();
+        base.checked_add(delay)
+            .or_else(|| base.checked_add(FALLBACK_WAKE_DELAY))
     })
 }
 
-/// Try to assign a single candidate. Returns Some((index, decision))
-/// on success, None if the candidate's slots are full.
+/// Try to assign a single candidate: full-capacity and zero-cap are distinct
+/// outcomes so the primary stage can tell a capacity wait from exclusion.
 fn try_one(
     req: &DispatchRequest,
     index: usize,
     slots: &mut HashMap<SlotKey, SlotState>,
     authoritative_caps: Option<&HashMap<SlotKey, Option<usize>>>,
     states: &mut [CandidateState],
-) -> Option<(usize, DispatchDecision)> {
+) -> OneOutcome {
     let caps = &req.caps[index];
     let (key_slot_key, entry_slot_key) = req.slot_keys[index];
     let key_cap = slot_cap(key_slot_key, caps.key_cap, authoritative_caps);
+    let entry_cap =
+        entry_slot_key.map(|entry_key| slot_cap(entry_key, caps.entry_cap, authoritative_caps));
 
-    // Check key-level cap
-    let key_state = slots.entry(key_slot_key).or_insert(SlotState {
-        inflight: 0,
-        cap: key_cap,
-    });
-    key_state.cap = key_cap;
-    if let Some(cap) = key_state.cap
-        && key_state.inflight >= cap
+    // Refresh both slot caps before checking. Zero-cap exclusion wins over a
+    // full sibling slot: a full key whose entry cap is 0 is Excluded (fallback
+    // eligible), never CapacityFull (30s wait).
     {
+        let key_state = slots.entry(key_slot_key).or_insert(SlotState {
+            inflight: 0,
+            cap: key_cap,
+        });
+        key_state.cap = key_cap;
+    }
+    if let Some(entry_key) = entry_slot_key {
+        let cap = entry_cap.flatten();
+        let entry_state = slots
+            .entry(entry_key)
+            .or_insert(SlotState { inflight: 0, cap });
+        entry_state.cap = cap;
+    }
+    if key_cap == Some(0) || entry_cap == Some(Some(0)) {
         states[index] = CandidateState::Full;
-        return None;
+        return OneOutcome::Excluded;
     }
 
-    // Check entry-level cap (if this candidate is from a route entry)
-    if let Some(entry_key) = entry_slot_key {
-        let entry_cap = slot_cap(entry_key, caps.entry_cap, authoritative_caps);
-        let entry_state = slots.entry(entry_key).or_insert(SlotState {
-            inflight: 0,
-            cap: entry_cap,
-        });
-        entry_state.cap = entry_cap;
-        if let Some(cap) = entry_state.cap
-            && entry_state.inflight >= cap
-        {
+    if let Some(cap) = key_cap {
+        let key_state = slots.get(&key_slot_key).expect("key slot inserted above");
+        if key_state.inflight >= cap {
             states[index] = CandidateState::Full;
-            return None;
+            return OneOutcome::CapacityFull;
+        }
+    }
+    if let Some(entry_key) = entry_slot_key
+        && let Some(cap) = entry_cap.flatten()
+    {
+        let entry_state = slots.get(&entry_key).expect("entry slot inserted above");
+        if entry_state.inflight >= cap {
+            states[index] = CandidateState::Full;
+            return OneOutcome::CapacityFull;
         }
     }
 
     // Both caps available: assign!
 
     // Increment inflight counts
-    let key_state = slots.get_mut(&key_slot_key)?;
+    let key_state = slots
+        .get_mut(&key_slot_key)
+        .expect("key slot inserted above");
     key_state.inflight += 1;
 
     if let Some(entry_key) = entry_slot_key {
-        let entry_state = slots.get_mut(&entry_key)?;
+        let entry_state = slots
+            .get_mut(&entry_key)
+            .expect("entry slot inserted above");
         entry_state.inflight += 1;
     }
 
@@ -463,7 +559,7 @@ fn try_one(
         candidates: states.to_vec(),
     };
 
-    Some((index, decision))
+    OneOutcome::Assigned(index, decision)
 }
 
 fn slot_cap(

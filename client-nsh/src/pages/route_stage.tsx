@@ -1,5 +1,5 @@
 //! Read-only projection of the route snapshot, recent requests and shared activity feed.
-//! The first smart row's radio is a visual hint, not a prediction of dispatch.
+//! The first smart non-fallback row's radio and rank are visual hints, not a prediction of dispatch.
 import { type JSX, Text, View, computed, signal, effect } from "nsh";
 import { type Bootstrap, type RequestRow, type RouteRow } from "../api";
 import { activityRows, activityState, clientName, clientHue as hue } from "../activity";
@@ -20,6 +20,16 @@ export function stoppedReason(data: Bootstrap | undefined, id: number, model: st
   if (!provider.enabled) return "供应商已停用";
   if (key.allowed_models?.length && !key.allowed_models.includes(model)) return "该账号不支持此模型";
   return "";
+}
+export interface RouteEntryWeight { weight?: number | string; fallback?: boolean }
+/** Single owner for weighted shares over non-fallback entries, shared by the editor and stage. */
+export function nonFallbackShares(entries: readonly RouteEntryWeight[]): { percents:number[]; primaryCount:number; valid:boolean } {
+  const weights = entries.map(entry => entry.fallback ? null : Number(entry.weight ?? 1));
+  const primary = weights.filter((weight): weight is number => weight !== null);
+  const valid = primary.every(weight => Number.isInteger(weight) && weight >= 1 && weight <= 1000);
+  const total = primary.reduce((sum, weight) => sum + weight, 0);
+  const percents = weights.map(weight => weight === null || !valid || !total ? 0 : weight * 100 / total);
+  return {percents, primaryCount:primary.length, valid};
 }
 function timeLabel(ts: number): string {
   return new Date(ts).toLocaleTimeString("en-GB", {hour:"2-digit",minute:"2-digit"});
@@ -152,8 +162,11 @@ function RouteGroup(props:GroupProps): JSX.Element {
     const next=[...props.route.entries];const [entry]=next.splice(from,1);if(!entry)return;next.splice(to,0,entry);props.changeEntries(next);
   });
   const entries = computed(() => {
-    const total = props.route.entries.reduce((sum,e)=>sum+Number(e.weight ?? 1),0);
-    return props.route.entries.map(entry=>{
+    const shareInfo = nonFallbackShares(props.route.entries);
+    let primaryRank = 0;
+    return props.route.entries.map((entry,index)=>{
+      const fallback=Boolean(entry.fallback);
+      const rank=fallback ? -1 : primaryRank++;
       const id=Number(entry.key_id), model=String(entry.model ?? "");
       const name=accountName(props.data,id), stopped=stoppedReason(props.data,id,model);
       const calls=activityRows().filter(row=>row.route===props.route.alias && row.keyId===id && row.model===model && (row.state==="running" || row.state==="streaming"));
@@ -162,11 +175,15 @@ function RouteGroup(props:GroupProps): JSX.Element {
       const success=Math.max(0,...asRows(props.data?.model_success).filter(r=>r.key_id===id && r.served_model===model).map(r=>Date.parse(String(r.last_ok))).filter(Number.isFinite));
       const latency=props.recent.find(r=>r.provider_key_id===id && (r.served_model ?? r.model)===model && r.total_ms!=null)?.total_ms;
       const extras=[entry.max_concurrency ? `并发 ${entry.max_concurrency}` : "", ...asRows(entry.rules).map(r=>{const w=(r.window ?? {}) as Record<string,unknown>;return `${r.effect==="deny"?"关闭":"允许"} ${w.start}~${w.end}`;})].filter(Boolean).join(" · ");
-      return {entry,id,model,name,stopped,call,cool,success,latency,extras,share:total ? Math.round(Number(entry.weight ?? 1)*100/total) : 0};
+      return {entry,id,model,name,stopped,call,cool,success,latency,extras,fallback,rank,share:Math.round(shareInfo.percents[index] ?? 0)};
     });
   });
   const summary = computed(()=>{
-    if(props.route.strategy==="weighted") return `权重 ${entries().map(e=>`${e.share}%`).join(" · ") || "—"}`;
+    if(props.route.strategy==="weighted") {
+      const fallbackCount=entries().filter(e=>e.fallback).length;
+      const shares=entries().filter(e=>!e.fallback).map(e=>`${e.share}%`).join(" · ");
+      return `权重 ${shares || "—"}${fallbackCount ? ` · 兜底 ${fallbackCount}` : ""}`;
+    }
     if(props.route.strategy==="smart") {const last=entries().reduce<(ReturnType<typeof entries>)[number] | undefined>((best,e)=>e.success>(best?.success ?? 0)?e:best,undefined);return `最近成功 ${last ? `${last.name} · ${timeLabel(last.success)}` : "—"}`;}
     return `${props.route.strategy==="rotate" ? "轮询" : "顺序"} · ${entries().length} 个账号`;
   });
@@ -183,12 +200,12 @@ function RouteGroup(props:GroupProps): JSX.Element {
       <View testID={`route-head-${props.route.alias}`} onPress={props.toggle} style={{flex:1,minWidth:0,flexDirection:"row",alignItems:"center",gap:8,paddingHorizontal:12,height:40}}><Text class="text-xs text-foreground">{props.expanded?"▾":"▸"}</Text><Glyph name={props.route.alias} letters={2} /><Text class="text-[13px] text-foreground" style={{numberOfLines:1}}>{props.route.alias}</Text><If when={props.route.sticky === false}><Tag label="不粘性" /></If><If when={props.route.context_window != null}><Tag label={`${((props.route.context_window ?? 0)/1000).toFixed(1)}k`} /></If><If when={Boolean(props.data?.route_efforts?.[props.route.alias]?.length)}><Tag label={props.data?.route_efforts?.[props.route.alias]?.join(" / ") ?? ""} /></If><View style={{flex:1,minWidth:0}}/><Text class="text-[11px] text-muted-foreground" style={{numberOfLines:1,flexShrink:1}}>{summary()}</Text></View>
       <If when={props.manage&&!props.busy}><View style={{flexDirection:"row",alignItems:"center",gap:6,flexShrink:0}}><Button label="编辑" variant="quiet" onPress={props.edit}/><ConfirmButton label="删除" onConfirm={props.remove}/></View></If>
     </View>
-    <If when={props.expanded}><View style={{padding:6,gap:7}}><Each of={entries()} key="index">{(row,index)=><View testID={`route-entry-${props.route.alias}-${index()}`} onLayout={e=>drag.layout(index(),e.bounds.origin.y,e.bounds.size.height)} class={props.route.strategy==="smart" && index()===0 ? "bg-accent border border-border" : row().call ? "border border-foreground" : "border border-border"} style={{height:40,borderRadius:6,flexDirection:"row",alignItems:"center",gap:9,paddingHorizontal:9,opacity:(!row().call && (row().stopped || row().cool || row().entry.paused)) ? .55 : 1}}>
+    <If when={props.expanded}><View style={{padding:6,gap:7}}><Each of={entries()} key="index">{(row,index)=><View testID={`route-entry-${props.route.alias}-${index()}`} onLayout={e=>drag.layout(index(),e.bounds.origin.y,e.bounds.size.height)} class={row().call ? "border border-foreground" : row().fallback ? "bg-secondary border border-border" : props.route.strategy==="smart" && row().rank===0 ? "bg-accent border border-border" : "border border-border"} style={{height:40,borderRadius:6,flexDirection:"row",alignItems:"center",gap:9,paddingHorizontal:9,opacity:(!row().call && (row().stopped || row().cool || row().entry.paused)) ? .55 : 1}}>
       <InsertionLine index={index()} count={entries().length} slot={drag.insertion()}/>
-      <If when={props.route.strategy==="smart"}><Dot color={index()===0?"#0969da":"#d2d8df"} filled={index()===0} /></If>
-      <View style={{width:104,flexShrink:0,flexDirection:"row",alignItems:"center",gap:5}}><If when={props.route.strategy==="smart"} else={<><Tag label={props.route.strategy==="weighted"?`${row().share}%`:String(index()+1)}/><Text class="text-[11px] text-muted-foreground">{props.route.strategy==="weighted"?"权重":row().call?"当前":""}</Text></>}><Text class={row().stopped?"text-[11px] text-muted-foreground":row().cool?"text-[11px] text-warning":"text-[11px] text-success"} style={{numberOfLines:1}}>{`${row().stopped || (row().cool ? "冷却":"健康")} · ${row().latency==null?"—":`${row().latency}ms`}`}</Text></If></View>
-      <Glyph name={row().name} size={16}/><Text class="text-xs text-foreground" style={{maxWidth:200,flexShrink:1,numberOfLines:1}}>{row().name}</Text><Tag label={String(row().entry.label || row().model)}/><If when={Boolean(row().extras)}><Text class="text-[11px] text-muted-foreground" style={{numberOfLines:1,flexShrink:1}}>{row().extras}</Text></If><If when={Boolean(row().cool || row().stopped || row().entry.paused)}><Text class="text-[11px] text-warning" style={{numberOfLines:1,flexShrink:1}}>{[row().cool?`冷却至 ${timeLabel(row().cool)}`:"",row().stopped,row().entry.paused?"已暂停":""].filter(Boolean).join(" · ")}</Text></If><Dot color={row().call?"#20252a":row().cool?"#ca8a04":"#8a969e"} filled={Boolean(row().call || row().cool || row().stopped || row().entry.paused)}/><View style={{flex:1,minWidth:0}}/><Text class="text-[11px] text-muted-foreground" style={{numberOfLines:1,flexShrink:1}}>{row().call?(row().call?.state==="running"?"连接中":"接收中"):row().success&&!row().stopped&&!row().cool?timeLabel(row().success):""}</Text>
-      <If when={props.manage&&!props.busy} else={<If when={props.route.strategy==="smart"}><Tag label="自动选择" /></If>}><DragGrip id={`route-grip-${props.route.alias}-${index()}`} index={index()} drag={drag}/><View style={{flexDirection:"row",alignItems:"center",gap:9,flexShrink:0}}><Button label="↑" variant="quiet" disabled={index()===0} onPress={()=>update(index(),"up")}/><Button label="↓" variant="quiet" disabled={index()===entries().length-1} onPress={()=>update(index(),"down")}/><Button label={row().entry.paused?"恢复":"暂停"} variant="quiet" onPress={()=>update(index(),"pause")}/><If when={entries().length>1}><ConfirmButton label="×" confirmLabel="确认移除" onConfirm={()=>update(index(),"remove")}/></If></View></If>
+      <If when={props.route.strategy==="smart"}><Dot color={!row().fallback && row().rank===0?"#0969da":"#d2d8df"} filled={!row().fallback && row().rank===0} /></If>
+      <View style={{width:104,flexShrink:0,flexDirection:"row",alignItems:"center",gap:5}}><If when={props.route.strategy==="smart"} else={<><Tag label={row().fallback?"兜底":props.route.strategy==="weighted"?`${row().share}%`:String(row().rank+1)}/><Text class="text-[11px] text-muted-foreground">{row().fallback?"备用":props.route.strategy==="weighted"?"权重":row().call?"当前":""}</Text></>}><Text class={row().stopped?"text-[11px] text-muted-foreground":row().cool?"text-[11px] text-warning":"text-[11px] text-success"} style={{numberOfLines:1}}>{`${row().stopped || (row().cool ? "冷却":"健康")} · ${row().latency==null?"—":`${row().latency}ms`}`}</Text></If></View>
+      <Glyph name={row().name} size={16}/><Text class="text-xs text-foreground" style={{maxWidth:200,flexShrink:1,numberOfLines:1}}>{row().name}</Text><If when={row().fallback && props.route.strategy==="smart"}><Tag label="兜底" /></If><Tag label={String(row().entry.label || row().model)}/><If when={Boolean(row().extras)}><Text class="text-[11px] text-muted-foreground" style={{numberOfLines:1,flexShrink:1}}>{row().extras}</Text></If><If when={Boolean(row().cool || row().stopped || row().entry.paused)}><Text class="text-[11px] text-warning" style={{numberOfLines:1,flexShrink:1}}>{[row().cool?`冷却至 ${timeLabel(row().cool)}`:"",row().stopped,row().entry.paused?"已暂停":""].filter(Boolean).join(" · ")}</Text></If><Dot color={row().call?"#20252a":row().cool?"#ca8a04":"#8a969e"} filled={Boolean(row().call || row().cool || row().stopped || row().entry.paused)}/><View style={{flex:1,minWidth:0}}/><Text class="text-[11px] text-muted-foreground" style={{numberOfLines:1,flexShrink:1}}>{row().call?(row().call?.state==="running"?"连接中":"接收中"):row().success&&!row().stopped&&!row().cool?timeLabel(row().success):""}</Text>
+      <If when={props.manage&&!props.busy} else={<If when={props.route.strategy==="smart" && !row().fallback}><Tag label="自动选择" /></If>}><DragGrip id={`route-grip-${props.route.alias}-${index()}`} index={index()} drag={drag}/><View style={{flexDirection:"row",alignItems:"center",gap:9,flexShrink:0}}><Button label="↑" variant="quiet" disabled={index()===0} onPress={()=>update(index(),"up")}/><Button label="↓" variant="quiet" disabled={index()===entries().length-1} onPress={()=>update(index(),"down")}/><Button label={row().entry.paused?"恢复":"暂停"} variant="quiet" onPress={()=>update(index(),"pause")}/><If when={entries().length>1}><ConfirmButton label="×" confirmLabel="确认移除" onConfirm={()=>update(index(),"remove")}/></If></View></If>
     </View>}</Each></View></If>
   </View>;
 }

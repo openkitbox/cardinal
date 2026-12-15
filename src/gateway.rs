@@ -327,16 +327,31 @@ struct QuotaTokens {
 /// [`crate::activity::ActivitySink::quota_refreshed`] (the same signal the
 /// request-driven [`admin_ops::Admin::quotas`] sends), so connected GUIs
 /// re-read the freshly persisted snapshots instead of waiting for a manual
-/// refresh or a tab switch.
-async fn quota_prober(
+/// refresh or a tab switch. Each round also prunes expired
+/// `gateway_key_rests` rows (PG + the in-memory rest cache), keeping rest
+/// maintenance off the request path.
+struct QuotaProber {
     pool: sqlx::PgPool,
     smart_cache: relay::SmartCache,
     admin_snapshot: admin_ops::AdminSnapshot,
+    rest_cache: relay::RestCache,
     tokens: QuotaTokens,
     transport: transport::Transport,
     activity: crate::activity::ActivitySink,
     cancel: CancellationToken,
-) {
+}
+
+async fn quota_prober(prober: QuotaProber) {
+    let QuotaProber {
+        pool,
+        smart_cache,
+        admin_snapshot,
+        rest_cache,
+        tokens,
+        transport,
+        activity,
+        cancel,
+    } = prober;
     let mut ticker = tokio::time::interval(QUOTA_PROBE_INTERVAL);
     // Delay, not the default Burst: if a round ever runs past the interval, skip
     // the missed tick(s) and wait a full interval rather than firing rounds
@@ -365,6 +380,17 @@ async fn quota_prober(
                 // bootstrap document must be assembled again.
                 admin_snapshot.invalidate().await;
                 activity.quota_refreshed();
+            }
+            // Expired cooldown rows have no reader once `rest_until` passes;
+            // prune them at the round's low cadence (never on the request path).
+            match rest_cache.prune_expired().await {
+                Ok(0) => {}
+                Ok(deleted) => {
+                    tracing::debug!(deleted, "gateway key rests: expired rows pruned");
+                }
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "gateway key rest prune failed");
+                }
             }
           }
           // Shutdown: stop between rounds (a round in flight finishes; the pool
@@ -474,11 +500,12 @@ impl Gateway {
             crate::prices::start(core.pool.clone(), core.price_cache.clone());
             // Vendor-quota prober: keeps the snapshots the Smart route strategy ranks
             // by fresh (relay dispatch reads them from SmartCache per request).
-            let prober_handle = tokio::spawn(quota_prober(
-                core.pool.clone(),
-                core.smart_cache.clone(),
-                core.admin_snapshot.clone(),
-                QuotaTokens {
+            let prober_handle = tokio::spawn(quota_prober(QuotaProber {
+                pool: core.pool.clone(),
+                smart_cache: core.smart_cache.clone(),
+                admin_snapshot: core.admin_snapshot.clone(),
+                rest_cache: core.rest_cache.clone(),
+                tokens: QuotaTokens {
                     antigravity: Arc::clone(&core.antigravity_tokens),
                     kiro: Arc::clone(&core.kiro_tokens),
                     opencode: Arc::clone(&core.opencode_tokens),
@@ -487,10 +514,10 @@ impl Gateway {
                     workbuddy: Arc::clone(&core.workbuddy_tokens),
                     codex_version: core.codex_version.clone(),
                 },
-                core.transport.clone(),
-                core.activity.clone(),
-                core.prober_cancel.clone(),
-            ));
+                transport: core.transport.clone(),
+                activity: core.activity.clone(),
+                cancel: core.prober_cancel.clone(),
+            }));
             *prober_join = Some(prober_handle);
         }
         // Centralized dispatcher: owns all slot state and the pending queue,

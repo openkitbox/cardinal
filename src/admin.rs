@@ -45,7 +45,8 @@
 //! - `GET /api/keys/:id/quota` — re-probe ONE account's quota (archived/disabled keys included); `null` when no reading
 //! - `GET /api/routes`, `GET/PUT/DELETE /api/routes/:alias` — route = named list of (account, model) entries exposed to clients
 //!   as a model id; each entry names one account (`gateway_provider_keys` row) and the model it serves;
-//!   PUT body `{entries: [{key_id, model, paused?}], context_window?, strategy?}` (`paused` default false; a paused entry stays in the route but is never dispatched;
+//!   PUT body `{entries: [{key_id, model, paused?, fallback?}], context_window?, strategy?}` (`paused` default false; a paused entry stays in the route but is never dispatched;
+//!   `fallback` default false; a fallback entry is only dispatched after every primary entry is unavailable;
 //!   `strategy` = `ordered`|`smart`|`rotate`, absent = `ordered`;
 //!   `sticky` = session affinity for this route, absent = `true`;
 //!   400 when the body is malformed, a referenced key does not exist, or a (key, model) pair repeats). PUT is a full

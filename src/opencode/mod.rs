@@ -12,6 +12,7 @@ pub mod auth;
 mod go;
 pub mod login;
 
+pub use go::is_concurrency_limit;
 pub use go::is_opencode_go_url;
 
 use jiff::SignedDuration;

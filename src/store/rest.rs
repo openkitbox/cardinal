@@ -52,18 +52,13 @@ pub async fn clear_rest(pool: &PgPool, key_id: i64) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Relay success path: the key just proved healthy serving `model`, so drop its
-/// whole-key row and THIS model's row — other models' rows stand (a success on
-/// m2 says nothing about whether the plan serves m1).
-pub async fn clear_rest_for_model(pool: &PgPool, key_id: i64, model: &str) -> anyhow::Result<()> {
-    sqlx::query(
-        "DELETE FROM gateway_key_rests WHERE key_id = $1 AND (model IS NULL OR model = $2)",
-    )
-    .bind(key_id)
-    .bind(model)
-    .execute(pool)
-    .await?;
-    Ok(())
+/// Delete cooldown rows whose deadline has passed. Background maintenance only
+/// (the low-frequency quota prober); the request path never writes this table.
+pub async fn prune_expired_rests(pool: &PgPool) -> anyhow::Result<u64> {
+    let result = sqlx::query("DELETE FROM gateway_key_rests WHERE rest_until <= now()")
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected())
 }
 
 /// Clear the cooldowns of every key of one provider (idempotent).

@@ -10,12 +10,15 @@
 //!   deliberately Smart (see [`expand_direct`]);
 //! - a route expands to one candidate per entry, in the entries' STORED order
 //!   (the order the user arranged in the GUI); `ordering::order_ready` then
-//!   applies the route's strategy to that whole list — Ordered keeps it,
-//!   Rotate moves the cursor over it, Smart ranks it by quota;
+//!   splits fallback entries from primaries, applies the route's strategy to
+//!   the primaries only (Ordered keeps them, Rotate moves the cursor over them,
+//!   Smart ranks them by quota, Weighted scores them), and appends the
+//!   fallbacks in stored order;
 //! - a failure cools at its own granularity (whole key, or one (key, model)
 //!   pair for an unserved model — see `failover`); the dispatcher skips a
-//!   resting account at assignment time and waits for its expiry, so a resting
-//!   candidate is never sent.
+//!   resting or quota-blocked account at assignment time and waits for its
+//!   expiry, so such a candidate is never sent, and only tries fallbacks once
+//!   no primary can serve.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -63,6 +66,10 @@ pub struct Candidate {
     /// OpenAI speed tier configured on this route entry. Direct candidates and
     /// entries without a tier stay on Standard.
     pub service_tier: OpenAiServiceTier,
+    /// Fallback route entry: dispatched only after every non-fallback
+    /// candidate is unavailable; never ranked, weighted, or rotated with the
+    /// primary pool. Direct candidates are always primary.
+    pub fallback: bool,
 }
 
 impl Candidate {
@@ -221,6 +228,7 @@ pub fn expand_direct(
             default_effort: default,
             context_window,
             service_tier: OpenAiServiceTier::Standard,
+            fallback: false,
         };
         match skip {
             Some(reason) => excluded.push((candidate, reason)),
@@ -330,5 +338,6 @@ fn make_candidate(
         default_effort: default,
         context_window: model_context(key, model),
         service_tier: entry.service_tier.unwrap_or_default(),
+        fallback: entry.fallback,
     }
 }

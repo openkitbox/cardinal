@@ -8,6 +8,10 @@
 //! (`rate.?limit|too many requests|per.?(second|sec|minute|min)\b|\b[rt]pm\b|
 //! 频率|太频繁`) is documentary only: a 429 whose body carries no quota words IS
 //! a short rate limit, so the classifier never needs to look those words up.
+//! The 429 short-rate family is split by the pure concurrency classifier in
+//! `opencode::go`: concurrency refusals back off on a shorter capped ladder
+//! than generic rate limits. Both keep a per-key rate-failure streak whose
+//! bump only happens when no rest already covers the model.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -17,8 +21,11 @@ use jiff::{SignedDuration, Timestamp};
 use regex::Regex;
 
 use super::optional;
+use super::smart;
 use crate::protocol::openai_responses::ResponsesFailureDiagnostic;
 use crate::protocol::{ProtocolError, Terminal};
+use crate::quota::KeyQuota;
+use crate::quota::OpencodeStatusKind;
 use crate::upstream::cursor_tokens::CursorTokenError;
 use crate::upstream::kiro_tokens::KiroTokenError;
 use crate::upstream::openai_tokens::OpenaiTokenError;
@@ -194,6 +201,36 @@ impl AttemptError {
             _ => None,
         }
     }
+
+    /// Whether the attempt failed with the upstream's own HTTP 429. The
+    /// OpenCode Go failure path refreshes that account's exact status on this
+    /// verdict, so the check stays beside the failure taxonomy.
+    #[must_use]
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(
+            self,
+            Self::Transport(TransportError::Status { status: 429, .. })
+        )
+    }
+}
+
+/// Where a quota refusal's reset timestamp came from. A body-derived reset is
+/// untrusted vendor prose and is capped at [`MAX_QUOTA_REST`]; a reading from
+/// the vendor's own status endpoint is trusted up to
+/// [`MAX_TRUSTED_QUOTA_REST`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaResetSource {
+    Body,
+    TrustedStatus,
+}
+
+/// Which 429 family the upstream answered. Both are short rate limits (no
+/// exhausted allowance); concurrency refusals are transient capacity verdicts
+/// and back off on a shorter, lower-capped schedule than generic rate limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateLimitKind {
+    Generic,
+    Concurrency,
 }
 
 /// Why one attempt failed, as failover policy sees it.
@@ -203,11 +240,20 @@ pub enum Failure {
     Credit,
     /// Plan allowance used up: rest until a vendor-stated reset time when the
     /// refusal carries one (body timestamp, reset header, or Retry-After —
-    /// precedence in that order), capped at [`MAX_QUOTA_REST`]; 15min when it
-    /// says nothing of when.
-    Quota { reset_until: Option<Timestamp> },
-    /// Short rate limit: rest Retry-After (≤30min) else 1min.
-    Rate { retry_after: Option<SignedDuration> },
+    /// precedence in that order), capped at [`MAX_QUOTA_REST`] for body-derived
+    /// resets and [`MAX_TRUSTED_QUOTA_REST`] for trusted status readings;
+    /// 15min when it says nothing of when.
+    Quota {
+        reset_until: Option<Timestamp>,
+        source: QuotaResetSource,
+    },
+    /// Short rate limit: rest an explicit Retry-After (≤30min), else
+    /// exponential backoff off the per-key rate-failure streak (generic 5s
+    /// doubling to 300s, concurrency 2s doubling to 30s).
+    Rate {
+        retry_after: Option<SignedDuration>,
+        kind: RateLimitKind,
+    },
     /// The plan/channel does not serve THIS model: fail over, rest the
     /// (key, model) pair for a fixed 15min (deliberately NOT parsed from any
     /// resets_at the body may carry — the pairing matters
@@ -240,7 +286,8 @@ pub enum RestTarget {
 /// policy: an exhausted plan still rests until its reset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateLimitPolicy {
-    /// Rest the account (Retry-After, else 1min) and fail over. The default.
+    /// Rest the account (explicit Retry-After, else exponential backoff) and
+    /// fail over. The default.
     Rest,
     /// Never rest on a rate limit: retry the same account in place, then fail
     /// over to the next candidate with the account still eligible.
@@ -269,31 +316,83 @@ impl Failure {
         }
     }
 
+    /// Whether this failure must advance the key's failure generation so an
+    /// old in-flight success cannot clear the newer streak. Every key-blaming
+    /// class counts (Quota/Credit/Unserved/Other and every Rate, coalesced or
+    /// not); [`Self::Blameless`] and [`Self::Request`] leave the generation
+    /// alone because neither blames the account.
+    #[must_use]
+    pub fn marks_failure_generation(&self) -> bool {
+        !matches!(self, Self::Blameless | Self::Request)
+    }
+
+    /// Whether this failure advances the key's rate-failure streak. Only a
+    /// `Rest` rate limit with no rest already covering the model does: a
+    /// same-wave 429 behind an active cooldown must not escalate the backoff
+    /// again, and `RetryInPlace` never rests a rate limit.
+    #[must_use]
+    pub fn advances_rate_streak(&self, policy: RateLimitPolicy, has_active_rest: bool) -> bool {
+        matches!(self, Self::Rate { .. }) && policy == RateLimitPolicy::Rest && !has_active_rest
+    }
+
+    /// Whether this failure may extend a rest that is already active for the
+    /// model. Default rate backoff stands down (same-wave coalescing); an
+    /// explicit Retry-After or a trusted quota reset may still lengthen it.
+    #[must_use]
+    pub fn may_extend_active_rest(&self, policy: RateLimitPolicy) -> bool {
+        match self {
+            Self::Rate {
+                retry_after: None, ..
+            } if policy == RateLimitPolicy::Rest => false,
+            Self::Rate { .. } => true,
+            Self::Quota { .. } => true,
+            Self::Credit | Self::Unserved | Self::Blameless | Self::Request | Self::Other => true,
+        }
+    }
+
     /// The cooldown target; `None` = rest nobody. `consecutive_failures` is the
     /// key's consecutive-failure counter (after this bump) and only `Other` uses
-    /// it (the named classes have fixed durations and never bump the counter).
-    /// `now` anchors the Quota reset cap. `policy` only changes `Rate`: a
-    /// `RetryInPlace` account rests nobody on a rate limit.
+    /// it. `rate_failures` is the key's rate-limit streak (after this bump) and
+    /// only `Rate` default backoff uses it (an explicit Retry-After ignores the
+    /// streak). `now` anchors the Quota reset cap. `policy` only changes
+    /// `Rate`: a `RetryInPlace` account rests nobody on a rate limit.
     pub fn rest_target(
         &self,
         policy: RateLimitPolicy,
         consecutive_failures: u32,
+        rate_failures: u32,
         now: Timestamp,
     ) -> Option<RestTarget> {
         let key = |duration| Some(RestTarget::Key(duration));
         match self {
             Self::Rate { .. } if policy == RateLimitPolicy::RetryInPlace => None,
             Self::Credit => key(SignedDuration::from_mins(30)),
-            Self::Quota { reset_until } => key(match *reset_until {
-                // A vendor-stated reset is trusted up to MAX_QUOTA_REST (a
-                // week's window plus a day over); past that the word
-                // is wrong and the 15min re-probe is the honest answer.
-                Some(t) if t > now => (t - now).min(MAX_QUOTA_REST),
+            Self::Quota {
+                reset_until,
+                source,
+            } => key(match *reset_until {
+                // A vendor reset is trusted up to the cap for its provenance;
+                // past that the timestamp is wrong and the 15min re-probe is
+                // the honest answer.
+                Some(t) if t > now => {
+                    let cap = match source {
+                        QuotaResetSource::Body => MAX_QUOTA_REST,
+                        QuotaResetSource::TrustedStatus => MAX_TRUSTED_QUOTA_REST,
+                    };
+                    (t - now).min(cap)
+                }
                 _ => SignedDuration::from_mins(15),
             }),
-            Self::Rate { retry_after } => key(match retry_after {
-                Some(d) => (*d).min(SignedDuration::from_mins(30)),
-                None => SignedDuration::from_mins(1),
+            Self::Rate {
+                retry_after: Some(d),
+                ..
+            } => key((*d).min(SignedDuration::from_mins(30))),
+            Self::Rate {
+                retry_after: None,
+                kind,
+            } => key(match kind {
+                RateLimitKind::Generic => backoff_duration(5, 300, rate_failures),
+                RateLimitKind::Concurrency => backoff_duration(2, 30, rate_failures),
             }),
             Self::Unserved => Some(RestTarget::KeyModel(SignedDuration::from_mins(15))),
             Self::Blameless | Self::Request => None,
@@ -303,6 +402,12 @@ impl Failure {
             }
         }
     }
+}
+
+fn backoff_duration(base_secs: i64, cap_secs: i64, failures: u32) -> SignedDuration {
+    let shift = failures.saturating_sub(1).min(16);
+    let secs = base_secs.saturating_mul(1i64 << shift).min(cap_secs);
+    SignedDuration::from_secs(secs)
 }
 
 // ---------- word tables ----------
@@ -398,6 +503,7 @@ pub fn classify(error: &AttemptError) -> Failure {
                     retry_after: retry_after
                         .as_deref()
                         .and_then(crate::upstream::transport::parse_retry_after),
+                    kind: RateLimitKind::Generic,
                 },
                 _ => Failure::Other,
             };
@@ -502,23 +608,23 @@ pub fn classify(error: &AttemptError) -> Failure {
     if status == 429 {
         return if quota {
             Failure::Quota {
-                reset_until: body_reset(&text, now)
-                    .or(header_reset)
-                    .or_else(|| retry_after.map(|d| now + d.min(SignedDuration::from_hours(1)))),
+                reset_until: body_reset(&text, now).or(header_reset).or_else(|| {
+                    retry_after
+                        .and_then(|d| now.checked_add(d.min(SignedDuration::from_hours(1))).ok())
+                }),
+                source: QuotaResetSource::Body,
             }
         } else {
-            Failure::Rate {
-                retry_after: retry_after
-                    .or_else(|| header_reset.map(|t| (t - now).min(SignedDuration::from_mins(30)))),
-            }
+            rate_failure(&text, retry_after, header_reset, now)
         };
     }
     // 7. Quota words on any other status.
     if quota {
         return Failure::Quota {
-            reset_until: body_reset(&text, now)
-                .or(header_reset)
-                .or_else(|| retry_after.map(|d| now + d.min(SignedDuration::from_hours(1)))),
+            reset_until: body_reset(&text, now).or(header_reset).or_else(|| {
+                retry_after.and_then(|d| now.checked_add(d.min(SignedDuration::from_hours(1))).ok())
+            }),
+            source: QuotaResetSource::Body,
         };
     }
     // 8. Transferable statuses: auth-ish, request timeout, server errors, and
@@ -531,9 +637,71 @@ pub fn classify(error: &AttemptError) -> Failure {
     Failure::Request
 }
 
-/// The most a vendor-stated quota reset is trusted (a week's window plus a
+/// The most a body-derived quota reset is trusted (a week's window plus a
 /// day over). Enforced in `Failure::rest_target`.
 pub const MAX_QUOTA_REST: SignedDuration = SignedDuration::from_hours(24 * 8);
+
+/// The most a trusted vendor-status quota reset is trusted (a month's window
+/// plus a little slack for a next-period reading). Enforced in
+/// `Failure::rest_target`.
+pub const MAX_TRUSTED_QUOTA_REST: SignedDuration = SignedDuration::from_hours(24 * 32);
+
+/// A Retry-After-derived deadline capped before the timestamp add: an absurd
+/// header saturates `parse_retry_after` near `i64::MAX`, and adding that to
+/// `now` would overflow. The cap is the trusted quota ceiling because the
+/// longest consumer is a quota reset extended by Retry-After.
+#[must_use]
+pub fn retry_after_deadline(now: Timestamp, retry_after: SignedDuration) -> Option<Timestamp> {
+    now.checked_add(retry_after.min(MAX_TRUSTED_QUOTA_REST))
+        .ok()
+}
+
+/// A short-rate 429 verdict: missing quota words, the vendor's reset header
+/// ladder (Retry-After over reset header), and the concurrency/generic family.
+/// The body text is only asked one question here — is this the concurrency
+/// refusal — through the pure classifier in `opencode::go`.
+fn rate_failure(
+    text: &str,
+    retry_after: Option<SignedDuration>,
+    header_reset: Option<Timestamp>,
+    now: Timestamp,
+) -> Failure {
+    let kind = if crate::opencode::is_concurrency_limit(text) {
+        RateLimitKind::Concurrency
+    } else {
+        RateLimitKind::Generic
+    };
+    Failure::Rate {
+        retry_after: retry_after
+            .or_else(|| header_reset.map(|t| (t - now).min(SignedDuration::from_mins(30)))),
+        kind,
+    }
+}
+
+/// Rebuild the short-rate verdict for a 429 attempt. Used when a live vendor
+/// status read proves no allowance window is exhausted, so body quota words
+/// (if any) do not earn a quota rest.
+#[must_use]
+pub fn rate_failure_for_429(error: &AttemptError) -> Option<Failure> {
+    let AttemptError::Transport(TransportError::Status {
+        status: 429,
+        retry_after,
+        reset_header,
+        body,
+    }) = error
+    else {
+        return None;
+    };
+    let now = Timestamp::now();
+    let retry_after = retry_after
+        .as_deref()
+        .and_then(crate::upstream::transport::parse_retry_after);
+    let header_reset = reset_header
+        .as_deref()
+        .and_then(|raw| crate::upstream::transport::parse_reset_header(raw, now));
+    let text = String::from_utf8_lossy(body);
+    Some(rate_failure(&text, retry_after, header_reset, now))
+}
 
 /// A quota refusal's own word of when the allowance returns: Claude Code's
 /// "usage limit reached|<unix>" in the message text, the ChatGPT-style JSON
@@ -583,7 +751,9 @@ fn body_reset(text: &str, now: Timestamp) -> Option<Timestamp> {
         .and_then(serde_json::Value::as_i64)
         && secs > 0
     {
-        return Some(now + SignedDuration::from_secs(secs));
+        return now
+            .checked_add(SignedDuration::from_secs(secs.min(i64::MAX / 2)))
+            .ok();
     }
     if let Some(delay) = error
         .get("details")
@@ -600,30 +770,92 @@ fn body_reset(text: &str, now: Timestamp) -> Option<Timestamp> {
     None
 }
 
-/// Consecutive-failure registry, identity = the key alone. Drives `Other`
-/// backoff; cleared on success. Deleting a key may leave a stale entry here until the
-/// process restarts — negligible.
+/// Per-key failure streaks, identity = the key alone. Two independent
+/// counters: `consecutive` drives `Other` backoff and `rate` drives 429 rate
+/// backoff. Every key-blaming failure advances the key's generation (see
+/// [`Failure::marks_failure_generation`]: Blameless and Request are excluded);
+/// a success may clear the streaks only when no newer failure was recorded
+/// since the attempt began, so an old in-flight success cannot reset a newer
+/// failure's backoff level. Entries are kept after clearing (with zero
+/// counters) so the generation stays monotonic. Deleting a key may leave a
+/// stale entry here until the process restarts — negligible.
 pub struct Failures {
-    counts: dashmap::DashMap<i64, u32>,
+    entries: dashmap::DashMap<i64, FailureEntry>,
+}
+
+#[derive(Default)]
+struct FailureEntry {
+    consecutive: u32,
+    rate: u32,
+    generation: u64,
 }
 
 impl Failures {
     pub fn new() -> Self {
         Self {
-            counts: dashmap::DashMap::new(),
+            entries: dashmap::DashMap::new(),
         }
     }
 
-    /// Record one more consecutive failure, returning the new count (1-based).
-    pub fn bump(&self, key_id: i64) -> u32 {
-        let mut entry = self.counts.entry(key_id).or_insert(0);
-        *entry = entry.saturating_add(1);
-        *entry
+    /// The key's current failure generation. Capture this before the attempt;
+    /// a success clears only when it is still the current value.
+    pub fn generation(&self, key_id: i64) -> u64 {
+        self.entries
+            .get(&key_id)
+            .map_or(0, |entry| entry.generation)
     }
 
-    /// Reset the counter (a success breaks the streak).
+    /// Record one more consecutive (`Other`) failure, returning the new count
+    /// (1-based).
+    pub fn bump(&self, key_id: i64) -> u32 {
+        let mut entry = self.entries.entry(key_id).or_default();
+        entry.consecutive = entry.consecutive.saturating_add(1);
+        entry.generation = entry.generation.wrapping_add(1);
+        entry.consecutive
+    }
+
+    /// Record one more short-rate failure, returning the new streak (1-based).
+    pub fn bump_rate(&self, key_id: i64) -> u32 {
+        let mut entry = self.entries.entry(key_id).or_default();
+        entry.rate = entry.rate.saturating_add(1);
+        entry.generation = entry.generation.wrapping_add(1);
+        entry.rate
+    }
+
+    /// Advance the key's failure generation without touching either streak.
+    /// Called for every key-blaming failure at the start of the error path so
+    /// a success captured before it cannot clear a newer failure.
+    pub fn mark_failure(&self, key_id: i64) {
+        let mut entry = self.entries.entry(key_id).or_default();
+        entry.generation = entry.generation.wrapping_add(1);
+    }
+
+    /// The key's current rate-failure streak (0 when none).
+    pub fn rate_streak(&self, key_id: i64) -> u32 {
+        self.entries.get(&key_id).map_or(0, |entry| entry.rate)
+    }
+
+    /// Reset both streaks only if the generation captured before the attempt
+    /// is still current (no newer failure landed meanwhile).
+    pub fn clear_if_unchanged(&self, key_id: i64, generation: u64) -> bool {
+        match self.entries.get_mut(&key_id) {
+            Some(mut entry) if entry.generation == generation => {
+                entry.consecutive = 0;
+                entry.rate = 0;
+                true
+            }
+            Some(_) => false,
+            None => generation == 0,
+        }
+    }
+
+    /// Reset the streaks unconditionally (admin "clear cooldown"). The
+    /// generation is kept so in-flight successes stay harmless.
     pub fn clear(&self, key_id: i64) {
-        self.counts.remove(&key_id);
+        if let Some(mut entry) = self.entries.get_mut(&key_id) {
+            entry.consecutive = 0;
+            entry.rate = 0;
+        }
     }
 }
 
@@ -637,6 +869,10 @@ impl Default for Failures {
 /// registry plus the last-candidate retry pause base (test-injectable).
 pub struct Failover {
     failures: Failures,
+    /// Per-key failure-path rest gates: checking an active rest, advancing the
+    /// failure/rate streaks and publishing the new rest is one critical
+    /// section per key, so simultaneous 429s cannot all escalate the ladder.
+    rest_gates: dashmap::DashMap<i64, std::sync::Arc<tokio::sync::Mutex<()>>>,
     /// Learned per-upstream optional-field refusals (`relay::optional`).
     unfit: optional::Unfit,
     /// Base of the last-candidate retry pause schedule (pause = base << attempt).
@@ -647,6 +883,7 @@ impl Failover {
     pub fn new() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             failures: Failures::new(),
+            rest_gates: dashmap::DashMap::new(),
             unfit: optional::Unfit::new(),
             retry_pause: Duration::from_secs(1),
         })
@@ -654,6 +891,18 @@ impl Failover {
 
     pub fn failures(&self) -> &Failures {
         &self.failures
+    }
+
+    /// Serialize the failure-path rest decision for one key. Held only across
+    /// the active-rest check, streak bump and rest publication — never across
+    /// request sending or another key's work.
+    pub async fn lock_rest(&self, key_id: i64) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = self
+            .rest_gates
+            .entry(key_id)
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        gate.lock_owned().await
     }
 
     pub fn unfit(&self) -> &optional::Unfit {
@@ -668,5 +917,58 @@ impl Failover {
     #[doc(hidden)]
     pub fn set_retry_pause(&mut self, pause: Duration) {
         self.retry_pause = pause;
+    }
+}
+
+/// Refine an OpenCode Go 429 verdict from the freshly refreshed exact status.
+/// A future exhausted-window reset is a trusted quota rest (Retry-After may
+/// extend it, the 32-day cap still applies); an exhausted window without a
+/// valid future reset, or an unavailable subscription (`NoWindows` or
+/// `active_until` already past), becomes a conservative 15-minute quota
+/// fallback. Only a meter status that shows no exhaustion and a live
+/// subscription downgrades a body quota word to the short rate/concurrency
+/// path. An unavailable status keeps the body classification.
+#[must_use]
+pub fn refine_opencode_go_failure(
+    failure: Failure,
+    status: OpencodeStatusKind,
+    quota: Option<&KeyQuota>,
+    active_until: Option<Timestamp>,
+    retry_after: Option<SignedDuration>,
+    short_failure: Failure,
+    now: Timestamp,
+) -> Failure {
+    match status {
+        OpencodeStatusKind::Unavailable => failure,
+        OpencodeStatusKind::NoWindows => Failure::Quota {
+            reset_until: None,
+            source: QuotaResetSource::TrustedStatus,
+        },
+        OpencodeStatusKind::Meters => {
+            let windows = quota.map_or(&[][..], |quota| quota.windows.as_slice());
+            if let Some(reset) = smart::exhausted_reset(windows, now) {
+                // A later valid Retry-After extends the status's reset time.
+                let retry_deadline =
+                    retry_after.and_then(|duration| retry_after_deadline(now, duration));
+                let until = retry_deadline.map_or(reset, |retry| reset.max(retry));
+                return Failure::Quota {
+                    reset_until: Some(until),
+                    source: QuotaResetSource::TrustedStatus,
+                };
+            }
+            if smart::has_exhausted_window(windows)
+                || active_until.is_some_and(|until| until <= now)
+            {
+                return Failure::Quota {
+                    reset_until: None,
+                    source: QuotaResetSource::TrustedStatus,
+                };
+            }
+            if matches!(failure, Failure::Rate { .. } | Failure::Quota { .. }) {
+                short_failure
+            } else {
+                failure
+            }
+        }
     }
 }

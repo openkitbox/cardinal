@@ -133,17 +133,24 @@ pub fn parse_reset_header(raw: &str, now: Timestamp) -> Option<Timestamp> {
         };
         return t;
     }
-    // Single-unit duration: "<float><s|m|h>".
-    let (digits, unit) = raw.split_at(raw.len().saturating_sub(1));
-    let multiplier = match unit {
-        "s" => 1,
-        "m" => 60,
-        "h" => 3600,
-        _ => return None,
+    // Single-unit duration: "<float><s|m|h>". Strip an ASCII suffix instead
+    // of slicing at the last byte: a non-ASCII tail is not a char boundary.
+    let (digits, multiplier) = if let Some(digits) = raw.strip_suffix('s') {
+        (digits, 1)
+    } else if let Some(digits) = raw.strip_suffix('m') {
+        (digits, 60)
+    } else {
+        (raw.strip_suffix('h')?, 3600)
     };
     let secs = digits.parse::<f64>().ok()?;
-    (secs > 0.)
-        .then(|| now + SignedDuration::from_millis((secs * 1000. * multiplier as f64) as i64))
+    if secs > 0. {
+        // Checked add: an absurd header saturates the float→int cast near
+        // i64::MAX and would overflow `now + duration`.
+        let millis = (secs * 1000. * multiplier as f64) as i64;
+        now.checked_add(SignedDuration::from_millis(millis)).ok()
+    } else {
+        None
+    }
 }
 
 impl TransportError {

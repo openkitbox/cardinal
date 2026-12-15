@@ -1,16 +1,28 @@
 //! Routes page owns edits and writes; RouteStage only projects the snapshot.
 import { type JSX, Text, View, signal, cleanup, Scroll } from "nsh";
 import { Input } from "nsh/base";
-import { type AccountModel, type Bootstrap, type Gateway, type RequestRow, type RouteRow } from "../api";
+import { type AccountModel, type Bootstrap, type Gateway, type RequestRow, type RouteEntry, type RouteRow } from "../api";
 import { errorText } from "../format";
 import { notify } from "../toast";
 import { Field, OptionField } from "../forms";
 import { Button, PageBody, StateView } from "../ui";
 import { usePageActions } from "../page_actions";
-import { RouteStage, accountName, stoppedReason, useEntryDrag, DragGrip, InsertionLine } from "./route_stage";
+import { RouteStage, accountName, stoppedReason, useEntryDrag, DragGrip, InsertionLine, nonFallbackShares } from "./route_stage";
 
 interface RuleDraft { start:string; end:string; days:string; effect:"allow"|"deny" }
-interface EntryDraft { keyId:string; model:string; weight:string; label:string; concurrency:string; paused:boolean; tier:string; rules:RuleDraft[]; manual:boolean; }
+interface EntryDraft { keyId:string; model:string; weight:string; label:string; concurrency:string; paused:boolean; tier:string; rules:RuleDraft[]; fallback:boolean; manual:boolean; }
+interface EntryDraftInput {
+  key_id:string;
+  model:string;
+  weight?:number|string;
+  label?:string|null;
+  max_concurrency?:number|null;
+  paused?:boolean;
+  service_tier?:string;
+  fallback?:boolean;
+  rules?:Array<Record<string,unknown>>;
+  active_window?:Record<string,unknown>;
+}
 interface RouteDraft { original?:string; alias:string; strategy:string; sticky:boolean; context:string; note:string; efforts:string; initialEfforts:string; entries:EntryDraft[] }
 interface Picker { id:number; keyId?:number; open:boolean; loading:boolean; error:string; models?:AccountModel[]; request?:number }
 function ruleDays(value:string):number[]|undefined {
@@ -18,17 +30,17 @@ function ruleDays(value:string):number[]|undefined {
   if(!/^[1-7](?:\s*[,，]\s*[1-7]|\s+[1-7])*$/.test(value.trim()))throw Error("星期必须为 1–7 的整数，用逗号分隔");
   return value.trim().split(/[,，\s]+/).map(Number);
 }
-function entryDraft(value:Record<string,unknown>):EntryDraft {
-  const rules = Array.isArray(value.rules) ? value.rules as Record<string,unknown>[] : [];
-  const legacy = value.active_window as Record<string,unknown>|undefined;
-  return {manual:!value.key_id || !value.model,keyId:String(value.key_id ?? ""),model:String(value.model ?? ""),weight:String(value.weight ?? 1),label:String(value.label ?? ""),concurrency:String(value.max_concurrency ?? ""),paused:Boolean(value.paused),tier:String(value.service_tier ?? "standard"),rules:(rules.length ? rules : legacy ? [legacy] : []).map(rule=>{
+function entryDraft(value:EntryDraftInput):EntryDraft {
+  const rules = Array.isArray(value.rules) ? value.rules : [];
+  const legacy = value.active_window;
+  return {manual:!value.key_id || !value.model,keyId:String(value.key_id ?? ""),model:String(value.model ?? ""),weight:String(value.weight ?? 1),label:String(value.label ?? ""),concurrency:String(value.max_concurrency ?? ""),paused:Boolean(value.paused),tier:String(value.service_tier ?? "standard"),fallback:Boolean(value.fallback),rules:(rules.length ? rules : legacy ? [legacy] : []).map(rule=>{
     const window=(rule.window ?? rule) as Record<string,unknown>;
     return {start:String(window.start ?? "08:00"),end:String(window.end ?? "20:00"),days:Array.isArray(window.days)?window.days.join(","):"",effect:rule.effect==="deny"?"deny":"allow"};
   })};
 }
 function routeDraft(row?:RouteRow):RouteDraft {
   const efforts=(row?.efforts??[]).join(",");
-  return {original:row?.alias,alias:row?.alias ?? "",strategy:row?.strategy ?? "ordered",sticky:row?.sticky ?? true,context:String(row?.context_window ?? ""),note:row?.note ?? "",efforts,initialEfforts:efforts,entries:(row?.entries ?? []).map(entryDraft)};
+  return {original:row?.alias,alias:row?.alias ?? "",strategy:row?.strategy ?? "ordered",sticky:row?.sticky ?? true,context:String(row?.context_window ?? ""),note:row?.note ?? "",efforts,initialEfforts:efforts,entries:(row?.entries ?? []).map(entry=>entryDraft({...entry,key_id:String(entry.key_id)}))};
 }
 function routeBody(row:RouteRow, entries:RouteRow["entries"], efforts?:string[]):Record<string,unknown> {
   return {entries,strategy:row.strategy,sticky:row.sticky ?? true,context_window:row.context_window ?? null,note:row.note ?? null,...(efforts===undefined?{}:{efforts})};
@@ -111,7 +123,7 @@ export function RoutesPage(props:{gateway:Gateway;bootstrap:()=>Bootstrap|undefi
         if(!Number.isInteger(weight)||weight<1||weight>1000)throw Error("权重必须是 1–1000 的整数");
         if(!Number.isSafeInteger(key_id)||key_id<=0||!model)throw Error("请选择账号与模型");
         const identity=JSON.stringify([key_id,model]);if(seen.has(identity))throw Error("同一账号和模型不能重复");seen.add(identity);
-        const out:Record<string,unknown>={key_id,model,weight,label:entry.label.trim()||null,paused:entry.paused};
+        const out:RouteEntry={key_id,model,weight,label:entry.label.trim()||null,paused:entry.paused,fallback:entry.fallback};
         if(entry.concurrency.trim()) {const cap=Number(entry.concurrency);if(!Number.isSafeInteger(cap)||cap<1)throw Error("并发必须为正整数");out.max_concurrency=cap;}
         if(entry.tier!=="standard")out.service_tier=entry.tier;
         if(entry.rules.length)out.rules=entry.rules.map(rule=>({window:{start:rule.start,end:rule.end,days:ruleDays(rule.days)},effect:rule.effect}));
@@ -144,9 +156,12 @@ export function RoutesPage(props:{gateway:Gateway;bootstrap:()=>Bootstrap|undefi
   };
   const tierLabel=(tier:string)=>({standard:"标准",fast:"快速",priority:"快速",ultrafast:"极速"}[tier]??tier);
   const share=(index:number)=>{
-    const weights=draft()?.entries.map(e=>Number(e.weight))??[];
-    if(!weights.every(w=>Number.isInteger(w)&&w>=1&&w<=1000))return "输入有效权重后显示比例";
-    return `目标 ${((weights[index]??0)*100/weights.reduce((a,b)=>a+b,0)).toFixed(1)}%`;
+    const entries=draft()?.entries??[], entry=entries[index];
+    if(entry?.fallback)return "兜底：不参与权重分配";
+    const result=nonFallbackShares(entries);
+    if(!result.primaryCount)return "仅兜底条目";
+    if(!result.valid)return "输入有效权重后显示比例";
+    return `目标 ${(result.percents[index] ?? 0).toFixed(1)}%`;
   };
   return <PageBody>
     <If when={draft()!==null}>
@@ -159,12 +174,13 @@ export function RoutesPage(props:{gateway:Gateway;bootstrap:()=>Bootstrap|undefi
         <Line label="粘性"><Button label="开启" variant={draft()?.sticky?"primary":"quiet"} onPress={()=>draft.update(d=>d&&!busy()?{...d,sticky:true}:d)}/><Button label="关闭" variant={draft()?.sticky?"quiet":"primary"} onPress={()=>draft.update(d=>d&&!busy()?{...d,sticky:false}:d)}/><Text class="text-xs text-muted-foreground">同一会话优先复用上次成功的账号；关闭后完全不记录偏好，只按策略分配</Text></Line>
         <Line label="档位"><EditInput value={draft()?.efforts ?? ""} placeholder="low,medium,high" onChange={v=>patch("efforts",v)}/></Line>
         <If when={draft()?.strategy==="ordered"}><Text class="text-xs text-muted-foreground">列表顺序 = 派发顺序（用 ↑↓ 调整）</Text></If>
-        <If when={draft()?.strategy==="weighted"}><Text class="text-xs text-muted-foreground">权重为 1–1000 的整数，比例为全部条目的静态首选目标；冷却、并发限制及失败回退会改变实际分配。</Text></If>
+        <If when={draft()?.strategy==="weighted"}><Text class="text-xs text-muted-foreground">权重为 1–1000 的整数，比例仅按非兜底条目计算；兜底条目不参与，冷却、并发限制及失败回退会改变实际分配。</Text></If>
+        <Text class="text-xs text-muted-foreground">兜底条目仅在主池全部不可用时启用，不参与策略排序、权重与轮询</Text>
         <Text class="text-xs text-muted-foreground">路由模型（点下方选择行的模型 chip 添加）</Text>
         <If when={!draft()?.entries.length}><Text class="text-xs text-muted-foreground">还没有模型</Text></If>
         <Each of={draft()?.entries ?? []} key="index">{(entry,index)=><View testID={`route-edit-item-${index()}`} onLayout={e=>drag.layout(index(),e.bounds.origin.y,e.bounds.size.height)} class="border-t border-border" style={{gap:6,paddingTop:6}}>
           <InsertionLine index={index()} count={draft()?.entries.length??0} slot={drag.insertion()}/>
-          <View style={{flexDirection:"row",alignItems:"center",gap:6,flexWrap:"wrap"}}><DragGrip id={`route-edit-grip-${index()}`} index={index()} drag={drag}/><Button label="↑" variant="quiet" disabled={index()===0} onPress={()=>move(index(),-1)}/><Button label="↓" variant="quiet" disabled={index()+1===(draft()?.entries.length??0)} onPress={()=>move(index(),1)}/><Text class="text-xs text-foreground">{`${accountName(props.bootstrap(),Number(entry().keyId))} · ${entry().model}`}</Text><Text class="text-xs text-warning">{stoppedReason(props.bootstrap(),Number(entry().keyId),entry().model)}</Text><Button label={entry().paused?"恢复":"暂停"} variant="quiet" onPress={()=>patchEntry(index(),"paused",!entry().paused)}/><View style={{flex:1}}/><Button label="×" variant="quiet" onPress={()=>removeEntry(index())}/></View>
+          <View style={{flexDirection:"row",alignItems:"center",gap:6,flexWrap:"wrap"}}><DragGrip id={`route-edit-grip-${index()}`} index={index()} drag={drag}/><Button label="↑" variant="quiet" disabled={index()===0} onPress={()=>move(index(),-1)}/><Button label="↓" variant="quiet" disabled={index()+1===(draft()?.entries.length??0)} onPress={()=>move(index(),1)}/><Text class="text-xs text-foreground">{`${accountName(props.bootstrap(),Number(entry().keyId))} · ${entry().model}`}</Text><Text class="text-xs text-warning">{stoppedReason(props.bootstrap(),Number(entry().keyId),entry().model)}</Text><Button label={entry().paused?"恢复":"暂停"} variant="quiet" onPress={()=>patchEntry(index(),"paused",!entry().paused)}/><Button label="兜底" variant={entry().fallback?"primary":"quiet"} onPress={()=>patchEntry(index(),"fallback",!entry().fallback)}/><If when={entry().fallback}><Text class="text-[11px] text-warning">主池不可用时启用</Text></If><View style={{flex:1}}/><Button label="×" variant="quiet" onPress={()=>removeEntry(index())}/></View>
           <If when={entry().manual}><View style={{flexDirection:"row",gap:8}}><Field label="账号 id" value={entry().keyId} onChange={v=>patchEntry(index(),"keyId",v)} width={100}/><Field label="模型" value={entry().model} onChange={v=>patchEntry(index(),"model",v)} width={250}/></View></If>
           <Line label="标签"><EditInput width={200} value={entry().label} onChange={v=>patchEntry(index(),"label",v)}/><View style={{flex:1}}/><Text class="text-xs text-muted-foreground">并发（该账号在此路由上的上限）</Text><EditInput width={72} value={entry().concurrency} onChange={v=>patchEntry(index(),"concurrency",v)}/></Line>
           <Line label="权重"><EditInput width={72} value={entry().weight} onChange={v=>patchEntry(index(),"weight",v)}/><Text class="text-xs text-muted-foreground">{draft()?.strategy==="weighted"?share(index()):"当前策略不使用权重（保存时保留）"}</Text></Line>

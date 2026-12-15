@@ -94,15 +94,20 @@ impl Drop for DispatchTimeoutGuard {
 /// so the caller answers 500 immediately instead of waiting out the timeout.
 pub(super) struct DispatcherGone;
 
+/// Acquire a slot for the not-yet-attempted candidates. `order` indexes into
+/// the full candidate arrays; the returned index is absolute in those arrays,
+/// so an earlier primary skipped for capacity stays eligible after a later
+/// candidate fails while attempted candidates are excluded.
 pub(super) async fn acquire_remaining_candidate_slot(
     dispatcher: tokio::sync::mpsc::UnboundedSender<dispatcher::DispatchEvent>,
     queue_timeout: std::time::Duration,
-    start_index: usize,
+    order: Vec<usize>,
     slot_keys: &[(SlotKey, Option<SlotKey>)],
     caps: &[CandidateCaps],
+    primary_len: usize,
     cap_generation: u64,
 ) -> Result<Option<(usize, SlotGuard)>, DispatcherGone> {
-    if start_index >= slot_keys.len() {
+    if order.is_empty() {
         return Ok(None);
     }
     let request_id = next_dispatch_event_id();
@@ -110,9 +115,10 @@ pub(super) async fn acquire_remaining_candidate_slot(
     dispatcher
         .send(DispatchEvent::Request(DispatchRequest {
             id: request_id,
-            slot_keys: slot_keys[start_index..].to_vec(),
-            order: (0..slot_keys.len() - start_index).collect(),
-            caps: caps[start_index..].to_vec(),
+            slot_keys: slot_keys.to_vec(),
+            order,
+            caps: caps.to_vec(),
+            primary_len,
             cap_generation,
             reply: reply_tx,
         }))
@@ -121,7 +127,7 @@ pub(super) async fn acquire_remaining_candidate_slot(
     match tokio::time::timeout(queue_timeout, reply_rx).await {
         Ok(Ok(Some(assignment))) => {
             timeout_guard.disarm();
-            Ok(Some((start_index + assignment.index, assignment.slot)))
+            Ok(Some((assignment.index, assignment.slot)))
         }
         Ok(Ok(None)) | Err(_) => Ok(None),
         Ok(Err(_)) => Err(DispatcherGone),

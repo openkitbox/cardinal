@@ -5,17 +5,20 @@
 //! assembly point; this module only uses the registries it is handed.
 
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use dashmap::DashMap;
 use sqlx::PgPool;
+use tokio::sync::Mutex;
 
 use crate::admin_ops::KeyQuotaRow;
 use crate::capabilities::Build;
 use crate::credentials::AuthKind;
-use crate::quota::{self, KeyQuota};
+use crate::quota::{self, KeyQuota, OpencodeStatusKind};
 use crate::store;
 
 /// How rarely quota history is pruned of rows no chart can show. Probe rounds
@@ -23,9 +26,14 @@ use crate::store;
 /// stay bounded — a table-wide DELETE per round would be exactly the write
 /// amplification this gate exists to remove.
 const QUOTA_HISTORY_PRUNE_INTERVAL_MS: i64 = 60 * 60 * 1000;
-/// Leave room in the GUI's 30-second request budget for the normal usage read
-/// (up to 8 seconds) and response handling. Only the optional read is capped.
-const OPENCODE_SUBSCRIPTION_BUDGET: Duration = Duration::from_secs(18);
+/// Leave room in the GUI's 30-second request budget for the OpenCode Go
+/// status read (and its usage fallback), up to 8 seconds each, plus response
+/// handling. Only the optional OpenCode probe is capped.
+const OPENCODE_PROBE_BUDGET: Duration = Duration::from_secs(18);
+/// How long a relay-triggered OpenCode status refresh of one key is reused for
+/// simultaneous 429s: at most one probe per key per window, never a probe
+/// storm from a same-wave burst of refusals.
+const RELAY_STATUS_REFRESH_COALESCE: Duration = Duration::from_secs(2);
 
 /// Low-frequency gate for the quota-history prune: the instant (unix millis)
 /// from which the next prune may run. This is scheduling, not data — the rows,
@@ -248,6 +256,169 @@ fn is_commandcode(provider_name: &str) -> bool {
     crate::capabilities::provider_kind(provider_name).0 == "commandcode"
 }
 
+/// Attach a subscription validity end carried by a status read to a fallback
+/// usage quota. A missing fallback reading stays `None` (no fabricated quota).
+fn attach_active_until(
+    reading: Option<KeyQuota>,
+    active_until: Option<jiff::Timestamp>,
+) -> Option<KeyQuota> {
+    reading.map(|mut quota| {
+        quota.active_until = active_until;
+        quota
+    })
+}
+
+/// One relay-triggered OpenCode status read: the persisted/cached reading plus
+/// the exact status verdict used by the cooldown decision.
+#[derive(Clone)]
+pub(crate) struct OpencodeGoRefresh {
+    pub quota: Option<KeyQuota>,
+    pub status: OpencodeStatusKind,
+    /// The subscription's validity end from the exact status read, when it
+    /// carried one. Kept separately from `quota` so a status without meter
+    /// windows still lets the failure path see an ended subscription.
+    pub active_until: Option<jiff::Timestamp>,
+}
+
+/// The inputs of one OpenCode account probe. Grouped so the full admin
+/// fan-out and the relay's 429 refresh share one body, one token manager and
+/// one probe budget without drifting apart.
+pub(crate) struct OpencodeProbeInput<'a> {
+    pub pool: &'a PgPool,
+    pub transport: &'a crate::upstream::transport::Transport,
+    pub tokens: &'a crate::upstream::OpencodeTokens,
+    pub key_id: i64,
+    pub provider_name: &'a str,
+    pub base_url: &'a str,
+    pub dns: crate::upstream::Dns,
+    pub proxy: Option<&'a crate::upstream::ProxySpec>,
+}
+
+/// Probe one OpenCode account with the shared token manager and admin probe
+/// budget: exact Go console status when the provider is OpenCode Go, falling
+/// back to the usage endpoint when status is unavailable or has no usable
+/// meter window. Never reads a static api_key.
+async fn probe_opencode(input: &OpencodeProbeInput<'_>) -> OpencodeGoRefresh {
+    let deadline = Instant::now() + OPENCODE_PROBE_BUDGET;
+    match input
+        .tokens
+        .resolve(input.pool, input.key_id, input.proxy)
+        .await
+    {
+        Ok(bundle) => {
+            // OpenCode Go's console status is the exact primary reading
+            // (meters plus subscription validity). A status request/parse
+            // failure or a status with no usable meter windows both fall back
+            // once to the usage endpoint, carrying a valid active_until from
+            // the status when it reported one without windows. The 18-second
+            // relay probe budget leaves room for that intentional fallback.
+            let status = if quota::is_opencode_go(input.provider_name, input.base_url) {
+                quota::fetch_opencode_go_status(
+                    &bundle,
+                    input.dns,
+                    input.transport,
+                    input.proxy,
+                    deadline,
+                )
+                .await
+            } else {
+                None
+            };
+            let status_kind = match &status {
+                None => OpencodeStatusKind::Unavailable,
+                Some(status) if status.quota.is_some() => OpencodeStatusKind::Meters,
+                Some(_) => OpencodeStatusKind::NoWindows,
+            };
+            let active_until = status.as_ref().and_then(|status| status.active_until);
+            let quota = match status.and_then(|status| status.quota) {
+                Some(reading) => Some(reading),
+                None => {
+                    let reading = quota::fetch_quota(
+                        input.provider_name,
+                        input.base_url,
+                        &bundle.access_token,
+                        bundle.org_id.as_deref(),
+                        input.dns,
+                        input.transport,
+                        input.proxy,
+                    )
+                    .await;
+                    attach_active_until(reading, active_until)
+                }
+            };
+            OpencodeGoRefresh {
+                quota,
+                status: status_kind,
+                active_until,
+            }
+        }
+        Err(error) => {
+            // Quota is decorative: a credential-plane failure only costs this
+            // round's reading.
+            tracing::warn!(key_id = input.key_id, error = %error, "quota probe: OpenCode bearer unavailable");
+            OpencodeGoRefresh {
+                quota: None,
+                status: OpencodeStatusKind::Unavailable,
+                active_until: None,
+            }
+        }
+    }
+}
+
+type RefreshSlot = Arc<Mutex<Option<(Instant, OpencodeGoRefresh)>>>;
+
+/// One gate per key: simultaneous relay 429s for the same account coalesce
+/// behind it (one probe, then a short reuse window). Unrelated keys use
+/// unrelated slots; the lock is never held across another key's work.
+fn relay_status_gate(key_id: i64) -> RefreshSlot {
+    static GATES: OnceLock<DashMap<i64, RefreshSlot>> = OnceLock::new();
+    let gates = GATES.get_or_init(DashMap::new);
+    gates
+        .entry(key_id)
+        .or_insert_with(|| Arc::new(Mutex::new(None)))
+        .clone()
+}
+
+/// Refresh one OpenCode account's exact console status on a relay 429, along
+/// the same probe/persist/SmartCache path as the admin single-key refresh.
+/// Simultaneous 429s for one key share a single probe; the failure path may
+/// await this key's slot, never an unrelated key's.
+pub(crate) async fn refresh_opencode_go_status(
+    input: OpencodeProbeInput<'_>,
+    smart_cache: &crate::relay::SmartCache,
+) -> OpencodeGoRefresh {
+    let slot = relay_status_gate(input.key_id);
+    let mut slot_guard = slot.lock().await;
+    if let Some((at, cached)) = slot_guard.as_ref()
+        && at.elapsed() < RELAY_STATUS_REFRESH_COALESCE
+    {
+        return cached.clone();
+    }
+    // The per-key slot stays held across this key's probe and its own
+    // snapshot writes: waiters then observe the persisted/cached reading
+    // before deciding, and no other key or request send is gated by it.
+    let started_at = jiff::Timestamp::now();
+    let probe = probe_opencode(&input).await;
+    let probed_at = jiff::Timestamp::now();
+    match probe.quota.as_ref() {
+        Some(quota) => {
+            persist_quota_reading(input.pool, input.key_id, probed_at, quota).await;
+            smart_cache.refresh_one(input.key_id, probed_at, probe.quota.clone());
+        }
+        None => {
+            tracing::debug!(
+                key_id = input.key_id,
+                "relay OpenCode status refresh: no reading"
+            );
+            // A failed probe evicts at the instant the probe started, so a
+            // slow failure cannot erase a snapshot a prober published newer.
+            smart_cache.refresh_one(input.key_id, started_at, None);
+        }
+    }
+    *slot_guard = Some((Instant::now(), probe.clone()));
+    probe
+}
+
 /// One key's vendor read, with the vendor's own instant taken before any DB
 /// work. All token-manager and proxy rules stay in this single probe body so
 /// the full fan-out and the single-key refresh cannot drift apart.
@@ -281,46 +452,17 @@ pub(super) async fn probe_key_reading(
             quota::fetch_cursor_quota(pool, tokens, key, provider_dns, proxy).await
         }
         QuotaSource::Opencode(tokens) => {
-            let deadline = Instant::now() + OPENCODE_SUBSCRIPTION_BUDGET;
-            match tokens.resolve(pool, key_id, proxy).await {
-                Ok(bundle) => {
-                    // Read subscription first so it cannot delay publication of
-                    // a usage sample once that sample has been taken.
-                    let active_until = if quota::is_opencode_go(&provider.name, &provider.base_url)
-                    {
-                        quota::fetch_opencode_go_active_until(
-                            &bundle,
-                            provider_dns,
-                            transport,
-                            proxy,
-                            deadline,
-                        )
-                        .await
-                    } else {
-                        None
-                    };
-                    let mut reading = quota::fetch_quota(
-                        &provider.name,
-                        &provider.base_url,
-                        &bundle.access_token,
-                        bundle.org_id.as_deref(),
-                        provider_dns,
-                        transport,
-                        proxy,
-                    )
-                    .await;
-                    if let Some(quota) = reading.as_mut() {
-                        quota.active_until = active_until;
-                    }
-                    reading
-                }
-                Err(error) => {
-                    // Quota is decorative: a credential-plane failure
-                    // only costs this round's reading.
-                    tracing::warn!(key_id, error = %error, "quota probe: OpenCode bearer unavailable");
-                    None
-                }
-            }
+            let input = OpencodeProbeInput {
+                pool,
+                transport,
+                tokens: tokens.as_ref(),
+                key_id,
+                provider_name: &provider.name,
+                base_url: &provider.base_url,
+                dns: provider_dns,
+                proxy,
+            };
+            probe_opencode(&input).await.quota
         }
         QuotaSource::Openai {
             tokens,

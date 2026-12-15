@@ -46,6 +46,7 @@ mod quota_probe;
 #[path = "admin_ops/login.rs"]
 mod vendor_login;
 
+pub(crate) use quota_probe::{OpencodeProbeInput, refresh_opencode_go_status};
 pub use quota_probe::{QuotaProbeTokens, probe_all_quotas};
 pub use vendor_login::{
     CursorLoginError, OpenaiLoginError, OpenaiLoginRequest, OpenaiLoginTarget, OpencodeLoginError,

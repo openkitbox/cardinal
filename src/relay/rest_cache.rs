@@ -3,8 +3,11 @@
 //!
 //! This cache is the single live authority for "is this account resting".
 //! The dispatcher reads it on every assignment and waits on
-//! [`RestCache::notified`]; every mutation (insert, clear, startup load)
-//! wakes that wait, so an admin activation takes effect without polling.
+//! [`RestCache::notified`]; every mutation (insert, clear, prune, startup
+//! load) wakes that wait, so an admin activation takes effect without
+//! polling. A successful request never clears a rest (an old in-flight
+//! success must not erase a newer cooldown); rests end by expiry, admin clear
+//! or background pruning.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -121,37 +124,23 @@ impl RestCache {
         Ok(())
     }
 
-    /// Whether the key's whole-key rest or its `model` rest is cached. The map
-    /// is tiny and the scan allocates nothing. A poisoned lock answers `true`
-    /// so the caller falls through to the authoritative PG delete.
-    fn rests(&self, key_id: i64, model: &str) -> bool {
-        self.inner.read().map_or(true, |inner| {
-            inner
-                .keys()
-                .any(|(k, m)| *k == key_id && m.as_deref().is_none_or(|m| m == model))
-        })
-    }
-
-    /// Clear a key's whole-key rest + the named model's rest (write-through).
-    ///
-    /// Runs on every successful request, so a key with nothing to clear (the
-    /// normal case) returns without touching PG: the cache is write-through,
-    /// so a row absent from it is absent from PG.
-    pub async fn clear_for_model(&self, key_id: i64, model: &str) -> anyhow::Result<()> {
-        if !self.rests(key_id, model) {
-            return Ok(());
-        }
-        crate::store::clear_rest_for_model(&self.pool, key_id, model).await?;
-        {
+    /// Delete expired cooldown rows from PG and drop them from the in-memory
+    /// map. Called by the low-frequency background quota prober, never on the
+    /// request path. Returns the PG delete count.
+    pub async fn prune_expired(&self) -> anyhow::Result<u64> {
+        let deleted = crate::store::prune_expired_rests(&self.pool).await?;
+        let now = Timestamp::now();
+        let removed = {
             let mut inner = self
                 .inner
                 .write()
                 .map_err(|e| anyhow::anyhow!("rest cache lock poisoned: {e}"))?;
-            inner.remove(&(key_id, None));
-            inner.remove(&(key_id, Some(model.to_owned())));
+            retain_active(&mut inner, now)
+        };
+        if removed > 0 {
+            self.changed.notify_waiters();
         }
-        self.changed.notify_waiters();
-        Ok(())
+        Ok(deleted)
     }
 
     /// Clear ALL rest rows for a key (write-through).
@@ -183,4 +172,11 @@ impl RestCache {
     pub async fn list_all(&self) -> anyhow::Result<Vec<RestRow>> {
         crate::store::list_rests(&self.pool).await
     }
+}
+
+/// Drop expired rows from the in-memory map, returning how many were removed.
+fn retain_active(map: &mut RestMap, now: Timestamp) -> usize {
+    let before = map.len();
+    map.retain(|_, until| *until > now);
+    before - map.len()
 }

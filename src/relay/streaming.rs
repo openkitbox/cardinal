@@ -443,12 +443,14 @@ async fn commit_hold(
     commit_tx: &mut Option<tokio::sync::oneshot::Sender<HoldSignal>>,
     activity: &mut Option<PumpActivity>,
     wire: &mut bytes::BytesMut,
+    client_gone: &mut bool,
 ) {
     signal_hold(commit_tx, HoldSignal::Committed);
     if let Some(activity) = activity {
         activity.committed();
     }
     if !flush_hold(tx, hold, activity, wire).await {
+        *client_gone = true;
         tracing::info!(
             "client disconnected while flushing the commit buffer; delivering the truncation"
         );
@@ -490,6 +492,11 @@ pub(super) struct StreamOutcome {
     /// Post-commit upstream truncation note, recorded to the ledger's error
     /// column; None on a clean stream.
     pub(super) interrupted: Option<String>,
+    /// True only when the pump reached a normal upstream-ended completion;
+    /// false on client disconnect, server shutdown and early abort returns.
+    /// Independent from `interrupted` because client-gone clears the ledger
+    /// note while still not being a clean success for failure-streak reset.
+    pub(super) completed: bool,
 }
 
 /// Live-activity reporter for one streaming attempt: counts client-bound
@@ -585,7 +592,7 @@ pub(super) fn spawn_stream_pump(
 ) -> tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>> {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(32);
     tokio::spawn(async move {
-        let (usage, ttft_ms, captured, interrupted) =
+        let (usage, ttft_ms, captured, interrupted, completed) =
             drive_stream(&mut reader, pump, &tx, commit_tx, side).await;
         drop(reader); // release the upstream response
         drop(tx); // close the client stream
@@ -598,6 +605,7 @@ pub(super) fn spawn_stream_pump(
             ttft_ms,
             captured,
             interrupted,
+            completed,
         });
     });
     rx
@@ -621,6 +629,7 @@ async fn drive_stream(
     Option<i64>,
     Option<CapturedBody>,
     Option<String>,
+    bool,
 ) {
     let PumpSide {
         payload_log,
@@ -646,6 +655,10 @@ async fn drive_stream(
     // set only on the paths where the client's stream ends without the
     // upstream's own terminal frame.
     let mut interrupted: Option<String> = None;
+    // True only when the pump reaches a normal upstream-ended completion;
+    // error breaks, client gone, server shutdown and early abort returns leave
+    // it false.
+    let mut upstream_completed = false;
     let mut hold = Some(HoldState::new());
     let mut commit_tx = Some(commit_tx);
     // One SSE render buffer for the whole pump: every send freezes its bytes
@@ -665,7 +678,7 @@ async fn drive_stream(
                 // A client that left mid-hold never commits: stop, don't fail over.
                 if hold.is_some() && tx.is_closed() {
                     signal_hold(&mut commit_tx, HoldSignal::ClientGone);
-                    return (None, ttft_ms, captured, None);
+                    return (None, ttft_ms, captured, None, false);
                 }
                 let mut read = tokio::select! {
                     biased;
@@ -689,7 +702,15 @@ async fn drive_stream(
                 match read {
                     PumpRead::WindowExpired => {
                         // The wait cap commits the hold with whatever was buffered.
-                        commit_hold(tx, &mut hold, &mut commit_tx, &mut activity, &mut wire).await;
+                        commit_hold(
+                            tx,
+                            &mut hold,
+                            &mut commit_tx,
+                            &mut activity,
+                            &mut wire,
+                            &mut client_gone,
+                        )
+                        .await;
                     }
                     PumpRead::ServerStopped => {
                         // The HTTP surface stopped and cut this stream: settle
@@ -698,7 +719,7 @@ async fn drive_stream(
                         // left is not an upstream truncation.
                         if hold.is_some() {
                             signal_hold(&mut commit_tx, HoldSignal::ClientGone);
-                            return (None, ttft_ms, captured, None);
+                            return (None, ttft_ms, captured, None, false);
                         }
                         tracing::info!(
                             request_id = %request_id,
@@ -716,7 +737,7 @@ async fn drive_stream(
                                         Err(error) => {
                                             if hold.is_some() {
                                                 signal_hold(&mut commit_tx, HoldSignal::Aborted);
-                                                return (None, ttft_ms, captured, None);
+                                                return (None, ttft_ms, captured, None, false);
                                             }
                                             interrupted = Some(format!(
                                                 "invalid Cloud Code SSE payload: {error}"
@@ -731,7 +752,7 @@ async fn drive_stream(
                             // Normalized above; stop rather than panic if that
                             // invariant ever changes.
                             WireFrame::Aws(_) | WireFrame::Connect(_) => {
-                                return (None, ttft_ms, captured, None);
+                                return (None, ttft_ms, captured, None, false);
                             }
                         };
                         if payload_log {
@@ -755,7 +776,7 @@ async fn drive_stream(
                                         &mut commit_tx,
                                         HoldSignal::upstream_terminal(Terminal::Failed, &decoder),
                                     );
-                                    return (None, ttft_ms, captured, None);
+                                    return (None, ttft_ms, captured, None, false);
                                 }
                                 if deliver(
                                     tx,
@@ -776,7 +797,7 @@ async fn drive_stream(
                             }
                             if hold.is_some() {
                                 signal_hold(&mut commit_tx, HoldSignal::Aborted);
-                                return (None, ttft_ms, captured, None);
+                                return (None, ttft_ms, captured, None, false);
                             }
                             let message = "upstream stream contained an invalid frame";
                             for error_frame in decoder.stream_error_frames(message) {
@@ -810,7 +831,7 @@ async fn drive_stream(
                                     &mut commit_tx,
                                     HoldSignal::upstream_terminal(Terminal::Failed, &decoder),
                                 );
-                                return (None, ttft_ms, captured, None);
+                                return (None, ttft_ms, captured, None, false);
                             }
                             if deliver(
                                 tx,
@@ -838,6 +859,7 @@ async fn drive_stream(
                                     &mut commit_tx,
                                     &mut activity,
                                     &mut wire,
+                                    &mut client_gone,
                                 )
                                 .await;
                             }
@@ -866,6 +888,7 @@ async fn drive_stream(
                                     &mut commit_tx,
                                     &mut activity,
                                     &mut wire,
+                                    &mut client_gone,
                                 )
                                 .await;
                             } else {
@@ -874,7 +897,7 @@ async fn drive_stream(
                                     "stream ended before the commit point; aborting for failover"
                                 );
                                 signal_hold(&mut commit_tx, HoldSignal::Aborted);
-                                return (None, ttft_ms, captured, None);
+                                return (None, ttft_ms, captured, None, false);
                             }
                         }
                         // EOF without any closing signal (no finish_reason
@@ -903,6 +926,7 @@ async fn drive_stream(
                             }
                             interrupted = Some(message.to_owned());
                         }
+                        upstream_completed = decoder.wire_terminal_seen();
                         break;
                     }
                     PumpRead::Transport(error) => {
@@ -911,7 +935,7 @@ async fn drive_stream(
                                 "stream read failed before the commit point ({error}); aborting for failover"
                             );
                             signal_hold(&mut commit_tx, HoldSignal::Aborted);
-                            return (None, ttft_ms, captured, None);
+                            return (None, ttft_ms, captured, None, false);
                         }
                         tracing::warn!(
                             request_id = %request_id,
@@ -968,7 +992,7 @@ async fn drive_stream(
             while !done {
                 if hold.is_some() && tx.is_closed() {
                     signal_hold(&mut commit_tx, HoldSignal::ClientGone);
-                    return (None, ttft_ms, captured, None);
+                    return (None, ttft_ms, captured, None, false);
                 }
                 let mut read = tokio::select! {
                     biased;
@@ -998,14 +1022,22 @@ async fn drive_stream(
                 }
                 match read {
                     PumpRead::WindowExpired => {
-                        commit_hold(tx, &mut hold, &mut commit_tx, &mut activity, &mut wire).await;
+                        commit_hold(
+                            tx,
+                            &mut hold,
+                            &mut commit_tx,
+                            &mut activity,
+                            &mut wire,
+                            &mut client_gone,
+                        )
+                        .await;
                     }
                     PumpRead::ServerStopped => {
                         // Same as passthrough: settle now; the decoder's final
                         // usage below is still read.
                         if hold.is_some() {
                             signal_hold(&mut commit_tx, HoldSignal::ClientGone);
-                            return (None, ttft_ms, captured, None);
+                            return (None, ttft_ms, captured, None, false);
                         }
                         tracing::info!(
                             request_id = %request_id,
@@ -1022,7 +1054,7 @@ async fn drive_stream(
                                     Err(error) => {
                                         if hold.is_some() {
                                             signal_hold(&mut commit_tx, HoldSignal::Aborted);
-                                            return (None, ttft_ms, captured, None);
+                                            return (None, ttft_ms, captured, None, false);
                                         }
                                         interrupted = Some(format!(
                                             "invalid Cloud Code SSE payload: {error}"
@@ -1115,7 +1147,7 @@ async fn drive_stream(
                                     {
                                         if hold.is_some() {
                                             signal_hold(&mut commit_tx, HoldSignal::Aborted);
-                                            return (None, ttft_ms, captured, None);
+                                            return (None, ttft_ms, captured, None, false);
                                         }
                                         interrupted = Some("invalid upstream response".to_owned());
                                         let Ok(frames) = translator
@@ -1161,7 +1193,7 @@ async fn drive_stream(
                                     &mut commit_tx,
                                     HoldSignal::upstream_terminal(terminal_verdict, &upstream),
                                 );
-                                return (None, ttft_ms, captured, None);
+                                return (None, ttft_ms, captured, None, false);
                             }
                             interrupted = Some(
                                 "upstream Responses stream ended with an explicit terminal error"
@@ -1217,7 +1249,7 @@ async fn drive_stream(
                                 &mut commit_tx,
                                 HoldSignal::upstream_terminal(upstream.finish(), &upstream),
                             );
-                            return (None, ttft_ms, captured, None);
+                            return (None, ttft_ms, captured, None, false);
                         }
                         if terminal_at_eof {
                             // Settle once: a second terminal sighting never erases the hit.
@@ -1283,7 +1315,7 @@ async fn drive_stream(
                                 );
                                 if hold.is_some() {
                                     signal_hold(&mut commit_tx, HoldSignal::Aborted);
-                                    return (None, ttft_ms, captured, None);
+                                    return (None, ttft_ms, captured, None, false);
                                 }
                                 interrupted = Some("translated stream failed".to_owned());
                                 let frames = if translator.client() == ProtocolId::OpenAiChat {
@@ -1342,6 +1374,7 @@ async fn drive_stream(
                                     &mut commit_tx,
                                     &mut activity,
                                     &mut wire,
+                                    &mut client_gone,
                                 )
                                 .await;
                             }
@@ -1369,6 +1402,7 @@ async fn drive_stream(
                             if !tail_drained {
                                 drain_tail(reader, &mut upstream).await;
                             }
+                            upstream_completed = true;
                             done = true;
                         }
                     }
@@ -1393,6 +1427,7 @@ async fn drive_stream(
                                 } else {
                                     translator.close_after_eof(protocol::Terminal::Completed)
                                 };
+                                let close_ok = closed.is_ok();
                                 if let Ok(frames) = closed {
                                     if let Some(captured) = &mut captured {
                                         for frame in &frames {
@@ -1411,8 +1446,10 @@ async fn drive_stream(
                                     &mut commit_tx,
                                     &mut activity,
                                     &mut wire,
+                                    &mut client_gone,
                                 )
                                 .await;
+                                upstream_completed = close_ok;
                             } else if upstream.terminal_seen() {
                                 let verdict = upstream.finish();
                                 tracing::info!(
@@ -1423,13 +1460,13 @@ async fn drive_stream(
                                     &mut commit_tx,
                                     HoldSignal::upstream_terminal(verdict, &upstream),
                                 );
-                                return (None, ttft_ms, captured, None);
+                                return (None, ttft_ms, captured, None, false);
                             } else {
                                 tracing::info!(
                                     "translated stream ended before the commit point; aborting for failover"
                                 );
                                 signal_hold(&mut commit_tx, HoldSignal::Aborted);
-                                return (None, ttft_ms, captured, None);
+                                return (None, ttft_ms, captured, None, false);
                             }
                             break;
                         }
@@ -1449,6 +1486,7 @@ async fn drive_stream(
                         } else {
                             translator.close_after_eof(verdict)
                         };
+                        let close_ok = closed.is_ok();
                         if let Ok(frames) = closed {
                             if let Some(captured) = &mut captured {
                                 for frame in &frames {
@@ -1471,6 +1509,7 @@ async fn drive_stream(
                                 }
                             }
                         }
+                        upstream_completed = !missing_terminal && close_ok;
                         done = true;
                     }
                     PumpRead::Transport(error) => {
@@ -1479,7 +1518,7 @@ async fn drive_stream(
                                 "translated stream read failed before the commit point ({error}); aborting for failover"
                             );
                             signal_hold(&mut commit_tx, HoldSignal::Aborted);
-                            return (None, ttft_ms, captured, None);
+                            return (None, ttft_ms, captured, None, false);
                         }
                         tracing::warn!(
                             request_id = %request_id,
@@ -1525,12 +1564,20 @@ async fn drive_stream(
         }
     }
     // A client that left is not an upstream truncation: its stream's
-    // interruption note never reaches the ledger.
+    // interruption note never reaches the ledger. It is still not a clean
+    // completed stream for failure-streak reset.
     if client_gone {
         interrupted = None;
     }
+    let completed = stream_completed(upstream_completed, client_gone);
     let usage = usage.map(StreamUsage::from);
-    (usage, ttft_ms, captured, interrupted)
+    (usage, ttft_ms, captured, interrupted, completed)
+}
+
+/// A normal upstream completion is clean only when the client did not leave
+/// (or the server did not cut the stream) before the upstream finished.
+fn stream_completed(upstream_completed: bool, client_gone: bool) -> bool {
+    upstream_completed && !client_gone
 }
 
 /// Send one post-commit frame to the client. After the first failed send the

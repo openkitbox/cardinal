@@ -91,8 +91,8 @@ pub use request::{
     list_recent_requests, request_row_anchor,
 };
 pub use rest::{
-    ActiveRestRow, RestRow, active_rest_rows, clear_provider_rests, clear_rest,
-    clear_rest_for_model, insert_rest, list_rests,
+    ActiveRestRow, RestRow, active_rest_rows, clear_provider_rests, clear_rest, insert_rest,
+    list_rests, prune_expired_rests,
 };
 pub use route::{EffortsUpdate, RouteSpec, delete_route, get_route, list_routes, put_route};
 pub use usage::{

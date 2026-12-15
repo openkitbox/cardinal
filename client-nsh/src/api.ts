@@ -38,9 +38,21 @@ export interface AccountModel {
   service_tiers?: string[];
 }
 
+export interface RouteEntry {
+  key_id: number;
+  model: string;
+  weight?: number;
+  label?: string | null;
+  paused?: boolean;
+  max_concurrency?: number | null;
+  service_tier?: string;
+  rules?: Array<Record<string, unknown>>;
+  fallback?: boolean;
+}
+
 export interface RouteRow {
   alias: string;
-  entries: Array<Record<string, unknown>>;
+  entries: RouteEntry[];
   strategy: string;
   note?: string | null;
   context_window?: number | null;
