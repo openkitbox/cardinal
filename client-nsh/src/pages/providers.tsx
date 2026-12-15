@@ -24,6 +24,8 @@ import {
   providerTitle,
   type AccountView,
 } from "./account_cards";
+import { useAccountDrag } from "./account_drag";
+import { reorderVisible, type CardDrop } from "./account_order";
 import {
   AccountForm,
   type AccountDraft,
@@ -827,6 +829,15 @@ export function ProvidersPage(props: {
     [ids[index], ids[target]] = [ids[target]!, ids[index]!];
     void run(() => props.gateway.reorderKeys(ids));
   };
+  const canReorder = computed(() => !list() && filter() === "all" && draft() === null && !busy());
+  const dropCard = (dragged: number, drop: CardDrop) => {
+    if (!canReorder()) return;
+    const all = rows().map((r) => r.key.id);
+    const order = reorderVisible(all, visible().map((r) => r.key.id), dragged, drop.id, drop.side);
+    if (order.every((id, index) => id === all[index])) return;
+    void run(() => props.gateway.reorderKeys(order));
+  };
+  const drag = useAccountDrag(() => visible().map((r) => r.key.id), () => !canReorder(), dropCard);
   const activate = (row: AccountView) => {
     if (busy()) return;
     menu.set(null);
@@ -1145,6 +1156,8 @@ export function ProvidersPage(props: {
                       busy={busy()}
                       timezone={props.timezone}
                       resetActions={props.resetActions}
+                      drag={drag}
+                      reorder={canReorder()}
                     />
                   }
                 >

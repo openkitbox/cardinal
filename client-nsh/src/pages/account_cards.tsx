@@ -5,6 +5,7 @@ import { activityInflight } from "../activity";
 import { displayOffsetMinutes, displayTimestamp } from "../format";
 import { windowTrend, quotaBand, resetLine, shortDate, type Trend as TrendData } from "./account_trend";
 import { Meter } from "../design";
+import { AccountDragGrip, type AccountDragHandle } from "./account_drag";
 import { CodexResetButton, CodexResetStatus, type CodexResetActions } from "./codex_reset";
 import anthropic from "../../assets/providers/anthropic.svg";
 import commandcode from "../../assets/providers/commandcode.svg";
@@ -493,15 +494,36 @@ export function AccountCard(props: {
   busy: boolean;
   timezone?: string;
   resetActions: CodexResetActions;
+  drag?: AccountDragHandle;
+  reorder?: boolean;
 }): JSX.Element {
   const tags = () => variants(props.row.provider);
   const models = () => props.row.key.allowed_models ?? [];
+  const hovered = signal(false);
   return (
     <View
       testID={`account-${props.row.key.id}`}
       class="bg-card border border-border rounded-(--radius-card)"
-      style={{ width: props.width, minHeight: 326, padding: 13, gap: 8, opacity: !props.row.key.enabled || props.row.provider?.enabled === false ? 0.6 : 1 }}
+      onLayout={e => props.drag?.layout(props.row.key.id, e.bounds.origin.x, e.bounds.origin.y, e.bounds.size.width, e.bounds.size.height)}
+      onMouseEnter={() => hovered.set(true)}
+      onMouseLeave={() => hovered.set(false)}
+      style={{ width: props.width, minHeight: 326, padding: 13, gap: 8, position: "relative", opacity: props.drag?.dragging() === props.row.key.id ? 0.4 : !props.row.key.enabled || props.row.provider?.enabled === false ? 0.6 : 1 }}
     >
+      <If when={props.reorder === true && props.drag !== undefined}>
+        <AccountDragGrip
+          id={props.row.key.id}
+          drag={props.drag!}
+          visible={hovered() || props.drag?.dragging() === props.row.key.id}
+          active={props.drag?.dragging() === props.row.key.id}
+        />
+        <If when={props.drag?.target()?.id === props.row.key.id && props.drag?.dragging() !== props.row.key.id}>
+          <View
+            testID={`account-drop-line-${props.row.key.id}-${props.drag?.target()?.side}`}
+            class="bg-primary"
+            style={{ position: "absolute", top: 0, bottom: 0, width: 2, zIndex: 2, ...(props.drag?.target()?.side === "before" ? { left: -9 } : { right: -9 }) }}
+          />
+        </If>
+      </If>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
         <View style={{ flex: 1, minWidth: 0 }}>
           <Label row={props.row} />

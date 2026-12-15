@@ -84,7 +84,7 @@ async function reload(source: "manual" | "fallback" | "quota" | "reset" = "manua
   refreshInFlight = mine;
   quotaPending = false;
   if (source === "manual" || source === "reset") manualRefresh = mine;
-  loading.set(true);
+  if (bootstrap() === undefined) loading.set(true);
   error.set("");
   const slotRequest = beginActivitySnapshot();
   try {
