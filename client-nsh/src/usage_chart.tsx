@@ -91,7 +91,7 @@ function stats(a: Aggregate, metric: Metric, total: number, sales: boolean): str
   if(metric!=="金额" && a.cost_usd!==null) values.push(`$${a.cost_usd.toFixed(2)}`);
   if(sales && metric!=="营收" && a.charged_microus>0) values.push(`营收 ${money(a.charged_microus)}`);
   if(a.decode_ms) values.push(`${(1000*a.timed_output/a.decode_ms).toFixed(1)}t/s`);
-  values.push(`缓存 ${a.input_tokens>0 ? `${(100*a.cached_input_tokens/a.input_tokens).toFixed(0)}%` : "—"}`);
+  values.push(`缓存 ${a.input_tokens>0 ? `${(100*a.cached_input_tokens/a.input_tokens).toFixed(1)}%` : "—"}`);
   return values.join(" · ");
 }
 export interface TrendSnapshot { rows:readonly Record<string,unknown>[]; range:ResolvedRange; split:string }
