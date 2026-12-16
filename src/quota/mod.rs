@@ -17,6 +17,8 @@
 //! generic endpoint below deliberately does not handle it). Command Code's
 //! billing period and allowance come from its account endpoints through the
 //! dedicated [`fetch_commandcode_quota`] path, likewise not the generic one.
+//! OpenKodo (`kodo` / `openkodo`) exposes its plan's 5-hour, 7-day and monthly
+//! meters through `/api/plugin/usage`.
 //! Any other name has no vendor source and falls back to a speculative sub2api
 //! relay probe (`/v1/usage`) — except the official vendors (anthropic, openai,
 //! gemini, kiro), whose APIs expose no key balance.
@@ -40,6 +42,7 @@ mod kimi;
 mod kiro;
 mod openai_codex;
 mod opencode;
+mod openkodo;
 mod sub2api;
 mod workbuddy;
 pub mod zcode;

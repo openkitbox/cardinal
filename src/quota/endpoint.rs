@@ -9,6 +9,7 @@ use super::glm::parse_glm_quota;
 use super::kimi::parse_kimi_balance;
 use super::kimi::parse_kimi_code_usages;
 use super::opencode::parse_opencode_go_quota;
+use super::openkodo::parse_openkodo_quota;
 use super::sub2api::parse_sub2api_usage;
 
 /// One probe attempt's budget (mirrors `probe`'s model-list probing).
@@ -172,6 +173,14 @@ fn quota_endpoint(provider_name: &str, base_url: &str) -> Option<Endpoint> {
             parse: parse_opencode_go_quota,
         },
         ("opencode", _) => return None,
+        // OpenKodo's plugin endpoint exposes the plan's 5h / 7d / monthly
+        // windows for the static key's account.
+        ("kodo" | "openkodo", _) => Endpoint {
+            url: format!("{origin}/api/plugin/usage"),
+            bare_auth: false,
+            speculative: false,
+            parse: parse_openkodo_quota,
+        },
         // Command Code's account reading needs four endpoints in sequence (the
         // billing period lives on the subscription, not on the credits answer),
         // which this single-request table cannot express. The dedicated
