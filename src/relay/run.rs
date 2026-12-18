@@ -1064,12 +1064,15 @@ pub async fn dispatch_at(
                 key_id: Some(candidate.key.id),
                 stream: request.stream,
             });
-            // The client-closed watchdog covers the in-flight attempt only: once
-            // `attempt` returns, the pump owns client-gone (pre-commit via its own
-            // hold verdict, post-commit via the stream) and the arm below writes
-            // the row. Scoped to this block so the borrows end before `effort` /
-            // `request_id` move into the streaming accounting task.
-            let settled = {
+            // The client-closed watchdog covers the attempt until its result
+            // has an owner. A streaming attempt is not settled when the 200
+            // headers return: the pump's commit verdict is the handoff point,
+            // and the dispatcher still owns the live row and slot until then.
+            // Keeping the guard armed across `commit_rx.await` means a client
+            // that disconnects during the hold still closes the row and queues
+            // the abandoned row. Scoped to this block so the borrows end before
+            // `effort` / `request_id` move into the streaming accounting task.
+            let outcome: Result<AttemptSuccess, failover::AttemptError> = {
                 let mut watchdog = AbandonGuard {
                     request_id: &request_id,
                     provider: provider.name.as_str(),
@@ -1191,97 +1194,99 @@ pub async fn dispatch_at(
                     codex_failed_terminal_retries != 0,
                 )
                 .await;
-                watchdog.disarm();
-                settled
-            };
-            // Streaming hold: a streaming attempt counts as
-            // successful only past the pump's commit point — the 200 headers alone
-            // no longer lock the attempt in. Before the commit point, an upstream
-            // death is an ordinary transferable failure and the client never saw a
-            // byte; the dispatcher slot guards stay here through the failure path (so
-            // a last-candidate retry keeps holding them) and move to the pump only
-            // on commit.
-            let outcome: Result<AttemptSuccess, failover::AttemptError> = match settled {
-                Ok(RelayOutcome::Json {
-                    status,
-                    body,
-                    observed,
-                }) => Ok(AttemptSuccess::Json {
-                    status,
-                    body,
-                    observed,
-                }),
-                Ok(RelayOutcome::Stream {
-                    status,
-                    reader,
-                    pump,
-                    cursor,
-                }) => {
-                    let (usage_tx, usage_rx) = tokio::sync::oneshot::channel();
-                    let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
-                    // The slot moves into the pump only on commit: until then a
-                    // failed attempt still holds it here for failover.
-                    let (slot_tx, slot_rx) = tokio::sync::oneshot::channel();
-                    // Response-body accumulator, one per streaming attempt (an
-                    // aborted attempt's buffer is dropped unread with the outcome).
-                    let captured = capture.as_ref().map(|_| CapturedBody::new());
-                    let frames = spawn_stream_pump(
+                match settled {
+                    Ok(RelayOutcome::Json {
+                        status,
+                        body,
+                        observed,
+                    }) => {
+                        watchdog.disarm();
+                        Ok(AttemptSuccess::Json {
+                            status,
+                            body,
+                            observed,
+                        })
+                    }
+                    Ok(RelayOutcome::Stream {
+                        status,
                         reader,
                         pump,
-                        usage_tx,
-                        commit_tx,
-                        slot_rx,
-                        PumpSide {
-                            payload_log: request.payload_log,
-                            captured,
-                            activity: Some((activity.clone(), seq)),
-                            started,
-                            request_id: request_id.clone(),
-                            // A billed caller is charged for what the upstream
-                            // generated, even past a client hang-up.
-                            on_client_gone: if billing::needs_price(principal) {
-                                OnClientGone::DrainUsage
-                            } else {
-                                OnClientGone::Stop
+                        cursor,
+                    }) => {
+                        let (usage_tx, usage_rx) = tokio::sync::oneshot::channel();
+                        let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
+                        // The slot moves into the pump only on commit: until then a
+                        // failed attempt still holds it here for failover.
+                        let (slot_tx, slot_rx) = tokio::sync::oneshot::channel();
+                        // Response-body accumulator, one per streaming attempt (an
+                        // aborted attempt's buffer is dropped unread with the outcome).
+                        let captured = capture.as_ref().map(|_| CapturedBody::new());
+                        let frames = spawn_stream_pump(
+                            reader,
+                            pump,
+                            usage_tx,
+                            commit_tx,
+                            slot_rx,
+                            PumpSide {
+                                payload_log: request.payload_log,
+                                captured,
+                                activity: Some((activity.clone(), seq)),
+                                started,
+                                request_id: request_id.clone(),
+                                // A billed caller is charged for what the upstream
+                                // generated, even past a client hang-up.
+                                on_client_gone: if billing::needs_price(principal) {
+                                    OnClientGone::DrainUsage
+                                } else {
+                                    OnClientGone::Stop
+                                },
+                                server_stopped: server_stopped.clone(),
                             },
-                            server_stopped: server_stopped.clone(),
-                        },
-                    );
-                    match commit_rx.await {
-                        Ok(HoldSignal::Committed) => {
-                            // Locked in: the pump now owns the slot and releases it
-                            // when the upstream read ends, not when the client's
-                            // response body is dropped. A failed send (the pump
-                            // task already died) returns the guard, which drops
-                            // here and releases the slot.
-                            if let Some(guard) = slot.take() {
-                                let _ = slot_tx.send(guard);
+                        );
+                        let verdict = commit_rx.await;
+                        // The verdict has an owner from here on: a committed stream
+                        // hands the End to the settlement task; every error arm is
+                        // handled synchronously by the dispatcher below.
+                        watchdog.disarm();
+                        match verdict {
+                            Ok(HoldSignal::Committed) => {
+                                // Locked in: the pump now owns the slot and releases it
+                                // when the upstream read ends, not when the client's
+                                // response body is dropped. A failed send (the pump
+                                // task already died) returns the guard, which drops
+                                // here and releases the slot.
+                                if let Some(guard) = slot.take() {
+                                    let _ = slot_tx.send(guard);
+                                }
+                                Ok(AttemptSuccess::Stream {
+                                    status,
+                                    frames,
+                                    usage_rx,
+                                    cursor,
+                                })
                             }
-                            Ok(AttemptSuccess::Stream {
-                                status,
-                                frames,
-                                usage_rx,
-                                cursor,
-                            })
+                            // A dropped verdict channel means the pump panicked: nothing
+                            // reached the client either way, so it reads as an abort.
+                            Ok(HoldSignal::Aborted) | Err(_) => {
+                                Err(failover::AttemptError::AbortedStream)
+                            }
+                            Ok(HoldSignal::UpstreamTerminal {
+                                terminal,
+                                diagnostic,
+                            }) => Err(failover::AttemptError::UpstreamTerminal {
+                                terminal,
+                                codex_diagnostic: if codex { diagnostic } else { None },
+                            }),
+                            Ok(HoldSignal::ClientGone) => Err(failover::AttemptError::Transport(
+                                transport::TransportError::ClientGone,
+                            )),
                         }
-                        // A dropped verdict channel means the pump panicked: nothing
-                        // reached the client either way, so it reads as an abort.
-                        Ok(HoldSignal::Aborted) | Err(_) => {
-                            Err(failover::AttemptError::AbortedStream)
-                        }
-                        Ok(HoldSignal::UpstreamTerminal {
-                            terminal,
-                            diagnostic,
-                        }) => Err(failover::AttemptError::UpstreamTerminal {
-                            terminal,
-                            codex_diagnostic: if codex { diagnostic } else { None },
-                        }),
-                        Ok(HoldSignal::ClientGone) => Err(failover::AttemptError::Transport(
-                            transport::TransportError::ClientGone,
-                        )),
+                    }
+                    Err(error) => {
+                        watchdog.disarm();
+                        Err(error)
                     }
                 }
-                Err(error) => Err(error),
             };
             match outcome {
                 Ok(AttemptSuccess::Json {

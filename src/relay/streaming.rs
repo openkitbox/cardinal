@@ -419,14 +419,15 @@ async fn flush_hold(
 }
 
 /// Send the commit verdict exactly once; after that (or if the dispatcher
-/// stopped listening) the send is a no-op.
+/// stopped listening). Returns whether the dispatcher actually received it.
 fn signal_hold(
     commit_tx: &mut Option<tokio::sync::oneshot::Sender<HoldSignal>>,
     signal: HoldSignal,
-) {
+) -> bool {
     if let Some(tx) = commit_tx.take() {
-        let _ = tx.send(signal);
+        return tx.send(signal).is_ok();
     }
+    false
 }
 
 /// Commit the hold: signal FIRST, then flush. The frame channel holds 32
@@ -445,7 +446,17 @@ async fn commit_hold(
     wire: &mut bytes::BytesMut,
     client_gone: &mut bool,
 ) {
-    signal_hold(commit_tx, HoldSignal::Committed);
+    if !signal_hold(commit_tx, HoldSignal::Committed) {
+        // The dispatcher future was dropped while the attempt was held (the
+        // client went away): its abandonment guard already ended the live row
+        // and queued the abandoned request. Nobody owns the response or the
+        // settlement, so drop the held frames instead of publishing a stale
+        // `first` event after that `end`.
+        *activity = None;
+        *client_gone = true;
+        let _ = hold.take();
+        return;
+    }
     if let Some(activity) = activity {
         activity.committed();
     }
@@ -1654,5 +1665,46 @@ async fn send_frame(
             std::io::ErrorKind::TimedOut,
             "client send timed out",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn commit_hold_with_dropped_dispatcher_drops_buffer_without_activity() {
+        let (tx, _frames) = tokio::sync::mpsc::channel(4);
+        let mut hold = Some(HoldState::new());
+        let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
+        drop(commit_rx);
+        let mut commit_tx = Some(commit_tx);
+        let mut activity = Some(PumpActivity::new(ActivitySink::new(), 9));
+        let mut wire = bytes::BytesMut::new();
+        let mut client_gone = false;
+
+        commit_hold(
+            &tx,
+            &mut hold,
+            &mut commit_tx,
+            &mut activity,
+            &mut wire,
+            &mut client_gone,
+        )
+        .await;
+
+        assert!(commit_tx.is_none(), "the verdict channel must be consumed");
+        assert!(
+            hold.is_none(),
+            "the orphaned pump must discard held frames instead of flushing"
+        );
+        assert!(
+            activity.is_none(),
+            "an orphaned pump must not publish a first event after the end"
+        );
+        assert!(
+            client_gone,
+            "the pump must stop delivering to a response nobody owns"
+        );
     }
 }
