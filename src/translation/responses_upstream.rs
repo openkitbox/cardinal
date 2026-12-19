@@ -28,6 +28,7 @@ use crate::protocol::ProtocolError;
 use crate::protocol::usage::UsageCounts;
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::mem;
 
@@ -130,16 +131,17 @@ fn note(dropped: &mut Vec<&'static str>, reason: &'static str) {
 /// Tool results must follow their call; images a tool returned ride in a
 /// following user message (`function_call_output` holds text only).
 #[derive(Default)]
-struct InputBuilder {
+struct InputBuilder<'a> {
     items: Vec<Value>,
     pending_images: Vec<Value>,
-    /// original IR call id -> the id this body emits for the call; results are
-    /// routed through it so synthesized ids stay paired with their results.
-    call_ids: HashMap<String, String>,
-    /// emitted call id -> tool name, for the label on returned images.
-    call_names: HashMap<String, String>,
+    /// A consumed entry stays present to reject duplicate calls and results.
+    calls: HashMap<&'a str, Option<PendingCall<'a>>>,
     synthesized: u64,
-    paired: std::collections::HashSet<String>,
+}
+
+struct PendingCall<'a> {
+    wire_id: Cow<'a, str>,
+    name: &'a str,
 }
 
 fn build_input(
@@ -160,10 +162,10 @@ fn build_input(
     Ok(input.items)
 }
 
-impl InputBuilder {
+impl<'a> InputBuilder<'a> {
     fn assistant(
         &mut self,
-        parts: &[IrPart],
+        parts: &'a [IrPart],
         dropped: &mut Vec<&'static str>,
     ) -> Result<(), ProtocolError> {
         self.flush_pending_images();
@@ -172,37 +174,37 @@ impl InputBuilder {
             match part {
                 IrPart::Text(text) => {
                     if !text.is_empty() {
-                        content.push(typed_text("output_text", text));
+                        content.push(typed_text("output_text", text.as_str()));
                     }
                 }
                 IrPart::ToolCall { id, name, args } => {
                     // Text before a call stays before it.
                     self.flush_message("assistant", &mut content);
+                    let ir_id = id.as_deref().unwrap_or_default();
+                    if self.calls.contains_key(ir_id) {
+                        return Err(ProtocolError::ToolPairingUnrepresentable);
+                    }
                     let arguments = args.to_string();
-                    let (ir_id, wire_id) = match id {
-                        Some(id) if self.call_ids.contains_key(id) => {
-                            return Err(ProtocolError::ToolPairingUnrepresentable);
-                        }
-                        Some(id) => (id.clone(), id.clone()),
-                        None if self.call_ids.contains_key("") => {
-                            return Err(ProtocolError::ToolPairingUnrepresentable);
-                        }
+                    let wire_id = match id {
+                        Some(_) => Cow::Borrowed(ir_id),
                         None => {
                             self.synthesized += 1;
-                            (
-                                String::new(),
-                                format!("call_{:016x}{:08x}", self.synthesized, arguments.len()),
-                            )
+                            Cow::Owned(format!(
+                                "call_{:016x}{:08x}",
+                                self.synthesized,
+                                arguments.len()
+                            ))
                         }
                     };
-                    self.call_names.insert(wire_id.clone(), name.clone());
-                    self.items.push(serde_json::json!({
+                    let mut call = serde_json::json!({
                         "type": "function_call",
                         "call_id": wire_id,
                         "name": name,
-                        "arguments": arguments,
-                    }));
-                    self.call_ids.insert(ir_id, wire_id);
+                    });
+                    call["arguments"] = Value::String(arguments);
+                    self.items.push(call);
+                    self.calls
+                        .insert(ir_id, Some(PendingCall { wire_id, name }));
                 }
                 // The summary is not the real chain of thought and no
                 // signature survives the hop; replaying it as text would teach
@@ -223,14 +225,14 @@ impl InputBuilder {
         let mut content: Vec<Value> = Vec::new();
         for part in parts {
             match part {
-                IrPart::Text(text) => content.push(typed_text("input_text", text)),
+                IrPart::Text(text) => content.push(typed_text("input_text", text.as_str())),
                 IrPart::Image { media, source } => content.push(input_image(media, source)),
                 IrPart::File { media, source } => {
                     let placeholder = match source {
                         FileSource::Url(url) => format!("[attachment {media}: {url}]"),
                         FileSource::Base64(_) => format!("[attachment {media}]"),
                     };
-                    content.push(typed_text("input_text", &placeholder));
+                    content.push(typed_text("input_text", placeholder));
                     note(dropped, "file");
                 }
                 IrPart::ToolResult {
@@ -239,46 +241,36 @@ impl InputBuilder {
                     images,
                     is_error,
                 } => {
-                    let Some(wire_id) = self.call_ids.get(call_id) else {
-                        return Err(ProtocolError::ToolPairingUnrepresentable);
-                    };
-                    if !self.paired.insert(call_id.clone()) {
-                        return Err(ProtocolError::ToolPairingUnrepresentable);
-                    }
+                    let call = self
+                        .calls
+                        .get_mut(call_id.as_str())
+                        .and_then(Option::take)
+                        .ok_or(ProtocolError::ToolPairingUnrepresentable)?;
                     // Images from the previous result open the user's own
                     // message rather than a second consecutive one.
                     content.append(&mut self.pending_images);
-                    let mut output = text.clone();
-                    if !images.is_empty() {
-                        if !output.trim().is_empty() {
-                            output.push_str("\n\n");
+                    let output = if images.is_empty() {
+                        text.to_owned()
+                    } else {
+                        let label = format!("[From the result of {}:]", call.name);
+                        self.pending_images.push(typed_text("input_text", label));
+                        for image in images {
+                            if let IrPart::Image { media, source } = image {
+                                self.pending_images.push(input_image(media, source));
+                            }
                         }
-                        output.push_str(if images.len() == 1 {
+                        let separator = if text.trim().is_empty() { "" } else { "\n\n" };
+                        let notice = if images.len() == 1 {
                             "[The tool returned an image; it follows in the next message.]"
                         } else {
                             "[The tool returned images; they follow in the next message.]"
-                        });
-                    }
-                    let label = match self.call_names.get(wire_id) {
-                        Some(name) => format!("[From the result of {name}:]"),
-                        None => format!("[From the result of tool call {wire_id}:]"),
+                        };
+                        [text.as_str(), separator, notice].concat()
                     };
-                    self.items.push(serde_json::json!({
-                        "type": "function_call_output",
-                        "call_id": wire_id,
-                        "output": output,
-                    }));
-                    // Armed only for actual images: a text-only result leaves
-                    // nothing pending.
-                    if !images.is_empty() {
-                        let mut seen = vec![typed_text("input_text", &label)];
-                        for image in images {
-                            if let IrPart::Image { media, source } = image {
-                                seen.push(input_image(media, source));
-                            }
-                        }
-                        self.pending_images = seen;
-                    }
+                    let mut result = serde_json::json!({"type": "function_call_output"});
+                    result["call_id"] = Value::String(call.wire_id.into_owned());
+                    result["output"] = Value::String(output);
+                    self.items.push(result);
                     if *is_error {
                         note(dropped, super::LOSS_TOOL_RESULT_IS_ERROR);
                     }
@@ -288,10 +280,11 @@ impl InputBuilder {
         }
         // A turn holding nothing but tool results emits no message here; the
         // pending images wait for content or the next assistant turn.
-        if !content.is_empty() {
-            let mut full = mem::take(&mut self.pending_images);
-            full.append(&mut content);
-            self.flush_message("user", &mut full);
+        if self.pending_images.is_empty() {
+            self.flush_message("user", &mut content);
+        } else if !content.is_empty() {
+            self.pending_images.append(&mut content);
+            self.flush_pending_images();
         }
         Ok(())
     }
@@ -307,16 +300,16 @@ impl InputBuilder {
         if content.is_empty() {
             return;
         }
-        self.items.push(serde_json::json!({
-            "type": "message",
-            "role": role,
-            "content": mem::take(content),
-        }));
+        let mut item = serde_json::json!({"type": "message", "role": role});
+        item["content"] = Value::Array(mem::take(content));
+        self.items.push(item);
     }
 }
 
-fn typed_text(kind: &'static str, text: &str) -> Value {
-    serde_json::json!({"type": kind, "text": text})
+fn typed_text(kind: &'static str, text: impl Into<String>) -> Value {
+    let mut item = serde_json::json!({"type": kind});
+    item["text"] = Value::String(text.into());
+    item
 }
 
 fn input_image(media: &str, source: &ImageSource) -> Value {
@@ -324,7 +317,9 @@ fn input_image(media: &str, source: &ImageSource) -> Value {
         ImageSource::Url(url) => url.clone(),
         ImageSource::Base64(data) => format!("data:{media};base64,{data}"),
     };
-    serde_json::json!({"type": "input_image", "image_url": url})
+    let mut item = serde_json::json!({"type": "input_image"});
+    item["image_url"] = Value::String(url);
+    item
 }
 
 /// Responses function tools default `strict` to true (Chat: false); the

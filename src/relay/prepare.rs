@@ -48,11 +48,19 @@ pub(super) fn chat_dialect(
     body: &Value,
     workbuddy: bool,
     upstream: ProtocolId,
+    effort: &Value,
 ) -> protocol::openai_chat::ChatDialect {
     if workbuddy && upstream == ProtocolId::OpenAiChat {
         protocol::openai_chat::ChatDialect::WORKBUDDY
     } else if upstream == ProtocolId::OpenAiChat {
-        capabilities::openai::chat_dialect(provider_name, target_model, body)
+        // OpenAI's sampling decision reads only reasoning_effort. It must see
+        // the normalized off marker, even when that field will be skipped.
+        let effective = if effort.get("reasoning_effort").is_some() {
+            effort
+        } else {
+            body
+        };
+        capabilities::openai::chat_dialect(provider_name, target_model, effective)
     } else {
         protocol::openai_chat::ChatDialect::NATIVE
     }

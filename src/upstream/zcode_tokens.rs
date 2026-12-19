@@ -198,17 +198,13 @@ fn cache_key(
     }
 }
 
-/// The process's ZCode bearer manager. One instance is installed at composition
-/// time; the relay, the admin surface and the quota prober all share it, so one
-/// account's refresh is one vendor call process-wide.
+/// Shared by relay, admin and quota probes within one Gateway.
 pub struct ZcodeTokens {
     transport: Transport,
     origins: Origins,
     bearers: DashMap<CacheKey, Arc<ZcodeBearer>>,
     gates: DashMap<i64, Arc<Mutex<()>>>,
 }
-
-static MANAGER: std::sync::OnceLock<Arc<ZcodeTokens>> = std::sync::OnceLock::new();
 
 impl ZcodeTokens {
     /// Build a manager over the shared transport.
@@ -220,25 +216,6 @@ impl ZcodeTokens {
             bearers: DashMap::new(),
             gates: DashMap::new(),
         }
-    }
-
-    /// Install the process-wide manager. Called at composition time with the
-    /// same instance dispatch and probes hold; a second caller keeps the first
-    /// instead of splitting the cache in two.
-    pub fn install(manager: Arc<Self>) -> &'static Self {
-        Arc::as_ref(MANAGER.get_or_init(|| manager))
-    }
-
-    /// The installed manager, or one created from the shared transport when an
-    /// in-process relay host has no composition root of its own.
-    pub fn ensure(transport: Transport) -> &'static Self {
-        Arc::as_ref(MANAGER.get_or_init(|| Arc::new(Self::new(transport))))
-    }
-
-    /// The installed manager, when a caller needs it without a transport.
-    #[must_use]
-    pub fn global() -> Option<&'static Self> {
-        MANAGER.get().map(Arc::as_ref)
     }
 
     /// Resolve the bearer to present right now. A fresh cache hit is one map
@@ -589,25 +566,4 @@ async fn clear_api_key_id(
     .execute(pool)
     .await?;
     Ok(result.rows_affected() == 1)
-}
-
-/// Evict one key from the process-wide manager. Safe no-op before composition.
-pub fn forget(key_id: i64) {
-    if let Some(manager) = ZcodeTokens::global() {
-        manager.forget(key_id);
-    }
-}
-
-/// Adopt a freshly saved login into the process-wide manager (Start Plan only).
-pub fn adopt(key_id: i64, bundle: &ZcodeOAuth) {
-    if let Some(manager) = ZcodeTokens::global() {
-        manager.adopt(key_id, bundle);
-    }
-}
-
-/// Drop every cached bearer (login set replaced wholesale).
-pub fn forget_all() {
-    if let Some(manager) = ZcodeTokens::global() {
-        manager.forget_all();
-    }
 }

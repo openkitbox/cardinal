@@ -26,7 +26,6 @@ export interface AccountDraft {
   models: string[];
   catalog: unknown[];
   validation?: AccountModel[];
-  entrance: "personal" | "business";
   credential: string;
   kiro?: ParsedKiroExport;
   kiroIssue?: string;
@@ -281,7 +280,6 @@ function ModelChoices(props: FormProps): JSX.Element {
 function Fields(props: FormProps): JSX.Element {
   const more = signal(false);
   const creating = () => props.draft.id === null;
-  const ag = () => props.kind === "antigravity";
   const kiro = () => creating() && props.kind === "kiro";
   const toggleGroup = (id: number) => {
     const groups = props.draft.groupIds;
@@ -289,10 +287,6 @@ function Fields(props: FormProps): JSX.Element {
   };
   return <>
     <If when={creating()}>{Entrances(props)}</If>
-    <If when={ag()}>
-      <Row label="客户端"><Segment options={[["personal", "个人"], ["business", "企业"]] as const} value={props.draft.entrance}
-        onChange={entrance => props.change({ entrance })} /></Row>
-    </If>
     <Row label="账号名称"><Entry id="account-label" value={props.kiroLabel ?? props.draft.label} placeholder="请输入账号名称" onChange={label => props.change({ label })} /></Row>
     <If when={creating() && props.kind === "static"}>
       <Row label="API Key"><Entry id="account-key" value={props.draft.apiKey} masked placeholder="粘贴 API Key" onChange={apiKey => props.change({ apiKey })} /></Row>
@@ -301,12 +295,12 @@ function Fields(props: FormProps): JSX.Element {
       <Text class="text-xs text-muted-foreground">{props.credentialPreview || "••••••"}</Text>
       <Button label={props.credentialPreview ? "隐藏凭据" : "显示凭据"} variant="quiet" onPress={props.reveal} />
     </If>
-    <If when={ag() || kiro()}>
-      <Row label={ag() ? "刷新令牌" : "凭据 JSON"}>
-        <Entry id="account-credential" value={props.draft.credential} masked placeholder={ag() ? "粘贴 Refresh Token" : "粘贴 Kiro 账号 JSON，支持批量导入"}
+    <If when={kiro()}>
+      <Row label="凭据 JSON">
+        <Entry id="account-credential" value={props.draft.credential} masked placeholder="粘贴 Kiro 账号 JSON，支持批量导入"
           onChange={credential => props.change({ credential })} />
       </Row>
-      <If when={kiro() && !!props.draft.kiro}>
+      <If when={!!props.draft.kiro}>
         <Row label="导入预览"><Text class="text-xs text-foreground">{`${props.draft.kiro?.count} 个账号 · 区域 ${props.draft.kiro?.apiRegion}`}</Text></Row>
       </If>
     </If>
@@ -326,7 +320,7 @@ function Fields(props: FormProps): JSX.Element {
             onChange={zcodeFamily => props.change({ choice: { ...props.draft.choice, zcodeFamily } })} />
         </If>
       </If>
-      <If when={props.kind !== "static" && props.kind !== "kiro" && !ag()}>
+      <If when={props.kind !== "static" && props.kind !== "kiro"}>
         <Row label="登录"><Button label="重新登录" variant="quiet" onPress={props.relogin}
           disabled={props.busy || (!!props.login && !props.login.terminal) || (props.kind === "zcode" && (!props.draft.choice.zcodePlan || !props.draft.choice.zcodeFamily))} /></Row>
       </If>
@@ -364,9 +358,8 @@ export function AccountForm(props: FormProps): JSX.Element {
     if (props.recovery?.type === "snapshot") return "重试保存模型";
     if (props.recovery?.type === "kiro") return `重试导入 ${props.recovery.pending.length} 个账号`;
     if (waiting()) return "等待登录";
-    if (props.draft.id !== null) return props.kind === "antigravity" ? "重新导入" : "保存";
+    if (props.draft.id !== null) return "保存";
     if (props.kind === "kiro") return props.draft.kiro ? `导入 ${props.draft.kiro.count} 个账号` : "导入账号";
-    if (props.kind === "antigravity") return "导入 1 个账号";
     return props.kind === "static" ? "添加账号" : "开始登录";
   };
   const footer = () => <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>

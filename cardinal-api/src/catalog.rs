@@ -132,14 +132,6 @@ impl OpenAiServiceTier {
     }
 }
 
-/// OAuth client family used by the official Antigravity clients.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ClientKind {
-    Personal,
-    Business,
-}
-
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
 )]

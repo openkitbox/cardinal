@@ -145,6 +145,26 @@ pub fn prepare(
     strip_images: bool,
     dialect: ChatDialect,
 ) -> Result<Prepared, ProtocolError> {
+    prepare_with_effort(
+        client_body,
+        target,
+        stream,
+        skip,
+        strip_images,
+        dialect,
+        &Value::Null,
+    )
+}
+
+pub(super) fn prepare_with_effort(
+    client_body: &Value,
+    target: &TargetView<'_>,
+    stream: bool,
+    skip: &[&str],
+    strip_images: bool,
+    dialect: ChatDialect,
+    effort: &Value,
+) -> Result<Prepared, ProtocolError> {
     validate_request(client_body)?;
     let object = client_body
         .as_object()
@@ -238,7 +258,7 @@ pub fn prepare(
             )
             .map_err(|_| ProtocolError::InvalidRequest)?;
         } else {
-            super::write_json_value(&mut out, value, strip_images)?;
+            super::write_effort_field(&mut out, value, effort.get(field), strip_images)?;
         }
     }
     if pin_usage && !object.contains_key("stream_options") {

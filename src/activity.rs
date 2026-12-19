@@ -44,18 +44,21 @@ pub use cardinal_api::activity::{
 };
 
 #[must_use]
-pub fn persisted_request_from_attempt(row: &crate::store::AttemptLog) -> PersistedRequest {
+fn persisted_request_from_attempt(row: crate::store::AttemptLog) -> PersistedRequest {
     PersistedRequest {
-        request_id: row.request_id.clone(),
-        route: row.alias.clone(),
+        request_id: row.request_id,
+        route: row.alias,
         provider_id: row.provider_id,
         provider_key_id: row.provider_key_id,
-        model: row.model.clone(),
-        served_model: row.served_model.clone(),
-        caller_key: row.caller_key.clone(),
+        model: row.model,
+        served_model: row.served_model,
+        caller_key: row.caller_key,
         user_id: row.user_id,
         status: row.status,
-        error: row.error.as_deref().map(clip),
+        error: row.error.map(|mut error| {
+            error.truncate(clip_len(&error));
+            error
+        }),
         input_tokens: row.input_tokens,
         output_tokens: row.output_tokens,
         cached_input_tokens: row.cached_input_tokens,
@@ -94,6 +97,7 @@ struct Inner {
     tx: Option<tokio::sync::broadcast::Sender<ActivityEvent>>,
     origin: u32,
     seq: AtomicU64,
+    snapshot_generation: AtomicU64,
     /// Per-attempt Progress throttle, cleared on End (size = in-flight count).
     last_progress: dashmap::DashMap<u64, Instant>,
     throttle: Duration,
@@ -155,6 +159,7 @@ impl ActivitySink {
                 tx,
                 origin,
                 seq: AtomicU64::new(1),
+                snapshot_generation: AtomicU64::new(0),
                 last_progress: dashmap::DashMap::new(),
                 throttle,
             }),
@@ -230,8 +235,17 @@ impl ActivitySink {
         self.publish(ActivityEvent::Persisted);
     }
 
-    /// Ledger rows landed with their lightweight request summaries.
-    pub fn persisted_batch(&self, requests: Vec<PersistedRequest>) {
+    /// Build summaries only for listeners of this completed batch.
+    pub(crate) fn persisted_batch(&self, rows: impl Iterator<Item = crate::store::AttemptLog>) {
+        if self
+            .inner
+            .tx
+            .as_ref()
+            .is_none_or(|tx| tx.receiver_count() == 0)
+        {
+            return;
+        }
+        let requests: Vec<_> = rows.map(persisted_request_from_attempt).collect();
         self.publish(ActivityEvent::PersistedBatch { requests });
     }
 
@@ -245,16 +259,28 @@ impl ActivitySink {
         });
     }
 
-    /// A quota probe round completed; listeners should re-read their quota
-    /// cards from the snapshot table.
+    /// Quota publication invalidates bootstrap even when nobody is listening.
     pub fn quota_refreshed(&self) {
+        self.invalidate_snapshot();
+
         self.publish(ActivityEvent::QuotaRefreshed);
     }
 
-    /// A key's cooldown changed: connected GUIs re-read the bootstrap document
-    /// so account cards reflect rests while they are still active.
     pub fn rests_changed(&self) {
+        self.invalidate_snapshot();
         self.publish(ActivityEvent::RestsChanged);
+    }
+
+    // A subscriber may be absent or lagging. Advance before broadcasting so
+    // even a reconnect cannot reuse a document built before the change.
+    pub(crate) fn invalidate_snapshot(&self) {
+        self.inner
+            .snapshot_generation
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn snapshot_generation(&self) -> u64 {
+        self.inner.snapshot_generation.load(Ordering::Acquire)
     }
 
     /// Fire-and-forget: the broadcast `send` only fails when no subscriber

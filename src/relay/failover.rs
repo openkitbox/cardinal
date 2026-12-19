@@ -11,7 +11,7 @@
 //! The 429 short-rate family is split by the pure concurrency classifier in
 //! `opencode::go`: concurrency refusals back off on a shorter capped ladder
 //! than generic rate limits. Both keep a per-key rate-failure streak whose
-//! bump only happens when no rest already covers the model.
+//! bump only happens when no rest already covers the account.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -270,16 +270,6 @@ pub enum Failure {
     Other,
 }
 
-/// Who cools down after a failure, and for how long.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RestTarget {
-    /// The whole key: every model on it rests.
-    Key(SignedDuration),
-    /// Only the (key, model) pair of the failed candidate: sibling models on
-    /// the same key stay usable.
-    KeyModel(SignedDuration),
-}
-
 /// How one account answers a 429 short rate limit ([`Failure::Rate`]), from
 /// its `gateway_provider_keys.rest_on_429` column (a Kiro-only setting).
 /// Quota-worded 429s classify as [`Failure::Quota`] and are outside this
@@ -327,7 +317,7 @@ impl Failure {
     }
 
     /// Whether this failure advances the key's rate-failure streak. Only a
-    /// `Rest` rate limit with no rest already covering the model does: a
+    /// `Rest` rate limit with no active account rest does: a
     /// same-wave 429 behind an active cooldown must not escalate the backoff
     /// again, and `RetryInPlace` never rests a rate limit.
     #[must_use]
@@ -335,8 +325,8 @@ impl Failure {
         matches!(self, Self::Rate { .. }) && policy == RateLimitPolicy::Rest && !has_active_rest
     }
 
-    /// Whether this failure may extend a rest that is already active for the
-    /// model. Default rate backoff stands down (same-wave coalescing); an
+    /// Whether this failure may extend a rest covering its target.
+    /// Default rate backoff stands down (same-wave coalescing); an
     /// explicit Retry-After or a trusted quota reset may still lengthen it.
     #[must_use]
     pub fn may_extend_active_rest(&self, policy: RateLimitPolicy) -> bool {
@@ -350,27 +340,32 @@ impl Failure {
         }
     }
 
-    /// The cooldown target; `None` = rest nobody. `consecutive_failures` is the
+    /// Only an unserved model rests separately. Use the same scope when
+    /// checking for a covering rest and publishing the new deadline.
+    pub(super) fn rest_model<'a>(&self, model: &'a str) -> Option<&'a str> {
+        matches!(self, Self::Unserved).then_some(model)
+    }
+
+    /// The cooldown duration; `None` = rest nobody. `consecutive_failures` is the
     /// key's consecutive-failure counter (after this bump) and only `Other` uses
     /// it. `rate_failures` is the key's rate-limit streak (after this bump) and
     /// only `Rate` default backoff uses it (an explicit Retry-After ignores the
     /// streak). `now` anchors the Quota reset cap. `policy` only changes
     /// `Rate`: a `RetryInPlace` account rests nobody on a rate limit.
-    pub fn rest_target(
+    pub(super) fn rest_duration(
         &self,
         policy: RateLimitPolicy,
         consecutive_failures: u32,
         rate_failures: u32,
         now: Timestamp,
-    ) -> Option<RestTarget> {
-        let key = |duration| Some(RestTarget::Key(duration));
+    ) -> Option<SignedDuration> {
         match self {
             Self::Rate { .. } if policy == RateLimitPolicy::RetryInPlace => None,
-            Self::Credit => key(SignedDuration::from_mins(30)),
+            Self::Credit => Some(SignedDuration::from_mins(30)),
             Self::Quota {
                 reset_until,
                 source,
-            } => key(match *reset_until {
+            } => Some(match *reset_until {
                 // A vendor reset is trusted up to the cap for its provenance;
                 // past that the timestamp is wrong and the 15min re-probe is
                 // the honest answer.
@@ -386,19 +381,19 @@ impl Failure {
             Self::Rate {
                 retry_after: Some(d),
                 ..
-            } => key((*d).min(SignedDuration::from_mins(30))),
+            } => Some((*d).min(SignedDuration::from_mins(30))),
             Self::Rate {
                 retry_after: None,
                 kind,
-            } => key(match kind {
+            } => Some(match kind {
                 RateLimitKind::Generic => backoff_duration(5, 300, rate_failures),
                 RateLimitKind::Concurrency => backoff_duration(2, 30, rate_failures),
             }),
-            Self::Unserved => Some(RestTarget::KeyModel(SignedDuration::from_mins(15))),
+            Self::Unserved => Some(SignedDuration::from_mins(15)),
             Self::Blameless | Self::Request => None,
             Self::Other => {
                 let shift = consecutive_failures.saturating_sub(1).min(10);
-                key(SignedDuration::from_mins(1i64 << shift).min(SignedDuration::from_mins(10)))
+                Some(SignedDuration::from_mins(1i64 << shift).min(SignedDuration::from_mins(10)))
             }
         }
     }
@@ -638,12 +633,12 @@ pub fn classify(error: &AttemptError) -> Failure {
 }
 
 /// The most a body-derived quota reset is trusted (a week's window plus a
-/// day over). Enforced in `Failure::rest_target`.
+/// day over). Enforced in `Failure::rest_duration`.
 pub const MAX_QUOTA_REST: SignedDuration = SignedDuration::from_hours(24 * 8);
 
 /// The most a trusted vendor-status quota reset is trusted (a month's window
 /// plus a little slack for a next-period reading). Enforced in
-/// `Failure::rest_target`.
+/// `Failure::rest_duration`.
 pub const MAX_TRUSTED_QUOTA_REST: SignedDuration = SignedDuration::from_hours(24 * 32);
 
 /// A Retry-After-derived deadline capped before the timestamp add: an absurd

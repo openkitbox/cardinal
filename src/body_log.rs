@@ -167,29 +167,28 @@ impl CapturedBody {
         if self.truncated {
             return; // over the limit: drop the frame, the flag is sticky
         }
-        let text = String::from_utf8_lossy(bytes);
-        if matches!(&text, std::borrow::Cow::Owned(_)) {
-            self.saw_non_utf8 = true;
-        }
-        // The separator joins the frame so the limit accounting covers it.
-        let frame = if self.buf.is_empty() {
-            text.into_owned()
-        } else {
-            format!("\n\n{text}")
-        };
-        let remaining = CALL_BODY_LIMIT.saturating_sub(self.buf.len());
-        if frame.len() <= remaining {
-            self.buf.push_str(&frame);
+        // The separator counts toward the same limit, including partial cuts.
+        if !self.buf.is_empty() && !self.append("\n\n") {
             return;
         }
-        // The lossy output is a fresh String, so char-boundary checks are against
-        // valid UTF-8 — the cut can never split the multi-byte replacement char.
-        let mut end = remaining;
-        while !frame.is_char_boundary(end) {
-            end -= 1;
+        for chunk in bytes.utf8_chunks() {
+            if !self.append(chunk.valid()) {
+                break;
+            }
+            if !chunk.invalid().is_empty() {
+                self.saw_non_utf8 = true;
+                if !self.append("\u{FFFD}") {
+                    break;
+                }
+            }
         }
-        self.buf.push_str(&frame[..end]);
-        self.truncated = true;
+    }
+
+    fn append(&mut self, text: &str) -> bool {
+        let end = text.floor_char_boundary(CALL_BODY_LIMIT - self.buf.len());
+        self.buf.push_str(&text[..end]);
+        self.truncated = end < text.len();
+        !self.truncated
     }
 
     /// The accumulated body and whether it is incomplete (over the limit or
@@ -214,7 +213,8 @@ impl CapturedBody {
 /// so the patterns must survive a mid-token cut. A short `sk-` fragment
 /// (under 8 chars after the prefix, e.g. a truncation cut) is left alone —
 /// it reveals nothing on its own.
-pub(crate) fn mask_secrets(text: &str) -> String {
+pub(crate) fn mask_secrets(text: String) -> String {
+    use std::borrow::Cow;
     use std::sync::LazyLock;
     // Vendor keys: `sk-` plus at least 8 token chars. The {8,} floor keeps a
     // meaningful last-4 suffix; shorter fragments (a truncation cut) are left
@@ -228,13 +228,18 @@ pub(crate) fn mask_secrets(text: &str) -> String {
         regex::Regex::new(r#""(api_key|api-key|apikey|authorization|key)"(\s*:\s*)"[^"]*""#)
             .expect("json secret pattern")
     });
-    let masked = SK_KEY.replace_all(text, |captures: &regex::Captures<'_>| {
+    let masked = SK_KEY.replace_all(&text, |captures: &regex::Captures<'_>| {
         let token = captures.get(0).expect("whole match").as_str();
         format!("sk-...{}", &token[token.len() - 4..])
     });
-    JSON_SECRET
-        .replace_all(&masked, |captures: &regex::Captures<'_>| {
-            format!("\"{}\"{}\"***\"", &captures[1], &captures[2])
-        })
-        .into_owned()
+    let text = match masked {
+        Cow::Owned(masked) => masked,
+        Cow::Borrowed(_) => text,
+    };
+    match JSON_SECRET.replace_all(&text, |captures: &regex::Captures<'_>| {
+        format!("\"{}\"{}\"***\"", &captures[1], &captures[2])
+    }) {
+        Cow::Owned(masked) => masked,
+        Cow::Borrowed(_) => text,
+    }
 }

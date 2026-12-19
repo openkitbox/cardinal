@@ -52,6 +52,14 @@ impl RestCache {
     /// allocates nothing. `None` = no row covers it; an expired row is returned
     /// as-is, and the caller compares it with its own clock.
     pub fn rest_until(&self, key_id: i64, model: &str) -> Option<Timestamp> {
+        self.covering_rest(key_id, Some(model))
+    }
+
+    /// A model rest cannot cover a whole-account cooldown.
+    pub(super) fn covering_rest(&self, key_id: i64, model: Option<&str>) -> Option<Timestamp> {
+        let Some(model) = model else {
+            return self.inner.read().ok()?.get(&(key_id, None)).copied();
+        };
         let inner = self.inner.read().ok()?;
         let mut latest: Option<Timestamp> = None;
         for ((key, row_model), until) in inner.iter() {

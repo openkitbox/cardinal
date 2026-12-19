@@ -1,8 +1,8 @@
 //! Passthrough effort rewriting.
 //!
 //! When the upstream speaks the client's protocol the IR is never built, so
-//! the effort dial is clamped in place on the wire-shaped body. Planning is
-//! read-only; the caller materializes a copy only when a rewrite is due.
+//! the effort dial is clamped on the wire. Planning is read-only; applying
+//! the plan to an empty object yields only the fields to override at render.
 //!
 //! Shaping walks two vocabulary layers: the route's configured level list
 //! (authoritative once set, legacy snapshot otherwise) and the vendor

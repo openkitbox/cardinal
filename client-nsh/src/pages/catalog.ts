@@ -2,7 +2,7 @@
 //! provider row. Existing custom providers use their numeric IDs, never names.
 import type { Provider } from "../api";
 
-export type CredentialKind = "static" | "openai" | "cursor" | "workbuddy" | "opencode" | "zcode" | "kiro" | "antigravity";
+export type CredentialKind = "static" | "openai" | "cursor" | "workbuddy" | "opencode" | "zcode" | "kiro";
 
 export interface CatalogSpec {
   name: string;
@@ -75,7 +75,6 @@ export const CATALOG_VENDORS = [
     spec("workbuddy-intl", "WorkBuddy · 国际", "https://www.workbuddy.ai", "openai_chat", "bearer", "overseas", "workbuddy"),
   ], "腾讯"),
   brand("opencode", [spec("opencode-go", "OpenCode Go", "https://opencode.ai/zen/go", "openai_chat", "bearer", "overseas", "opencode")]),
-  brand("antigravity", [spec("antigravity", "Antigravity", "https://daily-cloudcode-pa.googleapis.com", "gemini", "bearer", "overseas", "antigravity")], "google"),
   brand("commandcode", [spec("commandcode", "Command Code", "https://api.commandcode.ai/provider")]),
 ];
 

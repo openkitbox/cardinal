@@ -256,46 +256,9 @@ async fn flush_loop(
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum PersistedNotification {
-    None,
-    Persisted,
-    Batch,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct FlushPersistence {
-    request_rows: usize,
-    inserted_rows: usize,
-    notification: PersistedNotification,
-    clear_request_rows: bool,
-}
-
-impl FlushPersistence {
-    fn plan(request_rows: usize, inserted_rows: usize) -> Self {
-        let notification = if request_rows == 0 {
-            PersistedNotification::None
-        } else if request_rows == inserted_rows {
-            PersistedNotification::Batch
-        } else {
-            PersistedNotification::Persisted
-        };
-        Self {
-            request_rows,
-            inserted_rows,
-            notification,
-            clear_request_rows: request_rows > 0,
-        }
-    }
-}
-
-/// Settle the batch's charges (with any pending retries), then write the
-/// buffered statistics rows, and notify activity listeners (the `Persisted`
-/// event fires per flush, not per request). The statistics buffer is cleared
-/// even on partial failure — the rows are already logged by the store, and
-/// keeping them would re-insert. Unsettled charges stay in `pending`.
-/// A [`FlushKind::Final`] flush logs failures at `error!` level — the
-/// operator believes the exit was clean.
+/// Settle charges, including pending retries, then write the statistics rows.
+/// Never retry statistics across flushes, even on partial failure: some rows
+/// may have landed. Unsettled charges stay in `pending` independently.
 async fn flush(
     pool: &sqlx::PgPool,
     activity: &crate::activity::ActivitySink,
@@ -308,45 +271,31 @@ async fn flush(
     }
     pending.extend(buffer.iter().filter_map(charge_of));
     settle(pool, pending, kind).await;
-    if !buffer.is_empty() {
-        let ids = crate::store::insert_request_logs(pool, buffer).await;
-        let persistence = FlushPersistence::plan(buffer.len(), ids.len());
-        match persistence.notification {
-            PersistedNotification::None => {
-                unreachable!("non-empty request buffer has no notification")
-            }
-            PersistedNotification::Persisted => {
-                if kind == FlushKind::Final {
-                    tracing::error!(
-                        expected = persistence.request_rows,
-                        inserted = persistence.inserted_rows,
-                        "ledger shutdown flush: rows lost — PG unreachable during final flush"
-                    );
-                } else {
-                    tracing::warn!(
-                        expected = persistence.request_rows,
-                        inserted = persistence.inserted_rows,
-                        "ledger batch flush: some rows failed to insert"
-                    );
-                }
-                // `insert_request_logs` returns only rows that were durably
-                // inserted. A short result cannot be paired with the complete
-                // in-memory summary, so retain the old unit event and never
-                // publish a misleading PersistedBatch containing failed rows.
-                activity.persisted();
-            }
-            PersistedNotification::Batch => {
-                let requests = buffer
-                    .iter()
-                    .map(crate::activity::persisted_request_from_attempt)
-                    .collect::<Vec<_>>();
-                activity.persisted_batch(requests);
-            }
-        }
-        if persistence.clear_request_rows {
-            buffer.clear();
-        }
+    if buffer.is_empty() {
+        return;
     }
+    let expected = buffer.len() as u64;
+    let inserted = crate::store::insert_request_logs(pool, buffer).await;
+    if inserted == expected {
+        activity.persisted_batch(buffer.drain(..));
+        return;
+    }
+    if kind == FlushKind::Final {
+        tracing::error!(
+            expected,
+            inserted,
+            "ledger shutdown flush: rows lost — PG unreachable during final flush"
+        );
+    } else {
+        tracing::warn!(
+            expected,
+            inserted,
+            "ledger batch flush: some rows failed to insert"
+        );
+    }
+    // A short count cannot identify which rows landed. Request a re-read.
+    buffer.clear();
+    activity.persisted();
 }
 
 /// The charge a ledger row carries: a billed user, a request id and a

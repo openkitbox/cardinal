@@ -13,23 +13,17 @@
 //! stay informative.
 
 pub use cardinal_api::admin::{
-    AntigravityImportResult, Bootstrap, ConcurrencyView, CursorLoginStarted, KeyQuotaRow,
-    KeyQuotaSnapshotRow, KeyView, OpenaiLoginStarted, OpenaiResetCredit, OpenaiResetDetails,
-    OpenaiResetOutcome, OpencodeLoginStarted, WorkbuddyLoginStarted,
+    Bootstrap, ConcurrencyView, CursorLoginStarted, KeyQuotaRow, KeyQuotaSnapshotRow, KeyView,
+    OpenaiLoginStarted, OpenaiResetCredit, OpenaiResetDetails, OpenaiResetOutcome,
+    OpencodeLoginStarted, WorkbuddyLoginStarted,
 };
 
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 
 use jiff::SignedDuration;
-use jiff::Timestamp;
 use sqlx::PgPool;
 
-use crate::antigravity::AntigravityOAuth;
-use crate::antigravity::ClientKind;
-use crate::antigravity::auth as antigravity_auth;
 use crate::credentials::AuthKind;
 use crate::credentials::KeyCredential;
 use crate::cursor;
@@ -48,14 +42,13 @@ mod quota_probe;
 #[path = "admin_ops/login.rs"]
 mod vendor_login;
 
-pub(crate) use quota_probe::{OpencodeProbeInput, refresh_opencode_go_status};
 pub use quota_probe::{QuotaProbeTokens, probe_all_quotas};
 pub use vendor_login::{
     CursorLoginError, OpenaiLoginError, OpenaiLoginRequest, OpenaiLoginTarget, OpencodeLoginError,
     PollDecision, PollObservation, WorkbuddyLoginError,
 };
 
-use quota_probe::{QuotaSourceDecision, persist_quota_reading, probe_key_reading, quota_source};
+use quota_probe::{QuotaSourceDecision, probe_key_reading, quota_source};
 use vendor_login::{CursorLogin, OpenaiLogin, OpencodeLogin, WorkbuddyLogin};
 
 /// How long a manual bootstrap refresh may reuse the process snapshot. SSE
@@ -63,23 +56,15 @@ use vendor_login::{CursorLogin, OpenaiLogin, OpencodeLogin, WorkbuddyLogin};
 /// probes explicitly invalidate the document.
 const BOOTSTRAP_SNAPSHOT_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// A rebuildable, process-wide read cache for the admin bootstrap document.
+/// A rebuildable, Gateway-local read cache for the admin bootstrap document.
 /// PostgreSQL remains authoritative: every cached value can be discarded and
 /// assembled again. The document is shared by `Arc`, never deep-copied by
 /// readers, and the rebuild mutex coalesces concurrent cache misses.
-#[derive(Clone, Default)]
-pub struct AdminSnapshot {
-    inner: Arc<AdminSnapshotInner>,
-}
-
 #[derive(Default)]
-struct AdminSnapshotInner {
+struct AdminSnapshot {
     current: tokio::sync::RwLock<Option<CachedBootstrap>>,
     rebuild: tokio::sync::Mutex<()>,
-    /// Bumped by every invalidation. A cached document is usable only while
-    /// its generation matches, and a rebuild started before an invalidation
-    /// must not republish its stale result.
-    generation: AtomicU64,
+    activity: crate::activity::ActivitySink,
 }
 
 struct CachedBootstrap {
@@ -89,14 +74,10 @@ struct CachedBootstrap {
 }
 
 impl AdminSnapshot {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     async fn cached(&self, max_age: Option<std::time::Duration>) -> Option<Arc<Bootstrap>> {
-        let guard = self.inner.current.read().await;
+        let guard = self.current.read().await;
         let cached = guard.as_ref()?;
-        if cached.generation != self.inner.generation.load(Ordering::Acquire) {
+        if cached.generation != self.activity.snapshot_generation() {
             return None;
         }
         if max_age.is_some_and(|max_age| cached.built_at.elapsed() >= max_age) {
@@ -134,31 +115,24 @@ impl AdminSnapshot {
         if let Some(document) = self.cached(max_age).await {
             return Ok(document);
         }
-        let _rebuild = self.inner.rebuild.lock().await;
+        let _rebuild = self.rebuild.lock().await;
         // A concurrent reader may have populated the snapshot while this
         // caller waited for the rebuild turn.
         if let Some(document) = self.cached(max_age).await {
             return Ok(document);
         }
-        let generation = self.inner.generation.load(Ordering::Acquire);
+        let generation = self.activity.snapshot_generation();
         let document = Arc::new(load().await?);
         // An invalidation landed while the document was loading. Do not
         // publish that pre-invalidation result; the next read rebuilds.
-        if self.inner.generation.load(Ordering::Acquire) == generation {
-            *self.inner.current.write().await = Some(CachedBootstrap {
+        if self.activity.snapshot_generation() == generation {
+            *self.current.write().await = Some(CachedBootstrap {
                 document: Arc::clone(&document),
                 built_at: tokio::time::Instant::now(),
                 generation,
             });
         }
         Ok(document)
-    }
-
-    /// Drop the derived document after a successful mutation. The generation
-    /// bump is synchronous so the request path never waits for an in-flight
-    /// rebuild, and a rebuild that started earlier cannot republish stale data.
-    pub fn invalidate(&self) {
-        self.inner.generation.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -414,18 +388,6 @@ pub(crate) async fn create_key_with_extras(
             )
             .await
         }
-        KeyCredential::AntigravityOauth(oauth) => {
-            store::insert_antigravity_provider_key(
-                pool,
-                provider_id,
-                label,
-                oauth,
-                max_concurrency,
-                allowed_models,
-                proxy_url,
-            )
-            .await
-        }
         KeyCredential::ZcodeOauth(oauth) => {
             oauth
                 .insert_provider_key(
@@ -453,13 +415,11 @@ pub async fn delete_key(
     store::delete_provider_key(pool, provider_id, key_id).await
 }
 
-/// In-process admin facade over the gateway store, assembled by the HTTP
-/// handlers from the shared [`crate::api::AppState`]. Cheap to clone (the
-/// pool and registries are shared).
+/// Management facade assembled once by the Gateway. HTTP handlers and the
+/// periodic quota prober share the live relay's registries.
 #[derive(Clone)]
 pub struct Admin {
     pool: PgPool,
-    antigravity_tokens: Option<Arc<crate::upstream::AntigravityTokens>>,
     transport: crate::upstream::transport::Transport,
     /// Mirrors `Transport::limits().allow_private_destinations`: whether the
     /// save-time endpoint check accepts private/loopback upstreams.
@@ -486,6 +446,7 @@ pub struct Admin {
     /// [`Self::with_opencode_tokens`] wires it): model probing and quota probing
     /// resolve their bearer through dispatch's cache.
     opencode_tokens: Option<Arc<crate::upstream::OpencodeTokens>>,
+    zcode_tokens: Option<Arc<crate::upstream::ZcodeTokens>>,
     /// The same arrangement for Cursor rows (None until
     /// [`Self::with_cursor_tokens`] wires it): model probing and save-time key
     /// validation resolve their bearer through dispatch's cache.
@@ -513,8 +474,8 @@ pub struct Admin {
     /// Centralized dispatcher: queried for live slot occupancy (None until
     /// [`Self::with_dispatcher`] wires it).
     dispatcher: Option<tokio::sync::mpsc::UnboundedSender<crate::relay::dispatcher::DispatchEvent>>,
-    /// Process-wide bootstrap read model shared with [`crate::api::AppState`].
-    snapshot: AdminSnapshot,
+    /// Shared read model for bootstrap and activity reconnects.
+    snapshot: Arc<AdminSnapshot>,
 }
 
 /// Fixed warning categories for failures before a Codex model probe can run.
@@ -560,16 +521,20 @@ impl Admin {
     ) -> Self {
         Self {
             pool,
-            antigravity_tokens: None,
             transport: transport_and_private.0,
             allow_private: transport_and_private.1,
             failover,
             smart_cache,
             route_cache,
             rest_cache,
+            snapshot: Arc::new(AdminSnapshot {
+                activity: activity.clone(),
+                ..Default::default()
+            }),
             activity,
             kiro_tokens: None,
             opencode_tokens: None,
+            zcode_tokens: None,
             cursor_tokens: None,
             workbuddy_tokens: None,
             workbuddy_login: None,
@@ -579,14 +544,11 @@ impl Admin {
             codex_version: None,
             openai_login: None,
             dispatcher: None,
-            snapshot: AdminSnapshot::new(),
         }
     }
 
-    /// Share the process's bootstrap snapshot. The HTTP admin surface wires
-    /// the same instance into every per-request facade.
-    pub fn with_snapshot(mut self, snapshot: AdminSnapshot) -> Self {
-        self.snapshot = snapshot;
+    pub fn with_zcode_tokens(mut self, tokens: Arc<crate::upstream::ZcodeTokens>) -> Self {
+        self.zcode_tokens = Some(tokens);
         self
     }
 
@@ -603,14 +565,6 @@ impl Admin {
     /// owns the same instance.
     pub fn with_kiro_tokens(mut self, kiro_tokens: Arc<crate::upstream::KiroTokens>) -> Self {
         self.kiro_tokens = Some(kiro_tokens);
-        self
-    }
-
-    pub fn with_antigravity_tokens(
-        mut self,
-        tokens: Arc<crate::upstream::AntigravityTokens>,
-    ) -> Self {
-        self.antigravity_tokens = Some(tokens);
         self
     }
 
@@ -796,7 +750,7 @@ impl Admin {
     /// cooldown change, or completed quota probe; the next connection rebuilds
     /// it from PostgreSQL.
     pub fn invalidate_snapshot(&self) {
-        self.snapshot.invalidate();
+        self.activity.invalidate_snapshot();
     }
 
     /// Build the initial process snapshot after all gateway state is wired.
@@ -913,24 +867,25 @@ impl Admin {
             &self.pool,
             Some(&self.smart_cache),
             &self.transport,
-            &QuotaProbeTokens {
-                antigravity: self.antigravity_tokens.clone(),
-                kiro: self.kiro_tokens.clone(),
-                opencode: self.opencode_tokens.clone(),
-                cursor: self.cursor_tokens.clone(),
-                openai: self.openai_tokens.clone(),
-                workbuddy: self.workbuddy_tokens.clone(),
-                codex_version: self.codex_version.clone(),
-            },
+            &self.quota_tokens(),
         )
         .await;
         if !rows.is_empty() {
-            // The probe persisted fresh quota snapshots, history and balances:
-            // the cached bootstrap document predates them.
-            self.invalidate_snapshot();
             self.activity.quota_refreshed();
         }
         rows
+    }
+
+    fn quota_tokens(&self) -> QuotaProbeTokens {
+        QuotaProbeTokens {
+            zcode: self.zcode_tokens.clone(),
+            kiro: self.kiro_tokens.clone(),
+            opencode: self.opencode_tokens.clone(),
+            cursor: self.cursor_tokens.clone(),
+            openai: self.openai_tokens.clone(),
+            workbuddy: self.workbuddy_tokens.clone(),
+            codex_version: self.codex_version.clone(),
+        }
     }
 
     /// Probe one key's vendor quota on demand and persist the same snapshot,
@@ -956,15 +911,7 @@ impl Admin {
         let Some(provider) = store::get_provider(&self.pool, key.provider_id).await? else {
             anyhow::bail!("key {key_id} 的 provider {} 不存在", key.provider_id)
         };
-        let tokens = QuotaProbeTokens {
-            antigravity: self.antigravity_tokens.clone(),
-            kiro: self.kiro_tokens.clone(),
-            opencode: self.opencode_tokens.clone(),
-            cursor: self.cursor_tokens.clone(),
-            openai: self.openai_tokens.clone(),
-            workbuddy: self.workbuddy_tokens.clone(),
-            codex_version: self.codex_version.clone(),
-        };
+        let tokens = self.quota_tokens();
         let source = match quota_source(&mut key, &provider, &tokens) {
             QuotaSourceDecision::Source(source) => source,
             QuotaSourceDecision::SkipKey | QuotaSourceDecision::SkipProvider => return Ok(None),
@@ -979,16 +926,16 @@ impl Admin {
             key_proxy.as_ref(),
         )
         .await;
-        if let Some(quota) = &quota {
-            persist_quota_reading(&self.pool, key_id, probed_at, quota).await;
-            self.smart_cache
-                .refresh_one(key_id, probed_at, Some(quota.clone()));
-        } else {
-            tracing::debug!(key_id, "single-key quota probe: no reading");
-            self.smart_cache.refresh_one(key_id, started_at, None);
-        }
-        self.invalidate_snapshot();
-        self.activity.quota_refreshed();
+        quota::publish_quota_reading(
+            &self.pool,
+            &self.smart_cache,
+            &self.activity,
+            key_id,
+            started_at,
+            probed_at,
+            quota.as_ref(),
+        )
+        .await;
         Ok(quota.map(|quota| KeyQuotaRow {
             key_id,
             quota,
@@ -1278,8 +1225,6 @@ impl Admin {
                 workbuddy_probe_proxy(None, key_proxy.as_ref()),
             )
             .await?
-        } else if key.auth_kind == AuthKind::AntigravityOauth.as_str() {
-            self.probe_antigravity_models(&provider, &key).await?
         } else if key.auth_kind == AuthKind::OpencodeOauth.as_str() {
             self.probe_opencode_models(&provider, &key).await?
         } else if key.auth_kind == AuthKind::OpenaiOauth.as_str() {
@@ -1322,54 +1267,6 @@ impl Admin {
             tracing::warn!(key_id, error = %format!("{error:#}"), "route cache refresh after model snapshot failed");
         }
         Ok(models)
-    }
-
-    async fn probe_antigravity_models(
-        &self,
-        _provider: &store::ProviderRow,
-        key: &store::ProviderKeyRow,
-    ) -> anyhow::Result<Vec<ProbeModel>> {
-        let Some(tokens) = &self.antigravity_tokens else {
-            anyhow::bail!("Antigravity 模型列表需要已接线的 token 管理器")
-        };
-        let proxy = crate::upstream::ProxySpec::from_stored(key.proxy_url.as_deref(), key.id);
-        let bearer = tokens.resolve(&self.pool, key.id, proxy.as_ref()).await?;
-        let client =
-            crate::antigravity::cloudcode::CloudCode::new(Arc::new(self.transport.clone()));
-        let project = client
-            .load_code_assist(
-                &bearer.access_token,
-                crate::upstream::Dns::Overseas,
-                proxy.as_ref(),
-            )
-            .await?;
-        let project = project.id.as_deref().unwrap_or(&bearer.project_id);
-        let models = client
-            .fetch_available_models(
-                &bearer.access_token,
-                project,
-                crate::upstream::Dns::Overseas,
-                proxy.as_ref(),
-            )
-            .await?;
-        Ok(models
-            .into_iter()
-            .map(|model| ProbeModel {
-                id: model.id,
-                rate_multiplier: None,
-                context: model.context,
-                max_output: model.max_output,
-                input_modalities: model
-                    .supports_images
-                    .unwrap_or(false)
-                    .then(|| "image".to_owned())
-                    .into_iter()
-                    .collect(),
-                effort_levels: Vec::new(),
-                default_effort: None,
-                service_tiers: Vec::new(),
-            })
-            .collect())
     }
 
     /// One Kiro key's model catalogue via the control plane's
@@ -1794,219 +1691,6 @@ impl Admin {
         Ok((key_id, created))
     }
 
-    /// Import an Antigravity Tools refresh token synchronously. The token is
-    /// proven before the row is created or replaced: refresh, user-info and
-    /// Cloud Code project initialization all use the same explicit proxy.
-    pub async fn import_antigravity(
-        &self,
-        provider_id: i64,
-        body: AntigravityImportRequest,
-    ) -> Result<AntigravityImportResult, AntigravityImportError> {
-        let AntigravityImportRequest {
-            label,
-            refresh_token,
-            client_kind,
-            key_id,
-            group_ids,
-            max_concurrency,
-            proxy_url,
-        } = body;
-        let label = label.trim();
-        let refresh_token = refresh_token.as_str();
-        let client_kind = client_kind.unwrap_or(ClientKind::Personal);
-        let group_ids = group_ids.as_slice();
-        let proxy_url = proxy_url.as_deref();
-        if let Err(error) = crate::antigravity::validate_refresh_token(refresh_token) {
-            tracing::warn!(error = %error, "Antigravity refresh-token import rejected");
-            return Err(AntigravityImportError::InvalidRefreshToken);
-        }
-        let Some(provider) = store::get_provider(&self.pool, provider_id)
-            .await
-            .map_err(AntigravityImportError::internal)?
-        else {
-            return Err(AntigravityImportError::ProviderNotFound);
-        };
-        if provider.name != "antigravity" || provider.protocol != "gemini" {
-            return Err(AntigravityImportError::NotAntigravityProvider);
-        }
-        if max_concurrency.is_some_and(|limit| limit <= 0) {
-            return Err(AntigravityImportError::InvalidConcurrency);
-        }
-        if let Some(url) = proxy_url
-            && crate::upstream::ProxySpec::parse(url).is_err()
-        {
-            return Err(AntigravityImportError::InvalidProxy);
-        }
-
-        let existing = if let Some(key_id) = key_id {
-            let Some(row) = store::list_keys_by_ids(&self.pool, &[key_id])
-                .await
-                .map_err(AntigravityImportError::internal)?
-                .into_iter()
-                .next()
-            else {
-                return Err(AntigravityImportError::KeyNotFound);
-            };
-            if row.provider_id != provider_id
-                || row.auth_kind != AuthKind::AntigravityOauth.as_str()
-            {
-                return Err(AntigravityImportError::KeyNotFound);
-            }
-            Some(row)
-        } else {
-            let label = label.trim();
-            if label.is_empty() {
-                return Err(AntigravityImportError::InvalidLabel);
-            }
-            if !store::key_groups_exist(&self.pool, group_ids)
-                .await
-                .map_err(AntigravityImportError::internal)?
-            {
-                return Err(AntigravityImportError::UnknownGroup);
-            }
-            None
-        };
-        let stored_proxy = existing.as_ref().and_then(|row| row.proxy_url.as_deref());
-        let egress_proxy_url = proxy_url.or(stored_proxy);
-        let egress_proxy =
-            crate::upstream::ProxySpec::from_stored(egress_proxy_url, key_id.unwrap_or(0));
-        let auth_client = antigravity_auth::Client::new(Arc::new(self.transport.clone()));
-        let tokens = auth_client
-            .refresh(
-                refresh_token,
-                client_kind,
-                egress_proxy.as_ref(),
-                Timestamp::now(),
-            )
-            .await
-            .map_err(|error| {
-                tracing::warn!(%error, "Antigravity refresh-token exchange failed");
-                AntigravityImportError::AuthenticationFailed
-            })?;
-        let user = auth_client
-            .user_info(&tokens.access_token, egress_proxy.as_ref())
-            .await
-            .map_err(|error| {
-                tracing::warn!(%error, "Antigravity user-info lookup failed");
-                AntigravityImportError::AuthenticationFailed
-            })?;
-        let cloud_code =
-            crate::antigravity::cloudcode::CloudCode::new(Arc::new(self.transport.clone()));
-        let project = cloud_code
-            .load_code_assist(
-                &tokens.access_token,
-                crate::upstream::Dns::Overseas,
-                egress_proxy.as_ref(),
-            )
-            .await
-            .map_err(|error| {
-                tracing::warn!(%error, "Antigravity Cloud Code project initialization failed");
-                AntigravityImportError::InitializationFailed
-            })?;
-        let Some(project_id) = project.id.filter(|id| !id.trim().is_empty()) else {
-            return Err(AntigravityImportError::InitializationFailed);
-        };
-        let bundle = AntigravityOAuth {
-            access_token: tokens.access_token,
-            refresh_token: tokens.refresh_token,
-            expires_at: tokens.expires_at,
-            client_kind,
-            email: user.email,
-            project_id,
-            tier: project.tier,
-        };
-        bundle
-            .validate()
-            .map_err(|_| AntigravityImportError::InitializationFailed)?;
-
-        let (key_id, created) = match existing {
-            None => {
-                let id = store::insert_antigravity_provider_key_with_groups(
-                    &self.pool,
-                    provider_id,
-                    label.trim(),
-                    bundle.clone(),
-                    max_concurrency,
-                    proxy_url,
-                    group_ids,
-                )
-                .await
-                .map_err(|error| {
-                    if let Some(taken) = error.downcast_ref::<store::LabelTaken>() {
-                        AntigravityImportError::LabelConflict(taken.label.clone())
-                    } else {
-                        AntigravityImportError::internal(error)
-                    }
-                })?;
-                (id, true)
-            }
-            Some(row) => {
-                let id = row.id;
-                let mut expected = row
-                    .antigravity_oauth()
-                    .ok_or(AntigravityImportError::KeyNotFound)?;
-                let mut replaced = false;
-                for attempt in 0..LOGIN_CAS_ATTEMPTS {
-                    if store::replace_antigravity_oauth(&self.pool, id, &expected, &bundle)
-                        .await
-                        .map_err(AntigravityImportError::internal)?
-                    {
-                        replaced = true;
-                        break;
-                    }
-                    if attempt + 1 < LOGIN_CAS_ATTEMPTS {
-                        expected = store::antigravity_oauth(&self.pool, id)
-                            .await
-                            .map_err(AntigravityImportError::internal)?
-                            .ok_or(AntigravityImportError::KeyNotFound)?;
-                    }
-                }
-                if !replaced {
-                    return Err(AntigravityImportError::ConcurrentUpdate);
-                }
-                if let Some(proxy_url) = proxy_url {
-                    store::patch_provider_key(
-                        &self.pool,
-                        provider_id,
-                        id,
-                        store::KeyPatch {
-                            proxy_url: Some(Some(proxy_url)),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .map_err(AntigravityImportError::internal)?;
-                }
-                (id, false)
-            }
-        };
-
-        let mut probe_refreshed_route_cache = false;
-        if let Some(tokens) = &self.antigravity_tokens {
-            tokens.adopt(key_id, bundle.clone());
-            if let Err(error) = self.list_key_models(key_id).await {
-                tracing::warn!(key_id, error = %format!("{error:#}"), "Antigravity model probe after import failed");
-            } else {
-                probe_refreshed_route_cache = true;
-            }
-        } else {
-            tracing::warn!(
-                key_id,
-                "Antigravity token manager is not wired after import"
-            );
-        }
-        if !probe_refreshed_route_cache && let Err(error) = self.refresh_route_cache().await {
-            tracing::warn!(key_id, error = %format!("{error:#}"), "route cache refresh after Antigravity import failed");
-        }
-        self.activity.quota_refreshed();
-        Ok(AntigravityImportResult {
-            key_id,
-            created,
-            email: bundle.email,
-            plan_type: bundle.tier,
-        })
-    }
-
     /// Add a named key to a provider; returns the new key id.
     /// `credential`: the validated credential shape — a static api_key or an
     /// OAuth bundle (see [`crate::credentials::resolve_key_credential`]).
@@ -2046,7 +1730,6 @@ impl Admin {
     pub async fn clear_rest(&self, key_id: i64) -> anyhow::Result<()> {
         self.failover.failures().clear(key_id);
         self.rest_cache.clear_key(key_id).await?;
-        self.invalidate_snapshot();
         self.activity.rests_changed();
         Ok(())
     }
@@ -2059,7 +1742,6 @@ impl Admin {
             self.failover.failures().clear(key.id);
         }
         self.rest_cache.clear_provider(provider_id).await?;
-        self.invalidate_snapshot();
         self.activity.rests_changed();
         Ok(())
     }
@@ -2073,63 +1755,6 @@ impl Admin {
 /// Compare-and-swap attempts for a re-login's write (one retry after losing to
 /// a concurrent writer, whose row the retry rereads).
 pub(super) const LOGIN_CAS_ATTEMPTS: usize = 2;
-
-/// Fixed-safe errors for the synchronous Antigravity refresh-token import.
-#[derive(Debug, thiserror::Error)]
-pub enum AntigravityImportError {
-    #[error("provider not found")]
-    ProviderNotFound,
-    #[error("provider is not Antigravity")]
-    NotAntigravityProvider,
-    #[error("invalid refresh token")]
-    InvalidRefreshToken,
-    #[error("invalid label")]
-    InvalidLabel,
-    #[error("invalid concurrency")]
-    InvalidConcurrency,
-    #[error("invalid proxy")]
-    InvalidProxy,
-    #[error("unknown group")]
-    UnknownGroup,
-    #[error("key not found")]
-    KeyNotFound,
-    #[error("label already exists")]
-    LabelConflict(String),
-    #[error("Antigravity authentication failed")]
-    AuthenticationFailed,
-    #[error("Antigravity account initialization failed")]
-    InitializationFailed,
-    #[error("account changed concurrently")]
-    ConcurrentUpdate,
-    #[error("internal error")]
-    Internal(#[source] anyhow::Error),
-}
-
-impl AntigravityImportError {
-    fn internal(error: anyhow::Error) -> Self {
-        tracing::warn!(error = %format!("{error:#}"), "Antigravity import failed internally");
-        Self::Internal(error)
-    }
-}
-
-/// Server-side Antigravity import body. The refresh token and proxy URL are
-/// accepted only here and never serialized or included in error messages.
-#[derive(serde::Deserialize)]
-pub struct AntigravityImportRequest {
-    #[serde(default)]
-    pub label: String,
-    pub refresh_token: String,
-    #[serde(default)]
-    pub client_kind: Option<ClientKind>,
-    #[serde(default)]
-    pub key_id: Option<i64>,
-    #[serde(default)]
-    pub group_ids: Vec<i64>,
-    #[serde(default)]
-    pub max_concurrency: Option<i32>,
-    #[serde(default)]
-    pub proxy_url: Option<String>,
-}
 
 /// Whether the login may mint ChatGPT tokens for this provider: its protocol
 /// is `openai_responses` (the only one an `openai_oauth` key is accepted on,

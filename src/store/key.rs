@@ -5,7 +5,6 @@ pub use cardinal_api::store::{
 use jiff::Timestamp;
 use sqlx::PgPool;
 
-use crate::antigravity::AntigravityOAuth;
 use crate::credentials::{AuthKind, CursorOAuth, KeyCredential};
 use crate::kiro::KiroOAuth;
 use crate::openai::OpenaiOAuth;
@@ -23,7 +22,7 @@ pub struct ProviderKeyRow {
     pub label: String,
     /// The row-stored plaintext credential, for `auth_kind = 'static'` rows.
     /// NULL on an OAuth row (`kiro_oidc`, `opencode_oauth`, `cursor_oauth`,
-    /// `openai_oauth`, `workbuddy_oauth`, `antigravity_oauth`, `zcode_oauth`) by constraint — its
+    /// `openai_oauth`, `workbuddy_oauth`, `zcode_oauth`) by constraint — its
     /// credential lives in `oauth`, and the relay resolves it by `auth_kind`
     /// instead; only a `static` row with no key is skipped with a warning.
     pub api_key: Option<String>,
@@ -49,7 +48,7 @@ pub struct ProviderKeyRow {
     pub allowed_models: Option<Vec<String>>,
     /// How the row authenticates upstream: `static` (the plaintext api_key
     /// above), `kiro_oidc`, `opencode_oauth`, `cursor_oauth`, `openai_oauth`,
-    /// `workbuddy_oauth`, `antigravity_oauth` or `zcode_oauth`
+    /// `workbuddy_oauth` or `zcode_oauth`
     /// The bundle is stored in `oauth`; mirrors the column's CHECK constraint
     /// (migrations/0007, 0017, 0021, 0022, 0034, 0035).
     pub auth_kind: String,
@@ -193,15 +192,6 @@ impl ProviderKeyRow {
         decode_stored_bundle(self.oauth.as_ref()?)
     }
 
-    /// The row's Antigravity Google OAuth bundle in typed form.
-    #[must_use]
-    pub fn antigravity_oauth(&self) -> Option<AntigravityOAuth> {
-        if self.auth_kind != AuthKind::AntigravityOauth.as_str() {
-            return None;
-        }
-        decode_stored_bundle(self.oauth.as_ref()?)
-    }
-
     /// The row's ZCode account-login bundle in typed form; same contract as
     /// [`Self::kiro_oauth`].
     #[must_use]
@@ -270,13 +260,6 @@ pub fn provider_key_view(row: &ProviderKeyRow, inflight: Option<i32>) -> Provide
                 .and_then(openai_identity_projection)
                 .unwrap_or_default();
             (None, None, email, plan_type)
-        } else if row.auth_kind == AuthKind::AntigravityOauth.as_str() {
-            let AntigravityIdentityProjection { email, tier } = row
-                .oauth
-                .as_ref()
-                .and_then(antigravity_identity_projection)
-                .unwrap_or_default();
-            (None, None, email, tier)
         } else if row.auth_kind == AuthKind::WorkbuddyOauth.as_str() {
             let WorkbuddyIdentityProjection { name, uid } = row
                 .oauth
@@ -397,29 +380,6 @@ fn openai_identity_projection(value: &serde_json::Value) -> Option<OpenaiIdentit
             .map(str::to_owned),
         plan_type: object
             .get("plan_type")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned),
-    })
-}
-
-/// The credential-free identity fields of an Antigravity OAuth bundle.
-#[derive(Default)]
-struct AntigravityIdentityProjection {
-    email: Option<String>,
-    tier: Option<String>,
-}
-
-fn antigravity_identity_projection(
-    value: &serde_json::Value,
-) -> Option<AntigravityIdentityProjection> {
-    let object = value.as_object()?;
-    Some(AntigravityIdentityProjection {
-        email: object
-            .get("email")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned),
-        tier: object
-            .get("tier")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned),
     })
@@ -825,61 +785,6 @@ pub async fn insert_workbuddy_provider_key_with_groups(
     .await
 }
 
-/// Insert an Antigravity account key. The provider guard is repeated in the
-/// shared insert transaction so callers cannot persist a Gemini OAuth bundle
-/// under another provider.
-pub async fn insert_antigravity_provider_key(
-    pool: &PgPool,
-    provider_id: i64,
-    label: &str,
-    oauth: AntigravityOAuth,
-    max_concurrency: Option<i32>,
-    allowed_models: Option<Vec<String>>,
-    proxy_url: Option<&str>,
-) -> anyhow::Result<i64> {
-    oauth.validate()?;
-    insert_key_row(
-        pool,
-        provider_id,
-        label,
-        KeyCredential::AntigravityOauth(oauth),
-        max_concurrency,
-        allowed_models,
-        NewKeyExtras {
-            proxy_url,
-            group_ids: None,
-        },
-    )
-    .await
-}
-
-/// Insert an Antigravity account key and attach its group memberships in the
-/// same transaction.
-pub async fn insert_antigravity_provider_key_with_groups(
-    pool: &PgPool,
-    provider_id: i64,
-    label: &str,
-    oauth: AntigravityOAuth,
-    max_concurrency: Option<i32>,
-    proxy_url: Option<&str>,
-    group_ids: &[i64],
-) -> anyhow::Result<i64> {
-    oauth.validate()?;
-    insert_key_row(
-        pool,
-        provider_id,
-        label,
-        KeyCredential::AntigravityOauth(oauth),
-        max_concurrency,
-        None,
-        NewKeyExtras {
-            proxy_url,
-            group_ids: Some(group_ids),
-        },
-    )
-    .await
-}
-
 // The insert lives in the store (which owns the row) as an inherent method so
 // the private `key` module does not need a second re-export path. The provider
 // guard is repeated in the shared insert transaction so callers cannot persist
@@ -1147,11 +1052,6 @@ async fn insert_key_row(
             AuthKind::WorkbuddyOauth,
             Some(serde_json::to_value(oauth)?),
         ),
-        KeyCredential::AntigravityOauth(oauth) => (
-            None,
-            AuthKind::AntigravityOauth,
-            Some(serde_json::to_value(oauth)?),
-        ),
         KeyCredential::ZcodeOauth(oauth) => (
             None,
             AuthKind::ZcodeOauth,
@@ -1208,10 +1108,6 @@ async fn insert_key_row(
                 "auth_kind \"workbuddy_oauth\" requires a WorkBuddy provider with protocol \"openai_chat\" or \"anthropic_messages\""
             );
         }
-        AuthKind::AntigravityOauth => anyhow::ensure!(
-            protocol == "gemini" && provider_name == "antigravity",
-            "auth_kind \"antigravity_oauth\" requires the antigravity Gemini provider"
-        ),
         AuthKind::ZcodeOauth => {
             let (vendor, _) = crate::capabilities::provider_kind(&provider_name);
             anyhow::ensure!(
@@ -1507,51 +1403,6 @@ pub async fn workbuddy_oauth(pool: &PgPool, key_id: i64) -> anyhow::Result<Optio
             Ok(None)
         }
     }
-}
-
-/// One Antigravity account's stored bundle, read fresh before a refresh.
-pub async fn antigravity_oauth(
-    pool: &PgPool,
-    key_id: i64,
-) -> anyhow::Result<Option<AntigravityOAuth>> {
-    let stored: Option<(String, Option<serde_json::Value>)> =
-        sqlx::query_as("SELECT auth_kind, oauth FROM gateway_provider_keys WHERE id = $1")
-            .bind(key_id)
-            .fetch_optional(pool)
-            .await?;
-    let Some((auth_kind, oauth)) = stored else {
-        return Ok(None);
-    };
-    if auth_kind != AuthKind::AntigravityOauth.as_str() {
-        return Ok(None);
-    }
-    let Some(value) = oauth else {
-        return Ok(None);
-    };
-    match serde_json::from_value::<AntigravityOAuth>(value) {
-        Ok(bundle) if bundle.validate().is_ok() => Ok(Some(bundle)),
-        _ => Ok(None),
-    }
-}
-
-/// Replace one Antigravity bundle only when the stored JSON is unchanged.
-pub async fn replace_antigravity_oauth(
-    pool: &PgPool,
-    key_id: i64,
-    expected: &AntigravityOAuth,
-    next: &AntigravityOAuth,
-) -> anyhow::Result<bool> {
-    next.validate()?;
-    let result = sqlx::query(
-        "UPDATE gateway_provider_keys SET oauth = $3
-         WHERE id = $1 AND auth_kind = 'antigravity_oauth' AND oauth = $2",
-    )
-    .bind(key_id)
-    .bind(serde_json::to_value(expected)?)
-    .bind(serde_json::to_value(next)?)
-    .execute(pool)
-    .await?;
-    Ok(result.rows_affected() > 0)
 }
 
 /// Replace one WorkBuddy account's bundle when the stored one is still

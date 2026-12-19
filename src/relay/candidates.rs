@@ -25,9 +25,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use jiff::ZonedDateTime;
-use secrecy::SecretString;
 
-use super::trace::SkipReason;
+use super::trace::{CandidateTrace, SkipReason};
 use crate::openai_tier::OpenAiServiceTier;
 use crate::store::{ProviderKeyRow, ProviderRow, RouteEntry};
 use crate::translation::ir::Effort;
@@ -40,9 +39,6 @@ pub struct Candidate {
     /// Shared with the route cache: every candidate of one account points at
     /// the same row, never a copy of it.
     pub key: Arc<ProviderKeyRow>,
-    /// The key's secret, resolved from the secret store in one batch at resolve
-    /// time (SecretString: zeroize-on-drop, redacted Debug — never log it).
-    pub secret: SecretString,
     pub provider: ProviderRow,
     pub upstream_model: String,
     /// Route alias this candidate came from (None on the direct path).
@@ -108,9 +104,10 @@ impl Candidate {
         self.key.id
     }
 
-    /// Credential injection material (expose only at the injection point).
-    pub fn credential(&self) -> &SecretString {
-        &self.secret
+    /// Borrow static injection material from the validated shared row. OAuth
+    /// rows have no API key and authenticate through their token managers.
+    pub fn credential(&self) -> &str {
+        self.key.api_key.as_deref().unwrap_or_default()
     }
 
     /// The account's egress proxy, parsed once at the resolve boundary from the
@@ -186,10 +183,24 @@ fn model_context(key: &ProviderKeyRow, model: &str) -> Option<u64> {
     snapshot_entry(key, model).and_then(|entry| entry.context)
 }
 
-/// Direct path ("<provider>/<model>"): the provider's active keys — which must arrive in global
-/// (position, id) order (the store's ORDER BY contract), each paired with its resolved secret —
-/// all serving the same upstream model. This is the expansion order; quota ranking happens in
-/// `ordering::order_ready`.
+fn excluded_trace(
+    key: &ProviderKeyRow,
+    provider: &ProviderRow,
+    model: &str,
+    reason: SkipReason,
+) -> CandidateTrace {
+    CandidateTrace {
+        key_label: key.label.clone(),
+        provider_name: provider.name.clone(),
+        model: model.to_owned(),
+        skipped: Some(reason),
+        smart_reason: String::new(),
+    }
+}
+
+/// Direct path ("<provider>/<model>"): the provider's active keys in global
+/// (position, id) order all serve the same upstream model. This is the
+/// expansion order; quota ranking happens in `ordering::order_ready`.
 ///
 /// Direct resolution is deliberately `RouteStrategy::Smart` even though entries are per account
 /// again: these keys are interchangeable routes to ONE model, so ranking them by quota surplus is
@@ -198,15 +209,12 @@ fn model_context(key: &ProviderKeyRow, model: &str) -> Option<u64> {
 /// with their reasons.
 pub fn expand_direct(
     provider: ProviderRow,
-    keys: Vec<(Arc<ProviderKeyRow>, SecretString)>,
+    keys: Vec<Arc<ProviderKeyRow>>,
     upstream_model: &str,
-) -> (Vec<Candidate>, Vec<(Candidate, SkipReason)>) {
+) -> (Vec<Candidate>, Vec<CandidateTrace>) {
     let mut candidates = Vec::with_capacity(keys.len());
     let mut excluded = Vec::new();
-    for (key, secret) in keys {
-        // `fetch_key_secrets` hands inactive rows through on purpose, so a
-        // disabled or archived account is excluded here with a reason instead
-        // of silently disappearing from the provider's key list.
+    for key in keys {
         let skip = if !key.active() {
             Some(SkipReason::Disabled)
         } else if !serves_model(&key, upstream_model) {
@@ -214,12 +222,15 @@ pub fn expand_direct(
         } else {
             None
         };
+        if let Some(reason) = skip {
+            excluded.push(excluded_trace(&key, &provider, upstream_model, reason));
+            continue;
+        }
         let (supported, default) = effort_support(&key, upstream_model);
         let context_window = model_context(&key, upstream_model);
-        let candidate = Candidate {
+        candidates.push(Candidate {
             provider: provider.clone(),
             key,
-            secret,
             upstream_model: upstream_model.to_owned(),
             route_alias: None,
             entry_cap: None,
@@ -229,11 +240,7 @@ pub fn expand_direct(
             context_window,
             service_tier: OpenAiServiceTier::Standard,
             fallback: false,
-        };
-        match skip {
-            Some(reason) => excluded.push((candidate, reason)),
-            None => candidates.push(candidate),
-        }
+        });
     }
     (candidates, excluded)
 }
@@ -244,8 +251,8 @@ pub fn expand_direct(
 pub struct Expansion {
     pub candidates: Vec<Candidate>,
     pub window_skipped: usize,
-    /// Candidates excluded during expansion, with the reason.
-    pub excluded: Vec<(Candidate, SkipReason)>,
+    /// Trace summaries only, in stored order.
+    pub excluded: Vec<CandidateTrace>,
 }
 
 /// Route path: ONE CANDIDATE PER ENTRY — the same account may appear several
@@ -259,31 +266,24 @@ pub struct Expansion {
 /// availability rules deny `now` as `WindowSkipped`.
 pub fn expand_route(
     entries: &[RouteEntry],
-    keys: Vec<(Arc<ProviderKeyRow>, SecretString)>,
+    keys: Vec<Arc<ProviderKeyRow>>,
     providers: &HashMap<i64, ProviderRow>,
     now: ZonedDateTime,
 ) -> Expansion {
-    let keys_by_id: HashMap<i64, (Arc<ProviderKeyRow>, SecretString)> = keys
-        .into_iter()
-        .map(|(key, secret)| (key.id, (key, secret)))
-        .collect();
+    let keys_by_id: HashMap<i64, Arc<ProviderKeyRow>> =
+        keys.into_iter().map(|key| (key.id, key)).collect();
     let mut window_skipped = 0;
     let mut candidates = Vec::with_capacity(entries.len());
     let mut excluded = Vec::new();
     for entry in entries {
-        let Some((key, secret)) = keys_by_id.get(&entry.key_id) else {
+        let Some(key) = keys_by_id.get(&entry.key_id) else {
             continue; // dangling entry: its account is gone
         };
         let Some(provider) = providers.get(&key.provider_id) else {
             continue; // dangling provider
         };
-        // `fetch_key_secrets` hands inactive rows through on purpose, so a
-        // route entry naming a disabled or archived account is reported here
-        // instead of vanishing as a dangling entry.
         let skip = if entry.paused {
-            // Paused entries keep their full candidate identity for the trace,
-            // but never dispatch and never count as a window skip. They do not
-            // rest and do not touch the weighted schedule incarnation.
+            // Paused entries appear in the trace but never count as window skips.
             Some(SkipReason::Paused)
         } else if !provider.enabled || !key.active() {
             Some(SkipReason::Disabled)
@@ -296,10 +296,10 @@ pub fn expand_route(
         } else {
             None
         };
-        let candidate = make_candidate(key, secret, provider, entry);
-        match skip {
-            Some(reason) => excluded.push((candidate, reason)),
-            None => candidates.push(candidate),
+        if let Some(reason) = skip {
+            excluded.push(excluded_trace(key, provider, &entry.model, reason));
+        } else {
+            candidates.push(make_candidate(key, provider, entry));
         }
     }
     Expansion {
@@ -309,10 +309,8 @@ pub fn expand_route(
     }
 }
 
-/// Build a Candidate for either the candidates or excluded list.
 fn make_candidate(
     key: &Arc<ProviderKeyRow>,
-    secret: &SecretString,
     provider: &ProviderRow,
     entry: &RouteEntry,
 ) -> Candidate {
@@ -320,11 +318,6 @@ fn make_candidate(
     let (supported, default) = effort_support(key, model);
     Candidate {
         key: Arc::clone(key),
-        // A key serving several entries shares its row and clones its secret
-        // per candidate (each secret clone is its own zeroizing allocation;
-        // route entries are few, and this runs once per request at resolve
-        // time).
-        secret: secret.clone(),
         provider: provider.clone(),
         upstream_model: model.to_owned(),
         route_alias: None, // set by the resolver, which owns the alias

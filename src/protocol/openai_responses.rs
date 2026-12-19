@@ -39,6 +39,24 @@ pub fn prepare(
     skip: &[&str],
     strip_images: bool,
 ) -> Result<Prepared, ProtocolError> {
+    prepare_with_effort(
+        client_body,
+        target,
+        stream,
+        skip,
+        strip_images,
+        &Value::Null,
+    )
+}
+
+pub(super) fn prepare_with_effort(
+    client_body: &Value,
+    target: &TargetView<'_>,
+    stream: bool,
+    skip: &[&str],
+    strip_images: bool,
+    effort: &Value,
+) -> Result<Prepared, ProtocolError> {
     validate_request(client_body)?;
     let object = client_body
         .as_object()
@@ -62,7 +80,7 @@ pub fn prepare(
         if field == "model" {
             super::write_json(&mut out, target.upstream_model)?;
         } else {
-            super::write_json_value(&mut out, value, strip_images)?;
+            super::write_effort_field(&mut out, value, effort.get(field), strip_images)?;
         }
     }
     // Stateless relay: pin store=false when the client omitted it, so upstreams
@@ -357,7 +375,7 @@ impl StreamDecoder {
         if self.terminal.is_some() {
             return Ok(events);
         }
-        let value: Value = match serde_json::from_str(data) {
+        let mut value: Value = match serde_json::from_str(data) {
             Ok(value) => value,
             Err(_) => {
                 self.diagnostic_decode("json", data.as_bytes(), None);
@@ -372,7 +390,7 @@ impl StreamDecoder {
                 return Err(error);
             }
         };
-        if let Err(error) = self.decode_delta(&value, &mut events) {
+        if let Err(error) = self.decode_delta(&mut value, &mut events) {
             self.diagnostic_decode("fields", data.as_bytes(), Some(&value));
             return Err(error);
         }
@@ -416,7 +434,7 @@ impl StreamDecoder {
                     if slot.announced {
                         continue;
                     }
-                    let (Some(id), Some(name)) = (&slot.id, &slot.name) else {
+                    let (Some(id), Some(name)) = (slot.id.take(), slot.name.take()) else {
                         note_divergence(
                             "completed",
                             slot.output_index,
@@ -426,9 +444,9 @@ impl StreamDecoder {
                     };
                     events.push(StreamEvent::ToolCallDelta {
                         index: slot.index,
-                        id: Some(id.clone()),
-                        name: Some(name.clone()),
-                        arguments: slot.arguments.clone(),
+                        id: Some(id),
+                        name: Some(name),
+                        arguments: std::mem::take(&mut slot.arguments),
                     });
                     slot.announced = true;
                 }
@@ -451,7 +469,7 @@ impl StreamDecoder {
     /// yields nothing; the observation state is `observe_event`'s alone.
     fn decode_delta(
         &mut self,
-        value: &Value,
+        value: &mut Value,
         events: &mut Vec<StreamEvent>,
     ) -> Result<(), ProtocolError> {
         match value.get("type").and_then(Value::as_str) {
@@ -472,36 +490,33 @@ impl StreamDecoder {
                 let emitted = &mut self.refusal_slots[position].2;
                 let is_delta =
                     value.get("type").and_then(Value::as_str) == Some("response.refusal.delta");
-                let text = if is_delta {
-                    value.get("delta")
-                } else {
-                    value.get("refusal")
-                }
-                .and_then(Value::as_str)
-                .ok_or(ProtocolError::InvalidUpstreamResponse)?;
-                let suffix = if is_delta {
-                    text
-                } else {
-                    text.strip_prefix(emitted.as_str())
-                        .ok_or(ProtocolError::InvalidUpstreamResponse)?
+                let field = if is_delta { "delta" } else { "refusal" };
+                let Some(Value::String(text)) = value.get_mut(field) else {
+                    return Err(ProtocolError::InvalidUpstreamResponse);
                 };
-                if !suffix.is_empty() {
-                    emitted.push_str(suffix);
-                    events.push(StreamEvent::TextDelta(suffix.to_owned()));
+                if !is_delta {
+                    if !text.starts_with(emitted.as_str()) {
+                        return Err(ProtocolError::InvalidUpstreamResponse);
+                    }
+                    text.drain(..emitted.len());
+                }
+                if !text.is_empty() {
+                    emitted.push_str(text);
+                    events.push(StreamEvent::TextDelta(std::mem::take(text)));
                 }
             }
             Some("response.output_text.delta") => {
-                if let Some(text) = non_empty_delta(value) {
-                    events.push(StreamEvent::TextDelta(text.to_owned()));
+                if let Some(text) = take_delta(value) {
+                    events.push(StreamEvent::TextDelta(text));
                 }
             }
             Some("response.reasoning_summary_text.delta" | "response.reasoning_text.delta") => {
-                if let Some(text) = non_empty_delta(value) {
+                if let Some(text) = take_delta(value) {
                     let Ok(output_index) = output_index(value) else {
                         return Ok(());
                     };
-                    self.append_reasoning_delta(output_index, text);
-                    events.push(StreamEvent::ReasoningDelta(text.to_owned()));
+                    self.append_reasoning_delta(output_index, &text);
+                    events.push(StreamEvent::ReasoningDelta(text));
                 }
             }
             Some("response.output_item.added") => {
@@ -549,7 +564,7 @@ impl StreamDecoder {
                 self.complete_identity(value, item, events)?;
             }
             Some("response.function_call_arguments.delta") => {
-                if let Some(arguments) = non_empty_delta(value) {
+                if let Some(arguments) = take_delta(value) {
                     let output_index = output_index(value)?;
                     let slot_index = self
                         .tool_slots
@@ -558,13 +573,17 @@ impl StreamDecoder {
                         .ok_or(ProtocolError::InvalidUpstreamResponse)?;
                     self.reserve_argument_bytes(arguments.len())?;
                     let slot = &mut self.tool_slots[slot_index];
-                    slot.arguments.push_str(arguments);
+                    if !slot.announced && slot.arguments.is_empty() {
+                        slot.arguments = arguments;
+                        return Ok(());
+                    }
+                    slot.arguments.push_str(&arguments);
                     if slot.announced {
                         events.push(StreamEvent::ToolCallDelta {
                             index: slot.index,
                             id: None,
                             name: None,
-                            arguments: arguments.to_owned(),
+                            arguments,
                         });
                     }
                 }
@@ -1143,11 +1162,11 @@ const TERMINAL_SNIFF: &[&str] = &[
     "response.refusal.done",
 ];
 
-fn non_empty_delta(value: &Value) -> Option<&str> {
-    value
-        .get("delta")
-        .and_then(Value::as_str)
-        .filter(|delta| !delta.is_empty())
+fn take_delta(value: &mut Value) -> Option<String> {
+    match value.get_mut("delta")? {
+        Value::String(delta) if !delta.is_empty() => Some(std::mem::take(delta)),
+        _ => None,
+    }
 }
 
 /// One summary frame disagreed with the deltas it summarizes.

@@ -56,11 +56,6 @@ pub struct AttemptLog {
     pub rate_bp: Option<i64>,
 }
 
-/// One round trip for the whole batch: 24 parallel arrays, one per column,
-/// unzipped by a multi-array `UNNEST` and written in `ordinality` order, so the
-/// returned ids follow `attempts`. The column order appears three times (the
-/// INSERT target, the SELECT list and the UNNEST alias) and the bind order must
-/// match it: a positional `UNNEST` misaligns silently when they disagree.
 use crate::protocol::ProtocolId;
 use jiff::Timestamp;
 use sqlx::PgPool;
@@ -82,8 +77,8 @@ pub async fn request_row_anchor(
     Ok(row.map(|(ts, request_id)| (ts.to_jiff(), request_id)))
 }
 
-/// In-memory record of one relay attempt — the write-side shape of a
-/// `gateway_requests` row (owned here so the relay module holds no SQL).
+/// The 24 bind arrays must match the UNNEST, SELECT and INSERT column order.
+/// Keep attempt order so row ids reflect the order of a request's attempts.
 const REQUEST_LOG_INSERT_SQL: &str = "
 INSERT INTO gateway_requests (protocol, client_protocol, effort, alias, provider_id, provider_key_id,
         model, served_model, status, input_tokens, output_tokens, cached_input_tokens,
@@ -102,63 +97,37 @@ FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[],
         model, served_model, status, input_tokens, output_tokens, cached_input_tokens,
         cache_creation_input_tokens, total_ms, ttft_ms, cost_usd, error, caller_key, agent, request_id,
         user_id, gateway_key_id, charged_microus, rate_bp, ordinality)
-ORDER BY ordinality
-RETURNING id";
-
-#[derive(Debug, PartialEq, Eq)]
-enum BatchFailureStage {
-    Fetch,
-    Commit,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum BatchFailure {
-    SafeToFallback,
-    Ambiguous,
-}
-
-fn classify_batch_failure(stage: BatchFailureStage, rollback_succeeded: bool) -> BatchFailure {
-    match (stage, rollback_succeeded) {
-        (BatchFailureStage::Fetch, true) => BatchFailure::SafeToFallback,
-        (BatchFailureStage::Fetch, false) | (BatchFailureStage::Commit, _) => {
-            BatchFailure::Ambiguous
-        }
-    }
-}
+ORDER BY ordinality";
 
 struct BatchInsertError {
     error: sqlx::Error,
     fallback_allowed: bool,
 }
 
-/// Persist attempt rows to `gateway_requests` in one statement, returning the
-/// inserted row ids in attempt order. Called by the ledger writer
-/// (`relay::ledger_writer`) in batches, not per request, so the round trip is
-/// amortized over the batch. Logging failures are logged, never propagated:
-/// accounting must not break the request path. A failed batch is retried one
-/// row at a time only after its transaction was successfully rolled back.
-pub async fn insert_request_logs(pool: &PgPool, attempts: &[AttemptLog]) -> Vec<i64> {
+/// Return the number of confirmed inserts. Only a successful rollback permits
+/// retrying the batch one row at a time; a failed commit may have landed.
+pub async fn insert_request_logs(pool: &PgPool, attempts: &[AttemptLog]) -> u64 {
     if attempts.is_empty() {
-        return Vec::new();
+        return 0;
     }
     match insert_batch(pool, attempts).await {
-        Ok(ids) => ids,
+        Ok(inserted) => inserted,
         Err(batch_error) if batch_error.fallback_allowed => {
             tracing::error!(
                 rows = attempts.len(),
                 error = %batch_error.error,
                 "failed to persist request log batch after rollback; retrying its rows one at a time"
             );
-            let mut ids = Vec::with_capacity(attempts.len());
+            let mut inserted = 0;
             for attempt in attempts {
                 match insert_batch(pool, std::slice::from_ref(attempt)).await {
-                    Ok(row_ids) => ids.extend(row_ids),
+                    Ok(count) => inserted += count,
                     Err(error) => {
                         tracing::error!("failed to persist requests row: {}", error.error)
                     }
                 }
             }
-            ids
+            inserted
         }
         Err(batch_error) => {
             tracing::error!(
@@ -166,23 +135,18 @@ pub async fn insert_request_logs(pool: &PgPool, attempts: &[AttemptLog]) -> Vec<
                 error = %batch_error.error,
                 "request log batch outcome is ambiguous; refusing row fallback"
             );
-            Vec::new()
+            0
         }
     }
 }
 
-/// Insert one batch in an explicit transaction and return its new ids in
-/// attempt order. A query failure is safe to retry only when rollback succeeds;
-/// a failed commit is always ambiguous because the server may have committed.
-async fn insert_batch(
-    pool: &PgPool,
-    attempts: &[AttemptLog],
-) -> Result<Vec<i64>, BatchInsertError> {
-    let mut transaction = pool.begin().await.map_err(|error| BatchInsertError {
+async fn insert_batch(pool: &PgPool, attempts: &[AttemptLog]) -> Result<u64, BatchInsertError> {
+    let ambiguous = |error| BatchInsertError {
         error,
         fallback_allowed: false,
-    })?;
-    let query = sqlx::query_scalar::<_, i64>(REQUEST_LOG_INSERT_SQL)
+    };
+    let mut transaction = pool.begin().await.map_err(ambiguous)?;
+    let query = sqlx::query(REQUEST_LOG_INSERT_SQL)
         .bind(column(attempts, |a| a.protocol.as_str()))
         .bind(column(attempts, |a| a.client_protocol.map(|p| p.as_str())))
         .bind(column(attempts, |a| a.effort.as_deref()))
@@ -207,8 +171,8 @@ async fn insert_batch(
         .bind(column(attempts, |a| a.gateway_key_id))
         .bind(column(attempts, |a| a.charged_microus))
         .bind(column(attempts, |a| a.rate_bp));
-    let ids = match query.fetch_all(&mut *transaction).await {
-        Ok(ids) => ids,
+    let inserted = match query.execute(&mut *transaction).await {
+        Ok(result) => result.rows_affected(),
         Err(error) => {
             let rollback_succeeded = match transaction.rollback().await {
                 Ok(()) => true,
@@ -222,22 +186,12 @@ async fn insert_batch(
             };
             return Err(BatchInsertError {
                 error,
-                fallback_allowed: classify_batch_failure(
-                    BatchFailureStage::Fetch,
-                    rollback_succeeded,
-                ) == BatchFailure::SafeToFallback,
+                fallback_allowed: rollback_succeeded,
             });
         }
     };
-    transaction
-        .commit()
-        .await
-        .map_err(|error| BatchInsertError {
-            error,
-            fallback_allowed: classify_batch_failure(BatchFailureStage::Commit, true)
-                == BatchFailure::SafeToFallback,
-        })?;
-    Ok(ids)
+    transaction.commit().await.map_err(ambiguous)?;
+    Ok(inserted)
 }
 
 /// One bind array per column. Strings are borrowed from `attempts`; only the

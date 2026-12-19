@@ -12,6 +12,7 @@
 //! down alone, and failover walks the remaining candidates.
 
 use std::net::SocketAddr;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,105 +51,13 @@ const ACCOUNTING_DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 /// round-trip.
 const QUOTA_PROBE_INTERVAL: Duration = Duration::from_secs(300);
 
-/// Orchestration core handle: connection pool + upstream transport + dispatcher queue wait + failover state.
-/// Shared by all three modes, independent of whether a port is listened on.
+/// Gateway-owned state and shutdown handles. HTTP borrows the assembled relay
+/// dependencies; the timer and management endpoints use the same Admin.
 struct Core {
-    pool: sqlx::PgPool,
-    transport: transport::Transport,
-    /// Wait for a dispatcher slot assignment before answering 429
-    /// ([gateway].queue_timeout_secs; at least one second).
-    queue_timeout: Duration,
-    failover: Arc<relay::Failover>,
-    /// Per-user counts of admitted-but-unsettled requests, the bound on a
-    /// billed user's in-flight exposure (`crate::exposure`). Process-wide and
-    /// shared by every dispatch entry (HTTP surface and in-process callers), so
-    /// one user's cap is one number, not one per entry point.
-    exposure: Arc<crate::exposure::Exposure>,
-    /// Routing trace ring (last N dispatches), shared by the relay and the
-    /// admin surface.
-    trace_ring: Arc<relay::trace::TraceRing>,
-    /// Diagnostic body ring, shared by the relay, the HTTP
-    /// admin surface and the in-process admin facade.
-    body_log: crate::body_log::BodyLog,
-    /// Batch ledger writer: the relay queues attempt rows here; a background
-    /// flush task writes them to PG. `writer_handle` is its graceful-shutdown
-    /// handle.
-    ledger: crate::relay::LedgerWriter,
-    writer_handle: crate::relay::LedgerWriterHandle,
-    /// Live-activity publisher, shared by every dispatch entry.
-    activity: crate::activity::ActivitySink,
-    /// Shutdown signal for the process-level background daemons (currently the
-    /// quota prober) — cancelled by [`Gateway::shutdown`] before the pool
-    /// closes so no daemon round ever races pool teardown.
+    state: Arc<api::AppState>,
+    writer_handle: relay::LedgerWriterHandle,
     prober_cancel: CancellationToken,
-    /// Cancelled by [`Gateway::shutdown`] once the HTTP server has stopped
-    /// (every connection closed or the [`SHUTDOWN_TIMEOUT`] grace cut the
-    /// rest). Stream pumps still draining an upstream for usage then settle
-    /// at once, so their rows land inside [`ACCOUNTING_DRAIN_TIMEOUT`].
-    server_stopped: CancellationToken,
-    /// The quota prober's join handle, awaited in [`Gateway::shutdown`] after
-    /// cancellation so an in-flight probe round finishes before the pool closes.
-    prober_join: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// In-memory quota snapshots for Smart ordering — the prober writes,
-    /// relay reads; no PG round-trip on the request path.
-    smart_cache: relay::SmartCache,
-    /// The process's single Kiro token manager: dispatch, the admin surface and
-    /// the quota prober all share this instance, so a Kiro credential refresh
-    /// happens once and its rotated bundle is visible to every caller.
-    kiro_tokens: Arc<crate::upstream::KiroTokens>,
-    antigravity_tokens: Arc<crate::upstream::AntigravityTokens>,
-    /// Simulated Kiro prompt cache, read and written only by dispatch.
-    prompt_cache: relay::PromptCache,
-    /// The same arrangement for OpenCode account rows: one bearer cache shared
-    /// by dispatch, model probing and quota probing.
-    opencode_tokens: Arc<crate::upstream::OpencodeTokens>,
-    /// And for OpenAI Codex account rows: one bearer cache shared by dispatch
-    /// (the refresh client is stateless, so the manager owns its own).
-    openai_tokens: Arc<crate::upstream::OpenaiTokens>,
-    codex_version: crate::upstream::codex_version::CodexClientVersion,
-    /// The OpenAI issuer client (stateless): the token manager refreshes
-    /// through it and the device-login flow starts and polls through it.
-    openai_client: Arc<crate::openai::auth::Client>,
-    /// The process's in-flight OpenAI device logins, for the admin surface.
-    openai_logins: crate::openai::login::OpenaiLogins,
-    /// And for Cursor account rows: one bearer cache shared by dispatch and
-    /// model probing (login-bundle refresh or API-key exchange).
-    cursor_tokens: Arc<crate::upstream::CursorTokens>,
-    /// The WorkBuddy account bearer manager shared by dispatch and probes.
-    workbuddy_tokens: Arc<crate::upstream::WorkbuddyTokens>,
-    /// The WorkBuddy browser-login client.
-    workbuddy_client: Arc<crate::workbuddy::Client>,
-    /// In-flight WorkBuddy browser logins.
-    workbuddy_logins: crate::workbuddy::WorkbuddyLogins,
-    /// The Cursor usage reconciler (dashboard events), shared by every
-    /// settlement so an event is counted once process-wide.
-    cursor_usage: Arc<crate::upstream::CursorUsage>,
-    /// The OpenCode Console client (stateless: tokens are per-call arguments), so
-    /// one instance serves login, dispatch and probing.
-    opencode_client: Arc<crate::opencode::auth::Client>,
-    /// The process's in-flight OpenCode device logins: the admin surface starts,
-    /// polls and cancels them through the shared registry.
-    opencode_logins: crate::opencode::login::OpencodeLogins,
-    /// The Cursor browser-login client (stateless) and the process's in-flight
-    /// Cursor logins, for the admin surface.
-    cursor_client: Arc<crate::cursor::Client>,
-    cursor_logins: crate::cursor::CursorLogins,
-    /// Per-alias round-robin cursors for Rotate ordering — one atomic
-    /// increment per dispatch, no lock, no allocation.
-    rotate_cursors: relay::RotateCursors,
-    /// In-memory route/provider/key cache — seeded from PG at startup, refreshed
-    /// after admin writes; no PG round-trip on the request path.
-    route_cache: relay::RouteCache,
-    /// In-memory cooldown cache — seeded from PG at startup, write-through on
-    /// rest insert/clear; no PG round-trip on the request path.
-    rest_cache: relay::RestCache,
-    /// In-memory price cache — seeded from PG at startup, write-through on
-    /// catalog upsert; no PG round-trip on the request path.
-    price_cache: relay::PriceCache,
-    /// Shared GUI bootstrap read model.
-    admin_snapshot: admin_ops::AdminSnapshot,
-    /// `[gateway].payloads`: relay mirrors request/response bodies into the log.
-    payload_log: bool,
+    prober_join: std::sync::Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Core {
@@ -225,15 +134,12 @@ impl Core {
             crate::relay::ledger_writer::DEFAULT_FLUSH_INTERVAL,
             crate::relay::ledger_writer::DEFAULT_BATCH_SIZE,
         );
-        // One upstream transport for the whole process: chat dispatch, OIDC
+        // One upstream transport for this Gateway: chat dispatch, OIDC
         // token refreshes and the vendor-quota probe share its destination
         // policy and connection pool. The Kiro token manager owns a handle to
         // it, so the quota probe reaches Kiro through the same policy.
         let transport = transport::Transport::new(limits(config))?;
         let kiro_tokens = Arc::new(crate::upstream::KiroTokens::new(transport.clone()));
-        let antigravity_tokens = Arc::new(crate::upstream::AntigravityTokens::new(Arc::new(
-            crate::antigravity::auth::Client::new(Arc::new(transport.clone())),
-        )));
         // The OpenCode console client is stateless (tokens are per-call
         // arguments), so one instance serves login, dispatch and probing.
         let opencode_client = Arc::new(crate::opencode::auth::Client::new());
@@ -246,7 +152,7 @@ impl Core {
         )));
         let cursor_tokens = Arc::new(crate::upstream::CursorTokens::new(transport.clone()));
         let zcode_tokens = Arc::new(crate::upstream::ZcodeTokens::new(transport.clone()));
-        crate::upstream::ZcodeTokens::install(Arc::clone(&zcode_tokens));
+
         let cursor_usage = Arc::new(crate::upstream::CursorUsage::new(transport.clone()));
         let workbuddy_client = Arc::new(crate::workbuddy::Client::new(
             transport.clone(),
@@ -255,58 +161,84 @@ impl Core {
         let workbuddy_tokens = Arc::new(crate::upstream::WorkbuddyTokens::new(Arc::clone(
             &workbuddy_client,
         )));
-        Ok(Self {
-            pool,
+        let (dispatcher, receiver) = dispatcher::channel();
+        tokio::spawn(dispatcher::run(
+            receiver,
+            dispatcher.clone(),
+            activity.clone(),
+            rest_cache.clone(),
+        ));
+        let dispatch = relay::DispatchDeps {
+            pool: pool.clone(),
             transport,
-            kiro_tokens,
-            antigravity_tokens,
-            opencode_tokens,
-            openai_tokens,
-            codex_version: crate::upstream::codex_version::CodexClientVersion::new(),
-            openai_client,
-            openai_logins: crate::openai::login::OpenaiLogins::new(),
-            cursor_tokens,
-            cursor_usage,
-            workbuddy_tokens,
-            workbuddy_client,
-            workbuddy_logins: crate::workbuddy::WorkbuddyLogins::new(),
-            opencode_client,
-            opencode_logins: crate::opencode::login::OpencodeLogins::new(),
-            cursor_client: Arc::new(crate::cursor::Client::new()),
-            cursor_logins: crate::cursor::CursorLogins::new(),
+            dispatcher,
             queue_timeout,
             failover: relay::Failover::new(),
             exposure: Arc::new(crate::exposure::Exposure::new()),
             trace_ring: Arc::new(relay::trace::TraceRing::new()),
             body_log: crate::body_log::BodyLog::new(),
-            ledger,
-            writer_handle,
             activity,
-            prober_cancel: CancellationToken::new(),
-            server_stopped: CancellationToken::new(),
-            prober_join: std::sync::Mutex::new(None),
             smart_cache,
-            prompt_cache: relay::PromptCache::new(),
+            sticky: relay::StickyPins::default(),
             rotate_cursors: relay::RotateCursors::new(),
             route_cache,
             rest_cache,
             price_cache,
-            admin_snapshot: admin_ops::AdminSnapshot::new(),
-            payload_log: config.payloads,
+            kiro_tokens,
+            prompt_cache: relay::PromptCache::new(),
+            opencode_tokens,
+            opencode_refresh: dashmap::DashMap::new(),
+            openai_tokens,
+            codex_version: crate::upstream::codex_version::CodexClientVersion::new(),
+            cursor_tokens,
+            workbuddy_tokens,
+            zcode_tokens,
+            cursor_usage,
+            ledger,
+            server_stopped: CancellationToken::new(),
+        };
+        let admin = admin_ops::Admin::new(
+            pool.clone(),
+            (
+                dispatch.transport.clone(),
+                dispatch.transport.limits().allow_private_destinations,
+            ),
+            Arc::clone(&dispatch.failover),
+            dispatch.smart_cache.clone(),
+            dispatch.route_cache.clone(),
+            dispatch.rest_cache.clone(),
+            dispatch.activity.clone(),
+        )
+        .with_kiro_tokens(Arc::clone(&dispatch.kiro_tokens))
+        .with_opencode_tokens(Arc::clone(&dispatch.opencode_tokens))
+        .with_cursor_tokens(Arc::clone(&dispatch.cursor_tokens))
+        .with_openai_tokens(Arc::clone(&dispatch.openai_tokens))
+        .with_codex_version(dispatch.codex_version.clone())
+        .with_workbuddy_tokens(Arc::clone(&dispatch.workbuddy_tokens))
+        .with_zcode_tokens(Arc::clone(&dispatch.zcode_tokens))
+        .with_workbuddy_login(workbuddy_client, crate::workbuddy::WorkbuddyLogins::new())
+        .with_openai_login(openai_client, crate::openai::login::OpenaiLogins::new())
+        .with_opencode_login(
+            opencode_client,
+            crate::opencode::login::OpencodeLogins::new(),
+        )
+        .with_cursor_login(
+            Arc::new(crate::cursor::Client::new()),
+            crate::cursor::CursorLogins::new(),
+        )
+        .with_dispatcher(dispatch.dispatcher.clone());
+        Ok(Self {
+            state: Arc::new(api::AppState {
+                pool,
+                dispatch,
+                admin,
+                payload_log: config.payloads,
+            }),
+            writer_handle,
+            prober_cancel: CancellationToken::new(),
+            prober_join: std::sync::Mutex::new(None),
         })
     }
-}
-
-/// The shared bearer managers the quota prober reads credentials from: the
-/// same instances dispatch uses, so a probe's refresh is a chat's refresh.
-struct QuotaTokens {
-    kiro: Arc<crate::upstream::KiroTokens>,
-    antigravity: Arc<crate::upstream::AntigravityTokens>,
-    opencode: Arc<crate::upstream::OpencodeTokens>,
-    cursor: Arc<crate::upstream::CursorTokens>,
-    openai: Arc<crate::upstream::OpenaiTokens>,
-    workbuddy: Arc<crate::upstream::WorkbuddyTokens>,
-    codex_version: crate::upstream::codex_version::CodexClientVersion,
 }
 
 /// Background vendor-quota prober: every [`QUOTA_PROBE_INTERVAL`], run the
@@ -323,35 +255,9 @@ struct QuotaTokens {
 /// request-path lock: relay dispatch reads quota snapshots from SmartCache (the database is the persistent source).
 /// `cancel` ends the loop between ticks at shutdown, before the pool closes.
 ///
-/// A round that produced readings announces
-/// [`crate::activity::ActivitySink::quota_refreshed`] (the same signal the
-/// request-driven [`admin_ops::Admin::quotas`] sends), so connected GUIs
-/// re-read the freshly persisted snapshots instead of waiting for a manual
-/// refresh or a tab switch. Each round also prunes expired
-/// `gateway_key_rests` rows (PG + the in-memory rest cache), keeping rest
-/// maintenance off the request path.
-struct QuotaProber {
-    pool: sqlx::PgPool,
-    smart_cache: relay::SmartCache,
-    admin_snapshot: admin_ops::AdminSnapshot,
-    rest_cache: relay::RestCache,
-    tokens: QuotaTokens,
-    transport: transport::Transport,
-    activity: crate::activity::ActivitySink,
-    cancel: CancellationToken,
-}
-
-async fn quota_prober(prober: QuotaProber) {
-    let QuotaProber {
-        pool,
-        smart_cache,
-        admin_snapshot,
-        rest_cache,
-        tokens,
-        transport,
-        activity,
-        cancel,
-    } = prober;
+/// The same admin round handles manual and timer probes; the timer also
+/// prunes expired cooldown rows off the request path.
+async fn quota_prober(state: Arc<api::AppState>, cancel: CancellationToken) {
     let mut ticker = tokio::time::interval(QUOTA_PROBE_INTERVAL);
     // Delay, not the default Burst: if a round ever runs past the interval, skip
     // the missed tick(s) and wait a full interval rather than firing rounds
@@ -360,35 +266,14 @@ async fn quota_prober(prober: QuotaProber) {
     loop {
         tokio::select! {
           _ = ticker.tick() => {
-            let rows = admin_ops::probe_all_quotas(
-                &pool,
-                Some(&smart_cache),
-                &transport,
-                &admin_ops::QuotaProbeTokens {
-                    kiro: Some(Arc::clone(&tokens.kiro)),
-                    antigravity: Some(Arc::clone(&tokens.antigravity)),
-                    opencode: Some(Arc::clone(&tokens.opencode)),
-                    cursor: Some(Arc::clone(&tokens.cursor)),
-                    openai: Some(Arc::clone(&tokens.openai)),
-                    workbuddy: Some(Arc::clone(&tokens.workbuddy)),
-                    codex_version: Some(tokens.codex_version.clone()),
-                },
-            )
-            .await;
-            if !rows.is_empty() {
-                // The round persisted fresh snapshots, so the cached GUI
-                // bootstrap document must be assembled again.
-                admin_snapshot.invalidate();
-                activity.quota_refreshed();
-            }
+            state.admin.quotas().await;
             // Expired cooldown rows have no reader once `rest_until` passes;
             // prune them at the round's low cadence (never on the request path).
-            match rest_cache.prune_expired().await {
+            match state.dispatch.rest_cache.prune_expired().await {
                 Ok(0) => {}
                 Ok(deleted) => {
                     tracing::debug!(deleted, "gateway key rests: expired rows pruned");
-                    admin_snapshot.invalidate();
-                    activity.rests_changed();
+                    state.dispatch.activity.rests_changed();
                 }
                 Err(error) => {
                     tracing::warn!(error = %format!("{error:#}"), "gateway key rest prune failed");
@@ -499,91 +384,32 @@ impl Gateway {
             };
             // Price catalog keeper (models.dev): only the process that owns the port
             // syncs prices; tests build routers directly and never fetch.
-            crate::prices::start(core.pool.clone(), core.price_cache.clone());
+            crate::prices::start(
+                core.state.pool.clone(),
+                core.state.dispatch.price_cache.clone(),
+            );
             // Vendor-quota prober: keeps the snapshots the Smart route strategy ranks
             // by fresh (relay dispatch reads them from SmartCache per request).
-            let prober_handle = tokio::spawn(quota_prober(QuotaProber {
-                pool: core.pool.clone(),
-                smart_cache: core.smart_cache.clone(),
-                admin_snapshot: core.admin_snapshot.clone(),
-                rest_cache: core.rest_cache.clone(),
-                tokens: QuotaTokens {
-                    antigravity: Arc::clone(&core.antigravity_tokens),
-                    kiro: Arc::clone(&core.kiro_tokens),
-                    opencode: Arc::clone(&core.opencode_tokens),
-                    cursor: Arc::clone(&core.cursor_tokens),
-                    openai: Arc::clone(&core.openai_tokens),
-                    workbuddy: Arc::clone(&core.workbuddy_tokens),
-                    codex_version: core.codex_version.clone(),
-                },
-                transport: core.transport.clone(),
-                activity: core.activity.clone(),
-                cancel: core.prober_cancel.clone(),
-            }));
+            let prober_handle =
+                tokio::spawn(quota_prober(core.state.clone(), core.prober_cancel.clone()));
             *prober_join = Some(prober_handle);
         }
-        // Centralized dispatcher: owns all slot state and the pending queue,
-        // atomically assigning requests to candidates.
-        let (dispatcher_tx, dispatcher_rx) = dispatcher::channel();
-        let release_tx = dispatcher_tx.clone();
-        tokio::spawn(dispatcher::run(
-            dispatcher_rx,
-            release_tx,
-            core.activity.clone(),
-            core.rest_cache.clone(),
-        ));
+        let state = Arc::clone(&core.state);
         let admin_key = Arc::new(admin::AdminKey(config.gateway_key.clone()));
         let admin_remote = Arc::new(admin::AdminRemote(config.admin_remote));
         let auth_state = crate::account_auth::AuthState::new(
-            core.pool.clone(),
+            state.pool.clone(),
             config.portal,
             &config.gateway_key,
             config.allow_insecure_upstream,
         )
         .await?;
-        let state = Arc::new(api::AppState {
-            pool: core.pool.clone(),
-            transport: core.transport.clone(),
-            queue_timeout: core.queue_timeout,
-            failover: Arc::clone(&core.failover),
-            exposure: Arc::clone(&core.exposure),
-            dispatcher: dispatcher_tx.clone(),
-            trace_ring: Arc::clone(&core.trace_ring),
-            body_log: core.body_log.clone(),
-            activity: core.activity.clone(),
-            smart_cache: core.smart_cache.clone(),
-            sticky: relay::StickyPins::default(),
-            rotate_cursors: core.rotate_cursors.clone(),
-            route_cache: core.route_cache.clone(),
-            rest_cache: core.rest_cache.clone(),
-            price_cache: core.price_cache.clone(),
-            admin_snapshot: core.admin_snapshot.clone(),
-            kiro_tokens: core.kiro_tokens.clone(),
-            antigravity_tokens: Arc::clone(&core.antigravity_tokens),
-            prompt_cache: core.prompt_cache.clone(),
-            opencode_tokens: core.opencode_tokens.clone(),
-            openai_tokens: Arc::clone(&core.openai_tokens),
-            codex_version: core.codex_version.clone(),
-            openai_client: Arc::clone(&core.openai_client),
-            openai_logins: core.openai_logins.clone(),
-            cursor_tokens: Arc::clone(&core.cursor_tokens),
-            workbuddy_tokens: Arc::clone(&core.workbuddy_tokens),
-            workbuddy_client: Arc::clone(&core.workbuddy_client),
-            workbuddy_logins: core.workbuddy_logins.clone(),
-            cursor_usage: Arc::clone(&core.cursor_usage),
-            opencode_client: Arc::clone(&core.opencode_client),
-            opencode_logins: core.opencode_logins.clone(),
-            cursor_client: Arc::clone(&core.cursor_client),
-            cursor_logins: core.cursor_logins.clone(),
-            ledger: core.ledger.clone(),
-            server_stopped: core.server_stopped.clone(),
-            payload_log: core.payload_log,
-        });
+
         // Assemble the GUI bootstrap document once, after the dispatcher and
         // every registry exist, so the first activity connect and every manual
         // refresh share one read model instead of repeating the PostgreSQL
         // fan-out. A failed build is not fatal: readers retry one rebuild.
-        if let Err(error) = admin::admin_from_state(&state).initialize_snapshot().await {
+        if let Err(error) = state.admin.initialize_snapshot().await {
             tracing::warn!(error = %format!("{error:#}"), "bootstrap snapshot: startup build failed; the first reader rebuilds");
         }
 
@@ -619,7 +445,7 @@ impl Gateway {
         // The grace is over and the server cut whatever was still open: a
         // billed pump draining its upstream for usage must settle now, with
         // the usage it has, or it would outlive the settlement drain below.
-        self.core.server_stopped.cancel();
+        self.core.state.dispatch.server_stopped.cancel();
         // Stop the quota prober and wait for any in-flight round to finish
         // before the pool closes — no probe round ever races pool teardown.
         self.core.prober_cancel.cancel();
@@ -638,18 +464,19 @@ impl Gateway {
         // Streams the server already let go may still be settling: wait for
         // their accounting tasks so their rows and charges are queued.
         self.core
+            .state
+            .dispatch
             .ledger
             .drain_settlements(ACCOUNTING_DRAIN_TIMEOUT)
             .await;
         // In-flight requests have settled (their rows are queued); flush before
         // the pool closes — the final batch still needs a live connection.
         self.core.writer_handle.flush_and_shutdown().await;
-        self.core.pool.close().await;
+        self.core.state.pool.close().await;
         Ok(())
     }
 }
 
-/// Deterministic Keychain availability probe, run right after reconciliation.
 /// Production default limits; with `allow_insecure_upstream`, plaintext loopback and arbitrary ports are permitted (local mock upstream).
 fn limits(cfg: &config::Config) -> transport::Limits {
     let mut limits = transport::Limits::default();

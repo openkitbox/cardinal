@@ -64,6 +64,7 @@ const START_KEYS: &[&str] = &["startTime", "beginTime", "cycleStartTime", "perio
 /// cache of a PAT or of the ZCode JWT.
 pub async fn fetch_zcode_quota(
     pool: &PgPool,
+    tokens: &ZcodeTokens,
     base_url: &str,
     key: &ProviderKeyRow,
     dns: Dns,
@@ -81,15 +82,7 @@ pub async fn fetch_zcode_quota(
         tracing::warn!(key_id = key.id, "ZCode quota probe: no account credential");
         return None;
     };
-    // The manager is installed at composition time and shared with relay, so
-    // no second instance (or second cache) is created for a decorative probe.
-    let Some(tokens) = ZcodeTokens::global() else {
-        tracing::warn!(
-            key_id = key.id,
-            "ZCode quota probe: token manager not wired"
-        );
-        return None;
-    };
+
     let plan = bundle.plan;
     let credential = KeyCredential::ZcodeOauth(bundle);
     let bearer = match tokens.resolve(pool, key.id, &credential, dns, proxy).await {

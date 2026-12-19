@@ -98,8 +98,6 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::account_auth::AuthState;
-use crate::admin_ops::AntigravityImportError;
-use crate::admin_ops::AntigravityImportRequest;
 use crate::admin_ops::CursorLoginError;
 use crate::admin_ops::KiroImportOptions;
 use crate::admin_ops::OpenaiLoginError;
@@ -286,58 +284,8 @@ async fn reload_portal(depot: &Depot, response: &mut Response) -> bool {
     }
 }
 
-/// Assemble the facade from the shared AppState: the registries are the live
-/// relay's own, so occupancy reads live values and clearing a rest forgives
-/// the live streak. The facade is cheap to construct (a pool clone plus Arc
-/// bumps), so handlers build it per request.
-fn admin(depot: &Depot) -> crate::admin_ops::Admin {
-    // TODO: same as state_pool; change the hot-path expect to returning 500 later.
-    let state = depot
-        .get_typed::<Arc<crate::api::AppState>>()
-        .expect("app state injected");
-    admin_from_state(state)
-}
-
-/// Build the facade over an already shared state (used by gateway startup to
-/// prime the bootstrap snapshot without a synthetic depot).
-pub(crate) fn admin_from_state(state: &crate::api::AppState) -> crate::admin_ops::Admin {
-    crate::admin_ops::Admin::new(
-        state.pool.clone(),
-        (
-            state.transport.clone(),
-            state.transport.limits().allow_private_destinations,
-        ),
-        Arc::clone(&state.failover),
-        state.smart_cache.clone(),
-        state.route_cache.clone(),
-        state.rest_cache.clone(),
-        state.activity.clone(),
-    )
-    .with_snapshot(state.admin_snapshot.clone())
-    .with_kiro_tokens(Arc::clone(&state.kiro_tokens))
-    .with_antigravity_tokens(Arc::clone(&state.antigravity_tokens))
-    .with_opencode_tokens(Arc::clone(&state.opencode_tokens))
-    .with_cursor_tokens(Arc::clone(&state.cursor_tokens))
-    .with_openai_tokens(Arc::clone(&state.openai_tokens))
-    .with_codex_version(state.codex_version.clone())
-    .with_workbuddy_tokens(Arc::clone(&state.workbuddy_tokens))
-    .with_workbuddy_login(
-        Arc::clone(&state.workbuddy_client),
-        state.workbuddy_logins.clone(),
-    )
-    .with_openai_login(
-        Arc::clone(&state.openai_client),
-        state.openai_logins.clone(),
-    )
-    .with_opencode_login(
-        Arc::clone(&state.opencode_client),
-        state.opencode_logins.clone(),
-    )
-    .with_cursor_login(
-        Arc::clone(&state.cursor_client),
-        state.cursor_logins.clone(),
-    )
-    .with_dispatcher(state.dispatcher.clone())
+fn admin(depot: &Depot) -> &crate::admin_ops::Admin {
+    &state(depot).admin
 }
 
 /// Save-time endpoint validation: same source as the send-time policy (`Transport`'s limits);
@@ -349,7 +297,7 @@ fn validate_base_url(depot: &Depot, name: &str, base_url: &str, response: &mut R
     let state = depot
         .get_typed::<Arc<crate::api::AppState>>()
         .expect("app state injected");
-    let allow_private = state.transport.limits().allow_private_destinations;
+    let allow_private = state.dispatch.transport.limits().allow_private_destinations;
     let result = crate::upstream::transport::validate_saved_endpoint(base_url, allow_private)
         .and_then(|()| crate::capabilities::validate_base_url(name, base_url));
     match result {
@@ -440,7 +388,7 @@ async fn create_provider(request: &mut Request, depot: &mut Depot, response: &mu
     match store::insert_provider(pool, &body.spec.input()).await {
         Ok(id) => {
             let _ = admin(depot).refresh_route_cache().await;
-            state(depot).admin_snapshot.invalidate();
+            admin(depot).invalidate_snapshot();
             response.status_code(StatusCode::CREATED);
             json_response(response, &json!({"id": id}));
         }
@@ -468,7 +416,7 @@ async fn find_or_create_kiro_provider(
             if let Err(error) = admin(depot).refresh_route_cache().await {
                 tracing::warn!(%error, "route cache refresh after Kiro provider find-or-create failed");
             }
-            state(depot).admin_snapshot.invalidate();
+            admin(depot).invalidate_snapshot();
             response.status_code(if created {
                 StatusCode::CREATED
             } else {
@@ -514,7 +462,7 @@ async fn update_provider(request: &mut Request, depot: &mut Depot, response: &mu
     match store::update_provider(pool, id, &body.spec.input()).await {
         Ok(true) => {
             let _ = admin(depot).refresh_route_cache().await;
-            state(depot).admin_snapshot.invalidate();
+            admin(depot).invalidate_snapshot();
             json_response(response, &json!({"ok": true}))
         }
         Ok(false) => not_found(response, "provider"),
@@ -532,9 +480,12 @@ async fn delete_provider(request: &mut Request, depot: &mut Depot, response: &mu
     };
     match store::delete_provider(pool, id).await {
         Ok(store::ProviderDeleteOutcome::Deleted { kiro_key_ids }) => {
-            state(depot).kiro_tokens.remove_provider(&kiro_key_ids);
+            state(depot)
+                .dispatch
+                .kiro_tokens
+                .remove_provider(&kiro_key_ids);
             let _ = admin(depot).refresh_route_cache().await;
-            state(depot).admin_snapshot.invalidate();
+            admin(depot).invalidate_snapshot();
             json_response(response, &json!({"ok": true}))
         }
         Ok(store::ProviderDeleteOutcome::Missing) => not_found(response, "provider"),
@@ -557,7 +508,7 @@ async fn delete_provider_if_empty(
     match store::delete_provider_if_empty(pool, id).await {
         Ok(store::EmptyProviderDeleteOutcome::Deleted) => {
             let _ = admin(depot).refresh_route_cache().await;
-            state(depot).admin_snapshot.invalidate();
+            admin(depot).invalidate_snapshot();
             json_response(response, &json!({"ok": true}))
         }
         Ok(store::EmptyProviderDeleteOutcome::HasKeys) => {
@@ -649,7 +600,7 @@ async fn put_route(request: &mut Request, depot: &mut Depot, response: &mut Resp
     match store::put_route(pool, spec).await {
         Ok(()) => {
             let _ = admin(depot).refresh_route_cache().await;
-            state(depot).admin_snapshot.invalidate();
+            admin(depot).invalidate_snapshot();
             json_response(response, &json!({"ok": true}))
         }
         Err(error) => bad_request(response, error),
@@ -1003,7 +954,7 @@ async fn create_gateway_key(request: &mut Request, depot: &mut Depot, response: 
     };
     match store::create_gateway_key(pool, user_id, label, terms, created_by).await {
         Ok(key) => {
-            state(depot).admin_snapshot.invalidate();
+            admin(depot).invalidate_snapshot();
             json_response(response, &json!({ "key": key }))
         }
         Err(error) if store::is_label_taken(&error) => {
@@ -1060,7 +1011,7 @@ async fn patch_gateway_key(request: &mut Request, depot: &mut Depot, response: &
     };
     match store::update_gateway_key(pool, id, None, patch).await {
         Ok(true) => {
-            state(depot).admin_snapshot.invalidate();
+            admin(depot).invalidate_snapshot();
             json_response(response, &json!({ "ok": true }))
         }
         Ok(false) => {
@@ -1096,7 +1047,7 @@ async fn request_bodies(request: &mut Request, depot: &mut Depot, response: &mut
     // time anchors the scan (±1h covers a capture straddling a boundary).
     let bodies = match store::request_row_anchor(&state.pool, id).await {
         Ok(Some((created_at, Some(request_id)))) => {
-            state.body_log.get_near(&request_id, created_at)
+            state.dispatch.body_log.get_near(&request_id, created_at)
         }
         _ => None,
     };
@@ -1362,7 +1313,7 @@ async fn activity_stream(depot: &mut Depot, response: &mut Response) {
     };
     // Dropping the JoinHandle detaches the drain; it self-terminates when the
     // SSE response drops the receiver (the drain watches the closed state).
-    let (receiver, _drain) = crate::activity::listen(&state(depot).activity, initial);
+    let (receiver, _drain) = crate::activity::listen(&state(depot).dispatch.activity, initial);
     salvo::sse::stream(response, activity_sse_stream(receiver));
 }
 
@@ -1386,6 +1337,7 @@ fn trace_ring(depot: &Depot) -> Arc<crate::relay::trace::TraceRing> {
         &depot
             .get_typed::<Arc<crate::api::AppState>>()
             .expect("app state injected")
+            .dispatch
             .trace_ring,
     )
 }
@@ -1583,7 +1535,7 @@ async fn create_user(request: &mut Request, depot: &mut Depot, response: &mut Re
     };
     match store::create_user(pool, user).await {
         Ok(id) => {
-            state(depot).admin_snapshot.invalidate();
+            admin(depot).invalidate_snapshot();
             respond_user(pool, id, response).await
         }
         Err(error) if store::is_conflict(&error) => {
@@ -1637,7 +1589,7 @@ async fn patch_user(request: &mut Request, depot: &mut Depot, response: &mut Res
     };
     match store::patch_user(pool, id, patch).await {
         Ok(true) => {
-            state(depot).admin_snapshot.invalidate();
+            admin(depot).invalidate_snapshot();
             respond_user(pool, id, response).await
         }
         Ok(false) => json_error(response, StatusCode::NOT_FOUND, "user not found"),
@@ -1678,7 +1630,7 @@ async fn create_user_group(request: &mut Request, depot: &mut Depot, response: &
     }
     match store::create_group(pool, name, rate_bp, body.route_aliases.as_deref()).await {
         Ok(id) => {
-            state(depot).admin_snapshot.invalidate();
+            admin(depot).invalidate_snapshot();
             respond_group(pool, id, response).await
         }
         Err(error) if store::is_conflict(&error) => {
@@ -1716,7 +1668,7 @@ async fn patch_user_group(request: &mut Request, depot: &mut Depot, response: &m
     };
     match store::patch_group(pool, id, patch).await {
         Ok(true) => {
-            state(depot).admin_snapshot.invalidate();
+            admin(depot).invalidate_snapshot();
             respond_group(pool, id, response).await
         }
         Ok(false) => json_error(response, StatusCode::NOT_FOUND, "group not found"),
@@ -1760,7 +1712,7 @@ async fn credit_user(
         .unwrap_or("admin");
     match store::credit(pool, id, kind, amount, note, operator).await {
         Ok(Some(entry)) => {
-            state(depot).admin_snapshot.invalidate();
+            admin(depot).invalidate_snapshot();
             let balance = entry.balance_after_microus;
             json_response(
                 response,
@@ -2286,7 +2238,6 @@ pub(crate) fn router(
         )
         .push(Router::with_path("providers/{id}/kiro-key").post(upsert_kiro_key))
         .push(Router::with_path("providers/{id}/kiro-import").post(import_kiro_key))
-        .push(Router::with_path("providers/{id}/antigravity-import").post(import_antigravity))
         .push(Router::with_path("providers/{id}/opencode-login").post(start_opencode_login))
         .push(
             Router::with_path("opencode-logins/{session}")
@@ -2673,7 +2624,6 @@ async fn create_key(request: &mut Request, depot: &mut Depot, response: &mut Res
         | KeyCredential::CursorOauth(_)
         | KeyCredential::OpenaiOauth(_)
         | KeyCredential::WorkbuddyOauth(_)
-        | KeyCredential::AntigravityOauth(_)
         | KeyCredential::ZcodeOauth(_) => None,
     };
     // The OpenCode bundle is adopted as imported: it came from this very
@@ -2686,7 +2636,6 @@ async fn create_key(request: &mut Request, depot: &mut Depot, response: &mut Res
         | KeyCredential::CursorOauth(_)
         | KeyCredential::OpenaiOauth(_)
         | KeyCredential::WorkbuddyOauth(_)
-        | KeyCredential::AntigravityOauth(_)
         | KeyCredential::ZcodeOauth(_) => None,
     };
     // The OpenAI bundle is adopted as imported, for the same reason.
@@ -2697,7 +2646,6 @@ async fn create_key(request: &mut Request, depot: &mut Depot, response: &mut Res
         | KeyCredential::OpencodeOauth(_)
         | KeyCredential::CursorOauth(_)
         | KeyCredential::WorkbuddyOauth(_)
-        | KeyCredential::AntigravityOauth(_)
         | KeyCredential::ZcodeOauth(_) => None,
     };
     match crate::admin_ops::create_key_with_extras(
@@ -2719,15 +2667,16 @@ async fn create_key(request: &mut Request, depot: &mut Depot, response: &mut Res
                 // Verify the committed row and reconcile it with any newer
                 // in-memory refresh under the token manager's key lock.
                 state(depot)
+                    .dispatch
                     .kiro_tokens
                     .adopt_persisted(pool, provider_id, id, oauth)
                     .await;
             }
             if let Some(oauth) = created_opencode {
-                state(depot).opencode_tokens.adopt(id, oauth);
+                state(depot).dispatch.opencode_tokens.adopt(id, oauth);
             }
             if let Some(oauth) = created_openai {
-                state(depot).openai_tokens.adopt(id, oauth);
+                state(depot).dispatch.openai_tokens.adopt(id, oauth);
             }
             let _ = admin(depot).refresh_route_cache().await;
             response.status_code(StatusCode::CREATED);
@@ -2741,97 +2690,6 @@ async fn create_key(request: &mut Request, depot: &mut Depot, response: &mut Res
 /// allow-listed and happens before the existing probe/upsert path, so raw
 /// provider metadata is never persisted and a failed probe leaves the row
 /// unchanged.
-#[derive(serde::Deserialize)]
-struct AntigravityImportBody {
-    #[serde(default)]
-    label: String,
-    refresh_token: String,
-    #[serde(default)]
-    client_kind: Option<crate::antigravity::ClientKind>,
-    #[serde(default)]
-    key_id: Option<i64>,
-    #[serde(default)]
-    group_ids: Vec<i64>,
-    #[serde(default)]
-    max_concurrency: Option<i32>,
-    #[serde(default)]
-    proxy_url: Option<String>,
-}
-
-#[handler]
-async fn import_antigravity(request: &mut Request, depot: &mut Depot, response: &mut Response) {
-    let Some(provider_id) = request.param::<i64>("id") else {
-        json_error(response, StatusCode::BAD_REQUEST, "invalid provider id");
-        return;
-    };
-    let Ok(body) = request.parse_json::<AntigravityImportBody>().await else {
-        json_error(
-            response,
-            StatusCode::BAD_REQUEST,
-            "invalid Antigravity import body",
-        );
-        return;
-    };
-    let result = admin(depot)
-        .import_antigravity(
-            provider_id,
-            AntigravityImportRequest {
-                label: body.label,
-                refresh_token: body.refresh_token,
-                client_kind: body.client_kind,
-                key_id: body.key_id,
-                group_ids: body.group_ids,
-                max_concurrency: body.max_concurrency,
-                proxy_url: body.proxy_url,
-            },
-        )
-        .await;
-    match result {
-        Ok(result) => json_response(response, &result),
-        Err(error) => {
-            let (status, message) = match error {
-                AntigravityImportError::ProviderNotFound => {
-                    (StatusCode::NOT_FOUND, "provider not found")
-                }
-                AntigravityImportError::KeyNotFound => {
-                    (StatusCode::NOT_FOUND, "Antigravity account key not found")
-                }
-                AntigravityImportError::NotAntigravityProvider => {
-                    (StatusCode::BAD_REQUEST, "provider is not Antigravity")
-                }
-                AntigravityImportError::InvalidRefreshToken => {
-                    (StatusCode::BAD_REQUEST, "invalid Antigravity refresh token")
-                }
-                AntigravityImportError::InvalidLabel => {
-                    (StatusCode::BAD_REQUEST, "label is required")
-                }
-                AntigravityImportError::InvalidConcurrency => {
-                    (StatusCode::BAD_REQUEST, "max_concurrency must be positive")
-                }
-                AntigravityImportError::InvalidProxy => {
-                    (StatusCode::BAD_REQUEST, "invalid proxy URL")
-                }
-                AntigravityImportError::UnknownGroup => (StatusCode::BAD_REQUEST, "unknown group"),
-                AntigravityImportError::LabelConflict(_) => {
-                    (StatusCode::CONFLICT, "label already exists")
-                }
-                AntigravityImportError::ConcurrentUpdate => {
-                    (StatusCode::CONFLICT, "account changed concurrently; retry")
-                }
-                AntigravityImportError::AuthenticationFailed
-                | AntigravityImportError::InitializationFailed => {
-                    (StatusCode::BAD_GATEWAY, "Antigravity import failed")
-                }
-                AntigravityImportError::Internal(_) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Antigravity import failed",
-                ),
-            };
-            json_error(response, status, message);
-        }
-    }
-}
-
 #[handler]
 async fn import_kiro_key(request: &mut Request, depot: &mut Depot, response: &mut Response) {
     let Some(provider_id) = request.param::<i64>("id") else {
@@ -3525,6 +3383,7 @@ async fn patch_key(request: &mut Request, depot: &mut Depot, response: &mut Resp
                 // Verify the committed row and reconcile it with any newer
                 // in-memory refresh under the token manager's key lock.
                 state(depot)
+                    .dispatch
                     .kiro_tokens
                     .adopt_persisted(pool, provider_id, key_id, oauth)
                     .await;
@@ -3533,20 +3392,20 @@ async fn patch_key(request: &mut Request, depot: &mut Depot, response: &mut Resp
             // today), so the OpenCode cache drops its copy rather than risk
             // serving a bearer the row no longer authorizes. One cache miss
             // afterwards costs a single row read, never a refresh.
-            state(depot).opencode_tokens.forget(key_id);
+            state(depot).dispatch.opencode_tokens.forget(key_id);
             // Same for a Cursor row: its cached bearer came from the credential
             // the patch may just have replaced (a static key's exchanged
             // token included).
-            state(depot).cursor_tokens.forget(key_id);
+            state(depot).dispatch.cursor_tokens.forget(key_id);
             // And an OpenAI row's cached bundle: the next resolve rereads the
             // row instead of serving tokens the patch may have replaced.
-            state(depot).openai_tokens.forget(key_id);
+            state(depot).dispatch.openai_tokens.forget(key_id);
             // WorkBuddy OAuth bundles are likewise invalid after a credential
             // replacement; non-WorkBuddy rows make this a harmless no-op.
-            state(depot).workbuddy_tokens.forget(key_id);
+            state(depot).dispatch.workbuddy_tokens.forget(key_id);
             // ZCode PATs are minted from the persisted bundle: a patch may
             // have replaced it, so no old bearer may survive the write.
-            crate::upstream::zcode_tokens::forget(key_id);
+            state(depot).dispatch.zcode_tokens.forget(key_id);
             let _ = admin(depot).refresh_route_cache().await;
             json_response(response, &json!({"ok": true}))
         }
@@ -3587,7 +3446,7 @@ async fn create_key_group(request: &mut Request, depot: &mut Depot, response: &m
     };
     match store::create_key_group(state_pool(depot), &body.name).await {
         Ok(id) => {
-            state(depot).admin_snapshot.invalidate();
+            admin(depot).invalidate_snapshot();
             json_response(response, &json!({"id": id}))
         }
         Err(error) => key_group_error(response, error),
@@ -3609,7 +3468,7 @@ async fn rename_key_group(request: &mut Request, depot: &mut Depot, response: &m
     };
     match store::rename_key_group(state_pool(depot), id, &body.name).await {
         Ok(true) => {
-            state(depot).admin_snapshot.invalidate();
+            admin(depot).invalidate_snapshot();
             json_response(response, &json!({"ok": true}))
         }
         Ok(false) => not_found(response, "key group"),
@@ -3628,7 +3487,7 @@ async fn delete_key_group(request: &mut Request, depot: &mut Depot, response: &m
     };
     match store::delete_key_group(state_pool(depot), id).await {
         Ok(true) => {
-            state(depot).admin_snapshot.invalidate();
+            admin(depot).invalidate_snapshot();
             json_response(response, &json!({"ok": true}))
         }
         Ok(false) => not_found(response, "key group"),
@@ -3669,34 +3528,31 @@ async fn delete_key(request: &mut Request, depot: &mut Depot, response: &mut Res
     match crate::admin_ops::delete_key(pool, provider_id, key_id).await {
         Ok(Some(auth_kind)) => {
             if auth_kind == AuthKind::KiroOidc.as_str() {
-                state(depot).kiro_tokens.remove(key_id);
+                state(depot).dispatch.kiro_tokens.remove(key_id);
             }
             if auth_kind == AuthKind::OpencodeOauth.as_str() {
                 // Drop the cached bundle: nothing else holds an OpenCode bearer,
                 // and a deleted row must never authenticate again.
-                state(depot).opencode_tokens.forget(key_id);
+                state(depot).dispatch.opencode_tokens.forget(key_id);
             }
             // A Cursor bearer may be cached for a `cursor_oauth` row or for a
             // `static` key on a Cursor provider; the cache is keyed by row, so
             // forgetting an id that was never cached is a no-op.
-            state(depot).cursor_tokens.forget(key_id);
+            state(depot).dispatch.cursor_tokens.forget(key_id);
             if auth_kind == AuthKind::OpenaiOauth.as_str() {
                 // A deleted account must never authenticate again, and a
                 // cached bundle would keep serving it.
-                state(depot).openai_tokens.forget(key_id);
+                state(depot).dispatch.openai_tokens.forget(key_id);
             }
             if auth_kind == AuthKind::WorkbuddyOauth.as_str() {
                 // A deleted WorkBuddy account must not leave its OAuth bundle or
                 // remembered refusal in the process-local cache.
-                state(depot).workbuddy_tokens.forget(key_id);
-            }
-            if auth_kind == AuthKind::AntigravityOauth.as_str() {
-                state(depot).antigravity_tokens.forget(key_id);
+                state(depot).dispatch.workbuddy_tokens.forget(key_id);
             }
             if auth_kind == AuthKind::ZcodeOauth.as_str() {
                 // A deleted account must not authenticate from the in-memory
                 // ZCode token cache after its row is gone.
-                crate::upstream::zcode_tokens::forget(key_id);
+                state(depot).dispatch.zcode_tokens.forget(key_id);
             }
             let _ = admin(depot).refresh_route_cache().await;
             json_response(response, &json!({"ok": true}))

@@ -54,6 +54,6 @@ pub use trace::{CandidateTrace, DispatchTrace, SkipReason, TraceRing};
 // so downstream callers (and tests) don't need their own `llm` dependency.
 pub use crate::protocol::ProtocolId;
 
-pub use dispatch::{DispatchDeps, DispatchOutcome, Observability, RelayRequest, dispatch};
+pub use dispatch::{DispatchDeps, DispatchOutcome, RelayRequest, dispatch};
 pub use policy::extract_effort;
 pub use run::dispatch_at;

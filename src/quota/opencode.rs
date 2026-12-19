@@ -1,4 +1,8 @@
-use std::time::Instant;
+use dashmap::DashMap;
+use sqlx::PgPool;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 
 use jiff::Timestamp;
 
@@ -13,6 +17,167 @@ use super::QuotaWindow;
 use super::endpoint::MAX_BODY;
 use super::endpoint::PROBE_TIMEOUT;
 use super::endpoint::sort_windows;
+
+/// Leave room in the GUI's 30-second request budget for the OpenCode Go
+/// status read (and its usage fallback), up to 8 seconds each, plus response
+/// handling. Only the optional OpenCode probe is capped.
+const OPENCODE_PROBE_BUDGET: Duration = Duration::from_secs(18);
+/// How long a relay-triggered OpenCode status refresh of one key is reused for
+/// simultaneous 429s: at most one probe per key per window, never a probe
+/// storm from a same-wave burst of refusals.
+const RELAY_STATUS_REFRESH_COALESCE: Duration = Duration::from_secs(2);
+
+/// Attach a subscription validity end carried by a status read to a fallback
+/// usage quota. A missing fallback reading stays `None` (no fabricated quota).
+fn attach_active_until(
+    reading: Option<KeyQuota>,
+    active_until: Option<jiff::Timestamp>,
+) -> Option<KeyQuota> {
+    reading.map(|mut quota| {
+        quota.active_until = active_until;
+        quota
+    })
+}
+
+/// One relay-triggered OpenCode status read: the persisted/cached reading plus
+/// the exact status verdict used by the cooldown decision.
+#[derive(Clone)]
+pub(crate) struct OpencodeGoRefresh {
+    pub quota: Option<KeyQuota>,
+    pub status: OpencodeStatusKind,
+    /// The subscription's validity end from the exact status read, when it
+    /// carried one. Kept separately from `quota` so a status without meter
+    /// windows still lets the failure path see an ended subscription.
+    pub active_until: Option<jiff::Timestamp>,
+}
+
+/// The inputs of one OpenCode account probe. Grouped so the full admin
+/// fan-out and the relay's 429 refresh share one body, one token manager and
+/// one probe budget without drifting apart.
+pub(crate) struct OpencodeProbeInput<'a> {
+    pub pool: &'a PgPool,
+    pub transport: &'a crate::upstream::transport::Transport,
+    pub tokens: &'a crate::upstream::OpencodeTokens,
+    pub key_id: i64,
+    pub provider_name: &'a str,
+    pub base_url: &'a str,
+    pub dns: crate::upstream::Dns,
+    pub proxy: Option<&'a crate::upstream::ProxySpec>,
+}
+
+/// Probe one OpenCode account with the shared token manager and admin probe
+/// budget: exact Go console status when the provider is OpenCode Go, falling
+/// back to the usage endpoint when status is unavailable or has no usable
+/// meter window. Never reads a static api_key.
+pub(crate) async fn probe_opencode(input: &OpencodeProbeInput<'_>) -> OpencodeGoRefresh {
+    let deadline = Instant::now() + OPENCODE_PROBE_BUDGET;
+    match input
+        .tokens
+        .resolve(input.pool, input.key_id, input.proxy)
+        .await
+    {
+        Ok(bundle) => {
+            // OpenCode Go's console status is the exact primary reading
+            // (meters plus subscription validity). A status request/parse
+            // failure or a status with no usable meter windows both fall back
+            // once to the usage endpoint, carrying a valid active_until from
+            // the status when it reported one without windows. The 18-second
+            // relay probe budget leaves room for that intentional fallback.
+            let status = if super::is_opencode_go(input.provider_name, input.base_url) {
+                fetch_opencode_go_status(&bundle, input.dns, input.transport, input.proxy, deadline)
+                    .await
+            } else {
+                None
+            };
+            let status_kind = match &status {
+                None => OpencodeStatusKind::Unavailable,
+                Some(status) if status.quota.is_some() => OpencodeStatusKind::Meters,
+                Some(_) => OpencodeStatusKind::NoWindows,
+            };
+            let active_until = status.as_ref().and_then(|status| status.active_until);
+            let quota = match status.and_then(|status| status.quota) {
+                Some(reading) => Some(reading),
+                None => {
+                    let reading = super::fetch_quota(
+                        input.provider_name,
+                        input.base_url,
+                        &bundle.access_token,
+                        bundle.org_id.as_deref(),
+                        input.dns,
+                        input.transport,
+                        input.proxy,
+                    )
+                    .await;
+                    attach_active_until(reading, active_until)
+                }
+            };
+            OpencodeGoRefresh {
+                quota,
+                status: status_kind,
+                active_until,
+            }
+        }
+        Err(error) => {
+            // Quota is decorative: a credential-plane failure only costs this
+            // round's reading.
+            tracing::warn!(key_id = input.key_id, error = %error, "quota probe: OpenCode bearer unavailable");
+            OpencodeGoRefresh {
+                quota: None,
+                status: OpencodeStatusKind::Unavailable,
+                active_until: None,
+            }
+        }
+    }
+}
+
+pub(crate) type RefreshSlot = Arc<Mutex<Option<(Instant, OpencodeGoRefresh)>>>;
+
+/// One gate per key: simultaneous relay 429s for the same account coalesce
+/// behind it (one probe, then a short reuse window). Unrelated keys use
+/// unrelated slots; the lock is never held across another key's work.
+fn relay_status_gate(gates: &DashMap<i64, RefreshSlot>, key_id: i64) -> RefreshSlot {
+    gates
+        .entry(key_id)
+        .or_insert_with(|| Arc::new(Mutex::new(None)))
+        .clone()
+}
+
+/// Refresh one OpenCode account's exact console status on a relay 429, along
+/// the same probe/persist/SmartCache path as the admin single-key refresh.
+/// Simultaneous 429s for one key share a single probe; the failure path may
+/// await this key's slot, never an unrelated key's.
+pub(crate) async fn refresh_opencode_go_status(
+    input: OpencodeProbeInput<'_>,
+    smart_cache: &crate::relay::SmartCache,
+    activity: &crate::activity::ActivitySink,
+    gates: &DashMap<i64, RefreshSlot>,
+) -> OpencodeGoRefresh {
+    let slot = relay_status_gate(gates, input.key_id);
+    let mut slot_guard = slot.lock().await;
+    if let Some((at, cached)) = slot_guard.as_ref()
+        && at.elapsed() < RELAY_STATUS_REFRESH_COALESCE
+    {
+        return cached.clone();
+    }
+    // The per-key slot stays held across this key's probe and its own
+    // snapshot writes: waiters then observe the persisted/cached reading
+    // before deciding, and no other key or request send is gated by it.
+    let started_at = jiff::Timestamp::now();
+    let probe = probe_opencode(&input).await;
+    let probed_at = jiff::Timestamp::now();
+    super::publish_quota_reading(
+        input.pool,
+        smart_cache,
+        activity,
+        input.key_id,
+        started_at,
+        probed_at,
+        probe.quota.as_ref(),
+    )
+    .await;
+    *slot_guard = Some((Instant::now(), probe.clone()));
+    probe
+}
 
 /// What the exact OpenCode Go console status said when the relay refreshed a
 /// key on a 429. `Meters` carries the exact status windows in `quota`;

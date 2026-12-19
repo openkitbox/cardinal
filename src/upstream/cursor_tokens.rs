@@ -465,7 +465,6 @@ impl CursorTokens {
             | KeyCredential::OpencodeOauth(_)
             | KeyCredential::OpenaiOauth(_)
             | KeyCredential::WorkbuddyOauth(_)
-            | KeyCredential::AntigravityOauth(_)
             | KeyCredential::ZcodeOauth(_) => Err(CursorTokenError::Missing),
         };
         match outcome {

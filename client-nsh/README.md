@@ -43,7 +43,7 @@ nsh test client-nsh
 | 页签 | 数据来源 | 交互 |
 |---|---|---|
 | 概览 | 共享 bootstrap、`/api/usage/window`、`/api/usage/trend` | KPI、按 route/model/provider/client/user 切分的趋势、共享 SSE 活动流 |
-| 账号 | bootstrap + providers/keys/quotas/key-groups + 登录端点 | 供应商与账号增删改、启停/归档、白名单、代理、分组、排序、额度探测、Kiro/Antigravity 导入、OpenCode/Cursor/OpenAI/WorkBuddy/ZCode 设备登录 |
+| 账号 | bootstrap + providers/keys/quotas/key-groups + 登录端点 | 供应商与账号增删改、启停/归档、白名单、代理、分组、排序、额度探测、Kiro 导入、OpenCode/Cursor/OpenAI/WorkBuddy/ZCode 设备登录 |
 | 路由 | bootstrap + `/api/routes/{alias}` | 路由增删改、策略/权重/并发/时段规则/档位/effort 编辑器 |
 | 请求 | `/api/requests`、`/api/requests/{id}/bodies`、`/api/traces/{id}` | 状态/时间窗/key/user 过滤、客户端搜索、body 与路由追踪 |
 | 用户 | `/api/users`、`/api/user-groups`、`/api/users/{id}/entries` | 用户与用户组增删改、充值/调整、流水、对账、筛选搜索 |

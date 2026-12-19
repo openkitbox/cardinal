@@ -1,20 +1,13 @@
 //! The dispatch loop: resolution, ordering, attempts and settlement.
 
-use super::attempt::{
-    AntigravityDeps, AttemptContext, CursorDeps, KiroDeps, OpenaiDeps, OpencodeDeps, WorkbuddyDeps,
-    ZcodeDeps, attempt,
-};
-use super::dialects::{
-    ChatFixups, conversation_seed, is_deepseek_model, is_glm_upstream, is_opencode_upstream,
-    vendor_thinking_off_fields,
-};
+use super::attempt::{AttemptContext, Skip, attempt};
 use super::streaming::spawn_stream_pump;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use super::dispatch::{
-    DispatchDeps, DispatchOutcome, DispatchTimeoutGuard, DispatcherGone, Observability,
-    RelayRequest, acquire_remaining_candidate_slot, no_active_entry_detail,
+    DispatchDeps, DispatchOutcome, DispatcherGone, RelayRequest, acquire_remaining_candidate_slot,
+    no_active_entry_detail,
 };
 
 use super::payload::{
@@ -22,7 +15,6 @@ use super::payload::{
 };
 use super::policy::{
     MAX_RETRY_PAUSE, call_budget, codex_failed_terminal_retry_delay, extract_effort,
-    service_tier_allowed,
 };
 
 use super::streaming::{
@@ -33,23 +25,20 @@ use super::candidates;
 use super::ordering::order_ready;
 use super::prepare::ClientIr;
 use super::resolution::{Resolution, resolve};
-use super::rest_cache::RestCache;
-use super::smart;
+
 use super::sticky::{Pin, PinState, promote, session_key};
 use super::trace_build::{TraceInputs, build_trace};
-use super::{CandidateCaps, DispatchEvent, DispatchRequest, LedgerWriter, ProtocolId, SlotKey};
-use super::{dispatcher, failover, prompt_cache, trace};
+use super::{CandidateCaps, LedgerWriter, ProtocolId, SlotKey};
+use super::{dispatcher, failover, trace};
 use crate::activity::ActivitySink;
 use crate::activity::EndStatus;
 use crate::billing;
 use crate::body_log::CapturedBody;
-use crate::capabilities;
-use crate::credentials::KeyCredential;
+
 use crate::store::{self, AttemptLog};
-use crate::upstream::ProxySpec;
+
 use crate::upstream::transport;
 
-use secrecy::ExposeSecret as _;
 use serde_json::Value;
 use std::sync::atomic::Ordering;
 /// Records the attempt the client walked away from.
@@ -195,40 +184,6 @@ fn remaining_order(attempted: &[bool]) -> Vec<usize> {
         .collect()
 }
 
-/// Whether another unattempted candidate could currently serve: not resting,
-/// not quota-blocked, and not excluded by a zero cap. Capacity-full candidates
-/// stay eligible because a slot may free up; capability/price admissibility is
-/// only known when the loop processes them, so they conservatively count until
-/// attempted. `is_last` uses this so an in-place Other retry is not deferred to
-/// a 30s busy wait when the only remaining candidates are resting or blocked.
-fn has_other_admissible_unattempted(
-    attempted: &[bool],
-    current: usize,
-    candidates: &[candidates::Candidate],
-    caps: &[CandidateCaps],
-    rest_cache: &RestCache,
-    now: jiff::Timestamp,
-) -> bool {
-    candidates.iter().enumerate().any(|(index, candidate)| {
-        if index == current || attempted[index] {
-            return false;
-        }
-        let Some(cap) = caps.get(index) else {
-            return false;
-        };
-        if cap.key_cap == Some(0) || cap.entry_cap == Some(0) {
-            return false;
-        }
-        if cap.blocked_until.is_some_and(|until| until > now) {
-            return false;
-        }
-        let resting = rest_cache
-            .rest_until(candidate.key.id, candidate.upstream_model.as_str())
-            .is_some_and(|until| until > now);
-        !resting
-    })
-}
-
 /// Monotonic, process-local id for dispatcher events (assignment requests
 /// and their timeout tracking). Not the request's idempotency key: it resets
 /// on restart, so the persisted request id is a UUID (see [`dispatch`]).
@@ -237,65 +192,23 @@ pub(super) static DISPATCH_EVENT_ID: AtomicU64 = AtomicU64::new(0);
 pub(super) fn next_dispatch_event_id() -> u64 {
     DISPATCH_EVENT_ID.fetch_add(1, Ordering::Relaxed)
 }
-/// Ask the vendor's own quota endpoint when a quota-refused key's window
-/// resets (the `quota.rs` per-vendor source, previously admin-plane only).
-/// The binding constraint is the latest-stated reset among the windows — a
-/// monthly exhaustion outlasts the weekly one. This fallback is for static
-/// keys only: an OAuth row has no api_key, and OpenCode Go OAuth 429s refresh
-/// through the shared token manager instead. `None` = no source, probe
-/// failure, or no forward-looking reset; the caller then rests the default.
-pub(super) async fn probe_quota_reset(
-    provider_name: &str,
-    base_url: &str,
-    api_key: Option<&str>,
-    dns: crate::upstream::Dns,
-    transport: &crate::upstream::transport::Transport,
-    proxy: Option<&ProxySpec>,
-) -> Option<jiff::Timestamp> {
-    let api_key = api_key?;
-    let quota = crate::quota::fetch_quota(
-        provider_name,
-        base_url,
-        api_key,
-        None,
-        dns,
-        transport,
-        proxy,
-    )
-    .await?;
-    let now = jiff::Timestamp::now();
-    let reset = smart::exhausted_reset(&quota.windows, now)?;
-    tracing::info!(provider = provider_name, %reset, "quota refused: resting until the vendor's stated window reset");
-    Some(reset)
-}
 
 /// Test affordance: dispatch with an explicit local time so route active
 /// windows (time-of-day AND weekday) can be exercised deterministically.
 /// Production calls use [`dispatch`], which reads the clock once per request.
 #[doc(hidden)]
 pub async fn dispatch_at(
-    deps: &DispatchDeps<'_>,
-    observability: &Observability<'_>,
+    deps: &DispatchDeps,
     request: RelayRequest,
     now: jiff::ZonedDateTime,
 ) -> DispatchOutcome {
-    let &DispatchDeps {
-        pool,
+    let DispatchDeps {
         transport,
-        queue_timeout,
         dispatcher,
         failover,
         exposure,
-        admin_snapshot,
-        kiro_tokens,
-        prompt_cache,
-        opencode_tokens,
-        openai_tokens,
-        codex_version,
-        cursor_tokens,
-        cursor_usage,
-        workbuddy_tokens,
-        antigravity_tokens,
+        body_log,
+        activity,
         trace_ring,
         smart_cache,
         sticky,
@@ -305,9 +218,9 @@ pub async fn dispatch_at(
         price_cache,
         ledger,
         server_stopped,
+        ..
     } = deps;
-    let body_log = observability.body_log;
-    let activity = observability.activity;
+    let queue_timeout = deps.queue_timeout;
     let protocol = request.protocol;
     let Some(model) = request
         .body
@@ -528,7 +441,7 @@ pub async fn dispatch_at(
         }
         let paused = excluded
             .iter()
-            .filter(|(_, reason)| matches!(reason, trace::SkipReason::Paused))
+            .filter(|entry| matches!(entry.skipped, Some(trace::SkipReason::Paused)))
             .count();
         // Paused entries and entries denied by their time window are a
         // temporary state, not a missing route — say so plainly instead of the
@@ -641,16 +554,20 @@ pub async fn dispatch_at(
     // to the dispatcher task and wait for an assignment. The dispatcher owns
     // all slot state and the pending queue.
 
-    // Build CandidateCaps for all candidates (computed once per dispatch). The
-    // model travels as a shared name: the dispatcher needs it for a
-    // model-scoped rest lookup, and every copy is an Arc bump, not a string.
-    let candidate_caps: Vec<CandidateCaps> = candidates
+    // The dispatcher needs only the slot identities, bootstrap caps and
+    // deadlines. Share them across failovers, never the candidates' credentials.
+    let candidate_caps: Arc<[CandidateCaps]> = candidates
         .iter()
         .zip(blocked_until)
         .map(|(c, blocked_until)| CandidateCaps {
+            key_slot: SlotKey::Key(c.key.id as u64),
+            entry_slot: c
+                .route_alias
+                .as_deref()
+                .map(|alias| dispatcher::entry_slot_key(alias, c.key.id, &c.upstream_model)),
             key_cap: c.key.max_concurrency.map(|n| n as usize),
             entry_cap: c.entry_cap.map(|n| n as usize),
-            model: Arc::from(c.upstream_model.as_str()),
+            model: Box::from(c.upstream_model.as_str()),
             blocked_until,
         })
         .collect();
@@ -666,66 +583,22 @@ pub async fn dispatch_at(
         .take_while(|candidate| !candidate.fallback)
         .count();
 
-    // Precompute the dispatcher's slot keys: the dispatcher only needs the
-    // key id and the route-entry identity, so it never holds the candidates
-    // (an Arc<[Candidate]> here would deep-clone every SecretString into the
-    // pending queue). The entry-slot hash mirrors the route entry identity:
-    // key id + upstream model + route alias — one slot per account, route and
-    // model.
-    let slot_keys: Vec<(SlotKey, Option<SlotKey>)> = candidates
-        .iter()
-        .map(|c| {
-            let key_slot = SlotKey::Key(c.key.id as u64);
-            let entry_slot = c
-                .route_alias
-                .as_deref()
-                .map(|alias| dispatcher::entry_slot_key(alias, c.key.id, &c.upstream_model));
-            (key_slot, entry_slot)
-        })
-        .collect();
-
     // One request id per dispatch, shared by the trace, the ledger rows, the
     // captured bodies and the billing charge. A UUID, not a counter: the
     // billing idempotency index keys on it, so it must stay unique across
     // restarts. The dispatcher keeps its own process-local numeric event id.
     let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
-    let dispatch_event_id = next_dispatch_event_id();
-
-    // Create a reply channel for this request.
-    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-
-    // Submit the dispatch request.
-    let dispatch_req = DispatchRequest {
-        id: dispatch_event_id,
-        slot_keys: slot_keys.clone(),
+    let assignment = match acquire_remaining_candidate_slot(
+        dispatcher.clone(),
+        queue_timeout,
         order,
-        caps: candidate_caps.clone(),
+        Arc::clone(&candidate_caps),
         primary_len,
-        cap_generation: route_cache.generation(),
-        reply: reply_tx,
-    };
-
-    if dispatcher
-        .send(DispatchEvent::Request(dispatch_req))
-        .is_err()
+    )
+    .await
     {
-        // Dispatcher died — this is a fatal error.
-        return DispatchOutcome::Failed {
-            status: 500,
-            message: "dispatcher unavailable".into(),
-            retry_after_secs: None,
-        };
-    }
-
-    let mut timeout_guard = DispatchTimeoutGuard::new(dispatcher.clone(), dispatch_event_id);
-
-    // Wait for assignment with timeout.
-    let assignment = match tokio::time::timeout(queue_timeout, reply_rx).await {
-        Ok(Ok(Some(assignment))) => {
-            timeout_guard.disarm();
-            assignment
-        }
-        Ok(Ok(None)) | Err(_) => {
+        Ok(Some(assignment)) => assignment,
+        Ok(None) => {
             retry_after_hint = Some(queue_timeout.as_secs());
             return DispatchOutcome::Failed {
                 status: 429,
@@ -733,7 +606,7 @@ pub async fn dispatch_at(
                 retry_after_secs: retry_after_hint,
             };
         }
-        Ok(Err(_)) => {
+        Err(DispatcherGone) => {
             // Reply channel closed (dispatcher died).
             return DispatchOutcome::Failed {
                 status: 500,
@@ -744,7 +617,8 @@ pub async fn dispatch_at(
     };
 
     // Get the assigned candidate index and start the loop from there.
-    let start_index = assignment.index;
+    let mut index = assignment.index;
+    let mut is_last = assignment.is_last;
     let mut slot = Some(assignment.slot); // SlotGuard — drop to release
 
     // Build trace from the dispatcher's decision and record it in the ring.
@@ -754,14 +628,13 @@ pub async fn dispatch_at(
         alias: alias.as_deref(),
         strategy: &strategy,
         candidates: &candidates,
-        excluded: &excluded,
+        excluded,
         decision: &assignment.decision,
         reasons: &reasons,
     });
     trace_ring.push(trace);
 
     let mut attempted = vec![false; candidates.len()];
-    let mut index = start_index;
     'candidates: loop {
         if slot.is_none() {
             let order = remaining_order(&attempted);
@@ -772,20 +645,19 @@ pub async fn dispatch_at(
                 dispatcher.clone(),
                 queue_timeout,
                 order,
-                &slot_keys,
-                &candidate_caps,
+                Arc::clone(&candidate_caps),
                 primary_len,
-                route_cache.generation(),
             )
             .await
             {
-                Ok(Some((assigned_index, candidate_slot))) => {
+                Ok(Some(assignment)) => {
                     debug_assert!(
-                        !attempted[assigned_index],
+                        !attempted[assignment.index],
                         "dispatcher must only assign an unattempted candidate"
                     );
-                    index = assigned_index;
-                    slot = Some(candidate_slot);
+                    index = assignment.index;
+                    is_last = assignment.is_last;
+                    slot = Some(assignment.slot);
                 }
                 Ok(None) => {
                     terminal_concurrency_busy = true;
@@ -805,170 +677,28 @@ pub async fn dispatch_at(
             break;
         };
         attempted[index] = true;
-        let is_last = !has_other_admissible_unattempted(
-            &attempted,
-            index,
-            &candidates,
-            &candidate_caps,
-            rest_cache,
-            jiff::Timestamp::now(),
-        );
         let provider = &candidate.provider;
         let target_model = candidate.upstream_model.as_str();
-        // Parse the account's proxy once at the resolve boundary; the parsed
-        // spec is borrowed by AttemptContext and every send on this candidate.
-        let proxy = candidate.proxy();
-        // Per-candidate protocol selection, passthrough-first: an exact protocol
-        // match relays natively at the capability's endpoint; otherwise the
-        // capability table's preferred translation target (a candidate that can
-        // do neither is skipped — translation makes a candidate usable, never
-        // reorders them). Anthropic rows carrying `claude_only` (aggregator
-        // vendors) additionally gate on Claude model ids.
-        let caps = capabilities::capabilities(
-            &provider.name,
-            &provider.protocol,
-            &provider.base_url,
-            &provider.auth_scheme,
-        );
-        // The public OpenAI API serves this gateway exclusively through
-        // Responses; Chat clients take the existing Chat→Responses translation.
-        // Only the capability selection changes — the client's protocol and
-        // body stay untouched.
-        let public_api = capabilities::openai::is_public_api(&provider.name, &provider.base_url);
-        let client_protocol = if protocol == ProtocolId::OpenAiChat && public_api {
-            ProtocolId::OpenAiResponses
-        } else {
-            protocol
-        };
-        let Some(capability) = capabilities::select(&caps, client_protocol, target_model) else {
-            if caps.is_empty() {
-                tracing::warn!(
-                    "provider {} has an invalid protocol or credential scheme; skipping candidate",
-                    provider.name
-                );
-            } else {
-                unserved = true;
-                tracing::info!(
-                    provider = provider.name.as_str(),
-                    key = candidate.key.label.as_str(),
-                    "no capability serves the {} protocol; skipping candidate",
-                    client_protocol.as_str()
-                );
-            }
-            drop(slot.take()); // Release the slot before failing over.
-            continue 'candidates;
-        };
-        // Gemini bakes the upstream model into the URL; substitute the pattern's
-        // `{model}` placeholder now that the candidate's target model is known.
-        let capability = capabilities::resolve_for_model(capability, target_model);
-        let capability = &capability;
-        let workbuddy_build = capabilities::workbuddy::is_workbuddy(&provider.name)
-            .then(|| capabilities::Build::of(&provider.name))
-            .flatten();
-        if let Some(build) = workbuddy_build {
-            let allowed = reqwest::Url::parse(&capability.endpoint)
-                .ok()
-                .and_then(|url| {
-                    url.host_str()
-                        .map(|host| capabilities::workbuddy::host_allowed(build, host))
-                })
-                .unwrap_or(false);
-            if !allowed {
-                tracing::warn!(
-                    provider = provider.name.as_str(),
-                    key = candidate.key.label.as_str(),
-                    "WorkBuddy endpoint host is not allowed; skipping candidate"
-                );
-                unserved = true;
+        let context = match AttemptContext::select(
+            deps,
+            candidate,
+            &request,
+            efforts.as_deref(),
+            &mut session_seed,
+        ) {
+            Ok(context) => context,
+            Err(reason) => {
+                match reason {
+                    Skip::Invalid => {}
+                    Skip::Unserved => unserved = true,
+                    Skip::StreamRequired => stream_required = true,
+                }
                 drop(slot.take());
                 continue 'candidates;
             }
-        }
-        // A ChatGPT Codex account's key kind decides (one provider row can hold
-        // many accounts). The backend only streams, and the gateway does not
-        // aggregate its SSE into a JSON reply: a non-streaming client cannot be
-        // served here, so this candidate is skipped like any unservable one.
-        let codex = candidate.key.auth_kind == "openai_oauth";
-        let service_tier_supported = candidate.service_tier_supported(public_api);
-        // A configured tier is a contract with two specific exits. A candidate
-        // that cannot satisfy it is dropped here, like any other unservable
-        // candidate, so later candidates still get their turn. This is a
-        // configuration mismatch, not a vendor outage: no cooldown (`unserved`).
-        if !service_tier_allowed(
-            candidate.service_tier,
-            public_api,
-            codex,
-            service_tier_supported,
-        ) {
-            tracing::warn!(
-                provider = provider.name.as_str(),
-                key = candidate.key.label.as_str(),
-                model = target_model,
-                "service tier is not supported by this upstream; skipping candidate"
-            );
-            drop(slot.take());
-            continue 'candidates;
-        }
-        if codex && !request.stream {
-            stream_required = true;
-            tracing::info!(
-                provider = provider.name.as_str(),
-                key = candidate.key.label.as_str(),
-                "the Codex backend only streams; skipping candidate for a non-streaming request"
-            );
-            drop(slot.take()); // Release the slot before failing over.
-            continue 'candidates;
-        }
-        if codex && !capabilities::codex::is_backend_endpoint(&capability.endpoint) {
-            // Fail closed: the bearer is minted for ChatGPT and goes nowhere else.
-            tracing::warn!(
-                provider = provider.name.as_str(),
-                key = candidate.key.label.as_str(),
-                "an OpenAI OAuth key is attached to a provider outside the ChatGPT backend; skipping candidate"
-            );
-            unserved = true;
-            drop(slot.take()); // Release the slot before failing over.
-            continue 'candidates;
-        }
-        if session_seed.is_none()
-            && (codex || is_opencode_upstream(&capability.endpoint) || workbuddy_build.is_some())
-        {
-            session_seed = Some(conversation_seed(&request.body));
-        }
-        // The secret is exposed only here, at the injection point; AuthSchemeMaterial
-        // never logs it.
-        let credential = crate::providers::AuthSchemeMaterial::new(
-            capability.auth_scheme,
-            candidate.credential().expose_secret(),
-        );
-        // A Cursor candidate's credential in the shape the bearer manager
-        // takes: the row's login bundle, or its API key for the exchange.
-        let cursor_credential =
-            (capability.protocol == ProtocolId::Cursor).then(|| {
-                match candidate.key.cursor_oauth() {
-                    Some(bundle) => KeyCredential::CursorOauth(bundle),
-                    None => KeyCredential::Static(candidate.credential().expose_secret()),
-                }
-            });
-        // A ZCode account row has no static secret: its bundle is the only
-        // credential, and a missing one is a configuration fault rather than a
-        // candidate to send unauthenticated.
-        let zcode_credential = if candidate.key.auth_kind == "zcode_oauth" {
-            match candidate.key.zcode_oauth() {
-                Some(bundle) => Some(KeyCredential::ZcodeOauth(bundle)),
-                None => {
-                    tracing::warn!(
-                        key_id = candidate.key.id,
-                        "ZCode provider key has no OAuth bundle; skipping candidate"
-                    );
-                    unserved = true;
-                    drop(slot.take());
-                    continue 'candidates;
-                }
-            }
-        } else {
-            None
         };
+        let capability = &context.capability;
+        let codex = context.codex();
         let key_id = candidate.rest_key();
         let price_model = candidate.price_model();
         let price = match price_cache.get(provider.id, &price_model) {
@@ -1001,45 +731,7 @@ pub async fn dispatch_at(
         // retry — and Other ×2 on the last candidate.
         let mut retried = 0u32;
         let mut codex_failed_terminal_retries = 0;
-        // Zhipu GLM passthrough fixup: the 5.x always-thinking models reject
-        // `thinking: {"type": "disabled"}` (HTTP 400, code 1210 — "该模型始终思考，
-        // 不支持关闭思考；请使用 low、high 或 max"). The field never reaches the
-        // wire: prepare omits it for this candidate via the skip list (no body
-        // copy). Per candidate: a later non-glm candidate must see the client's
-        // original body — it does; the tree is never touched.
-        let vendor_skip = if codex {
-            // The Codex backend refuses sampling controls and output caps.
-            capabilities::codex::SKIP_FIELDS
-        } else {
-            vendor_thinking_off_fields(
-                &provider.name,
-                &provider.base_url,
-                target_model,
-                protocol,
-                capability.protocol,
-                &request.body,
-            )
-        };
-        if !vendor_skip.is_empty() {
-            tracing::info!(
-                provider = provider.name.as_str(),
-                model = target_model,
-                "always-thinking upstream: stripped thinking field"
-            );
-        }
-        // Chat upstreams only (the native anthropic surface's behavior is
-        // unverified, so it keeps the client's encoding), and candidate-scoped: a
-        // non-GLM, non-DeepSeek sibling in the same route sees the client's original
-        // body untouched.
-        let fixups = ChatFixups {
-            strip_glm_images: capability.protocol == ProtocolId::OpenAiChat
-                && is_glm_upstream(&provider.name, &provider.base_url),
-            // Any candidate serving a DeepSeek model — the official API, OpenCode
-            // Go/Zen, Command Code, a later reseller — obeys the same thinking dialect
-            // (see [`is_deepseek_model`]).
-            deepseek_dialect: capability.protocol == ProtocolId::OpenAiChat
-                && is_deepseek_model(target_model),
-        };
+
         let request = &request;
         loop {
             // Failure generation captured before this attempt: a success may
@@ -1094,99 +786,8 @@ pub async fn dispatch_at(
                     armed: true,
                 };
                 let settled = attempt(
-                    &AttemptContext {
-                        transport,
-                        capability,
-                        provider_name: &provider.name,
-                        base_url: &provider.base_url,
-                        credential: &credential,
-                        unfit: failover.unfit(),
-                        provider_id: provider.id,
-                        dns: provider.dns,
-                        proxy: proxy.as_ref(),
-                        vendor_skip,
-                        session_seed: session_seed.as_deref(),
-                        codex_version,
-                        fixups,
-                        supported_efforts: candidate.supported_efforts.as_deref(),
-                        default_effort: candidate.default_effort,
-                        context_window: candidate.context_window,
-                        service_tier: candidate.service_tier,
-                        route_efforts: efforts.as_deref(),
-                        dial: capabilities::effort_dial(&provider.name, target_model),
-                        // Only a Kiro candidate touches token state or PG.
-                        kiro: (capability.protocol == ProtocolId::Kiro).then_some(KiroDeps {
-                            key: &candidate.key,
-                            pool,
-                            tokens: kiro_tokens,
-                            prompt_cache,
-                            cache_caller_key_id: request
-                                .principal
-                                .as_ref()
-                                .filter(|_| prompt_cache::prices_cache_reads(price.as_ref()))
-                                .map(|principal| principal.key_id),
-                        }),
-                        // An OpenCode account row authenticates per attempt. The
-                        // key's `auth_kind` decides, not the protocol: one
-                        // account serves chat, messages and responses.
-                        opencode: (candidate.key.auth_kind == "opencode_oauth").then_some(
-                            OpencodeDeps {
-                                tokens: opencode_tokens,
-                                pool,
-                                key_id: candidate.key.id,
-                            },
-                        ),
-                        // An OpenAI Codex account authenticates per attempt too.
-                        openai: codex.then_some(OpenaiDeps {
-                            tokens: openai_tokens,
-                            pool,
-                            key_id: candidate.key.id,
-                        }),
-                        // WorkBuddy OAuth rows authenticate through the shared
-                        // account bearer manager; static rows keep normal material.
-                        workbuddy: (candidate.key.auth_kind == "workbuddy_oauth")
-                            .then(|| {
-                                capabilities::Build::of(&provider.name).map(|build| WorkbuddyDeps {
-                                    tokens: workbuddy_tokens,
-                                    pool,
-                                    key_id: candidate.key.id,
-                                    build,
-                                })
-                            })
-                            .flatten(),
-                        workbuddy_build,
-                        workbuddy_key: (workbuddy_build.is_some()
-                            && candidate.key.auth_kind != "workbuddy_oauth")
-                            .then(|| candidate.credential().expose_secret()),
-                        antigravity: (candidate.key.auth_kind == "antigravity_oauth").then_some(
-                            AntigravityDeps {
-                                tokens: antigravity_tokens,
-                                pool,
-                                key_id: candidate.key.id,
-                            },
-                        ),
-                        // Every Cursor Run authenticates through the manager.
-                        cursor: cursor_credential.as_ref().map(|credential| CursorDeps {
-                            tokens: cursor_tokens,
-                            pool,
-                            key_id: candidate.key.id,
-                            credential,
-                            usage: cursor_usage,
-                            dns: candidate.provider.dns,
-                            proxy: proxy.as_ref(),
-                        }),
-                        zcode: zcode_credential.as_ref().map(|credential| ZcodeDeps {
-                            tokens: crate::upstream::ZcodeTokens::global().unwrap_or_else(|| {
-                                crate::upstream::ZcodeTokens::ensure(transport.clone())
-                            }),
-                            pool,
-                            key_id: candidate.key.id,
-                            credential,
-                            dns: candidate.provider.dns,
-                            proxy: proxy.as_ref(),
-                        }),
-                    },
-                    target_model,
+                    &context,
+                    price.as_ref(),
                     request,
                     &mut client_ir,
                     &request_id,
@@ -1536,84 +1137,7 @@ pub async fn dispatch_at(
                             retry_after_secs: None,
                         };
                     }
-                    let mut failure = failover::classify(&error);
-                    // Every key-blaming failure advances the generation before any
-                    // await in the error path, so an in-flight success that started
-                    // earlier cannot clear the newer streak (Quota/Credit/Unserved
-                    // and coalesced Rate included).
-                    let mut failure_marked = false;
-                    if failure.marks_failure_generation() {
-                        failover.failures().mark_failure(key_id);
-                        failure_marked = true;
-                    }
-                    // OpenCode Go OAuth 429s ask the vendor's exact console status
-                    // before finalizing the failure: an exhausted window earns a
-                    // trusted quota rest at its real reset, while a healthy status
-                    // proves the refusal is a short rate/concurrency limit (not a
-                    // body-word quota rest). The shared admin probe path owns the
-                    // credential, parser, persistence and SmartCache update.
-                    if error.is_rate_limited()
-                        && candidate.key.auth_kind == "opencode_oauth"
-                        && crate::quota::is_opencode_go(&provider.name, &provider.base_url)
-                    {
-                        let refreshed = crate::admin_ops::refresh_opencode_go_status(
-                            crate::admin_ops::OpencodeProbeInput {
-                                pool,
-                                transport,
-                                tokens: opencode_tokens,
-                                key_id,
-                                provider_name: &provider.name,
-                                base_url: &provider.base_url,
-                                dns: provider.dns,
-                                proxy: proxy.as_ref(),
-                            },
-                            smart_cache,
-                        )
-                        .await;
-                        let retry_after = error
-                            .retry_after_duration()
-                            .and_then(|d| jiff::SignedDuration::try_from(d).ok());
-                        let short_failure =
-                            failover::rate_failure_for_429(&error).unwrap_or(failure);
-                        failure = failover::refine_opencode_go_failure(
-                            failure,
-                            refreshed.status,
-                            refreshed.quota.as_ref(),
-                            refreshed.active_until,
-                            retry_after,
-                            short_failure,
-                            jiff::Timestamp::now(),
-                        );
-                    }
-                    if !failure_marked && failure.marks_failure_generation() {
-                        failover.failures().mark_failure(key_id);
-                    }
-                    // A quota refusal with no word of when (static keys only):
-                    // ask the vendor's own quota endpoint whether a window
-                    // reports its reset — rest to that instead of re-probing
-                    // every 15 minutes for the rest of the month.
-                    if matches!(
-                        failure,
-                        failover::Failure::Quota {
-                            reset_until: None,
-                            ..
-                        }
-                    ) && let Some(api_key) = candidate.key.api_key.as_deref()
-                    {
-                        let reset = probe_quota_reset(
-                            provider.name.as_str(),
-                            provider.base_url.as_str(),
-                            Some(api_key),
-                            provider.dns,
-                            transport,
-                            proxy.as_ref(),
-                        )
-                        .await;
-                        failure = failover::Failure::Quota {
-                            reset_until: reset,
-                            source: failover::QuotaResetSource::Body,
-                        };
-                    }
+                    let failure = context.classify_failure(&error).await;
                     // The request itself is at fault: no failover, no rest — hand the
                     // upstream's own status and words back (a mapped 5xx would mislead).
                     if !failure.transferable() {
@@ -1693,13 +1217,14 @@ pub async fn dispatch_at(
                     // An `Other` failure bumps the key's consecutive-failure counter once
                     // (after any in-place retries) and drives the backoff. Short rate
                     // limits keep their own per-key streak, bumped only when no rest
-                    // already covers this model. The whole check/bump/insert critical
+                    // already covers this account. The whole check/bump/insert critical
                     // section is serialized per key so simultaneous 429s for one key
                     // reuse the first deadline instead of all escalating the ladder.
                     let rest_gate = failover.lock_rest(key_id).await;
                     let now = jiff::Timestamp::now();
+                    let rest_model = failure.rest_model(target_model);
                     let active_rest = rest_cache
-                        .rest_until(key_id, target_model)
+                        .covering_rest(key_id, rest_model)
                         .filter(|until| *until > now);
                     let consecutive = if matches!(failure, failover::Failure::Other) {
                         failover.failures().bump(key_id)
@@ -1712,8 +1237,8 @@ pub async fn dispatch_at(
                         } else {
                             failover.failures().rate_streak(key_id)
                         };
-                    let Some(rest_target) =
-                        failure.rest_target(rate_policy, consecutive, rate_failures, now)
+                    let Some(duration) =
+                        failure.rest_duration(rate_policy, consecutive, rate_failures, now)
                     else {
                         // Nobody rests: either the class says so (Credit/Quota/Rate all
                         // rest; Blameless and Request never reach here) or this account's
@@ -1736,17 +1261,13 @@ pub async fn dispatch_at(
                         drop(slot.take());
                         continue 'candidates;
                     };
-                    let (duration, rest_model) = match rest_target {
-                        failover::RestTarget::Key(duration) => (duration, None),
-                        failover::RestTarget::KeyModel(duration) => (duration, Some(target_model)),
-                    };
                     let Ok(until) = now.checked_add(duration) else {
                         tracing::warn!(key_id, "rest deadline overflow; skipping cooldown");
                         drop(rest_gate);
                         drop(slot.take());
                         continue 'candidates;
                     };
-                    // Same-wave coalescing: an active rest covering this model is
+                    // Same-wave coalescing: an active rest covering the target is
                     // only extended by an explicit Retry-After or a trusted quota
                     // reset (and only when the new deadline is later); default
                     // backoff stands down without bumping the streak again.
@@ -1764,7 +1285,7 @@ pub async fn dispatch_at(
                             model = target_model,
                             code = error.code(),
                             elapsed_ms = started.elapsed().as_millis() as u64,
-                            "attempt failed while an active rest already covers this model until {existing}; coalescing"
+                            "attempt failed while an active rest already covers the target until {existing}; coalescing"
                         );
                         drop(slot.take());
                         continue 'candidates;
@@ -1778,7 +1299,6 @@ pub async fn dispatch_at(
                         .insert(key_id, rest_model, until, error.code())
                         .await;
                     if persist_result.is_ok() {
-                        admin_snapshot.invalidate();
                         activity.rests_changed();
                     }
                     drop(rest_gate);

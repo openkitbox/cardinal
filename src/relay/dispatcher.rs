@@ -41,7 +41,7 @@ pub enum DispatchEvent {
     QueryInflight {
         reply: oneshot::Sender<HashMap<u64, usize>>,
     },
-    /// Replace the current cap for every known key and route entry, and update queued requests.
+    /// Replace the cap snapshot used for all new and pending requests.
     SyncKeyCaps {
         caps: Vec<(SlotKey, Option<usize>)>,
         generation: u64,
@@ -78,23 +78,16 @@ pub fn entry_slot_key(route_id: &str, key_id: i64, model: &str) -> SlotKey {
 pub struct DispatchRequest {
     /// Unique ID for timeout tracking.
     pub id: u64,
-    /// Precomputed (key_slot, entry_slot) pairs per candidate, in dispatch
-    /// order. Entry slot is `Some` whenever the candidate came from a route
-    /// (it carries a route alias), capped or not; `None` for direct
-    /// `provider/model` requests.
-    pub slot_keys: Vec<(SlotKey, Option<SlotKey>)>,
-    /// smart-sorted order: indices into the candidate list.
+    /// The immutable slot identities, bootstrap caps and quota deadlines, shared
+    /// by this dispatch and each reacquisition. Only the order changes.
+    pub caps: Arc<[CandidateCaps]>,
+    /// Indices of the remaining candidates in dispatch order.
     pub order: Vec<usize>,
-    /// Per-candidate concurrency caps (key_cap, entry_cap), pre-computed.
-    pub caps: Vec<CandidateCaps>,
     /// Number of leading candidates (relative to this request's candidate
     /// slice) that belong to the primary pool. Candidates are ordered
     /// primaries-then-fallbacks; fallbacks are only tried after every primary
     /// is unavailable and no primary is waiting on concurrency capacity.
     pub primary_len: usize,
-    /// Route/key cap snapshot generation used to prevent stale requests from
-    /// replacing a newer dispatcher cap.
-    pub cap_generation: u64,
     /// Reply channel: Some(Assignment) = assigned, None = timed out.
     pub reply: oneshot::Sender<Option<Assignment>>,
 }
@@ -102,12 +95,15 @@ pub struct DispatchRequest {
 /// Concurrency caps and rest identity for one candidate.
 #[derive(Clone, Debug)]
 pub struct CandidateCaps {
+    /// Account slot and, on alias routes, the (route, account, model) slot.
+    pub key_slot: SlotKey,
+    pub entry_slot: Option<SlotKey>,
     /// Key-level cap (None = unlimited).
     pub key_cap: Option<usize>,
     /// Route-entry-level cap (None = unlimited).
     pub entry_cap: Option<usize>,
     /// The candidate's upstream model, needed for a model-scoped rest lookup.
-    pub model: Arc<str>,
+    pub model: Box<str>,
     /// When a quota snapshot reports this candidate's allowance exhausted:
     /// the latest future reset of any fully-used window. `None` = not quota
     /// blocked. Computed once per dispatch from the borrowed SmartCache
@@ -119,6 +115,9 @@ pub struct CandidateCaps {
 pub struct Assignment {
     /// Index into `candidates`.
     pub index: usize,
+    /// No other remaining candidate is admissible at assignment time.
+    /// Temporary capacity waits still count as alternatives.
+    pub is_last: bool,
     /// Slot handle: drop releases the slot.
     pub slot: SlotGuard,
     /// The dispatcher's lightweight decision record.
@@ -143,6 +142,8 @@ pub enum CandidateState {
     Selected,
     /// Candidate was available but not selected (earlier candidate was chosen).
     Ready,
+    /// The account or route entry is excluded by the current cap snapshot.
+    Disabled,
     /// Candidate's concurrency cap was full.
     Full,
     /// Candidate's account was resting (cooldown) and was skipped.
@@ -183,12 +184,10 @@ impl Drop for SlotGuard {
     }
 }
 
-/// Internal slot state for one candidate.
+/// Only occupancy is mutable. Every admission reads the current caps.
+#[derive(Default)]
 struct SlotState {
-    /// Current number of in-flight requests using this slot.
     inflight: usize,
-    /// Maximum allowed (None = unlimited).
-    cap: Option<usize>,
 }
 
 /// A request that couldn't be assigned immediately.
@@ -307,19 +306,9 @@ pub async fn run(
                     continue;
                 }
                 cap_generation = generation;
-                let current: std::collections::HashMap<SlotKey, Option<usize>> =
-                    caps.iter().copied().collect();
-                authoritative_caps = Some(current);
-                if let Some(authoritative_caps) = authoritative_caps.as_ref() {
-                    let mut changed_keys = Vec::new();
-                    for (key, state) in &mut slots {
-                        state.cap = authoritative_caps.get(key).copied().unwrap_or(Some(0));
-                        changed_keys.push(*key);
-                    }
-                    for key in changed_keys {
-                        publish_slot(&sink, &slots, key);
-                    }
-                    update_pending_caps(&mut pending, cap_generation, &slots, authoritative_caps);
+                authoritative_caps = Some(caps.into_iter().collect());
+                for &key in slots.keys() {
+                    publish_slot(&sink, &slots, key);
                 }
                 let _ = reply.send(());
             }
@@ -327,92 +316,75 @@ pub async fn run(
     }
 }
 
-/// Construct a SlotGuard for the given assignment.
-fn make_slot_guard(
-    req: &DispatchRequest,
-    index: usize,
-    release_tx: &mpsc::UnboundedSender<DispatchEvent>,
-) -> SlotGuard {
-    let (key_slot_key, entry_slot_key) = req.slot_keys[index];
-    SlotGuard {
-        key_slot_key,
-        entry_slot_key,
-        release_tx: release_tx.clone(),
-    }
-}
-
-/// Result of trying one candidate's concurrency slots.
-enum OneOutcome {
-    /// The candidate was assigned, carrying its index and decision record.
-    Assigned(usize, DispatchDecision),
-    /// A usable candidate whose concurrency cap is full: wait for capacity
-    /// rather than treating the candidate as unavailable.
-    CapacityFull,
-    /// A cap set to zero excludes the candidate; it is not a capacity wait.
-    Excluded,
-}
-
-/// Try to assign a request to a candidate. Returns (index, decision) on success.
-/// The caller (run) constructs the SlotGuard.
-///
-/// Two-stage assignment, matching the candidates' primaries-then-fallbacks
-/// order:
-/// 1. Walk the primaries in dispatch order. A resting or quota-blocked
-///    candidate is skipped. If a primary is usable but only blocked by
-///    concurrency capacity, remember it and, when no primary could be selected,
-///    return None to wait for primary capacity — fallbacks are not an overflow
-///    pool. A cap of zero counts as excluded/unusable, not capacity.
-/// 2. Only when every primary is resting, quota-blocked, excluded, or there
-///    are no primaries, try the fallbacks in order. If no fallback can serve
-///    either, return None and let the existing wake timer / queue timeout
-///    handle it.
+/// A full primary keeps the request waiting for primary capacity. Count it
+/// as a retry alternative, just like any eligible fallback.
 fn try_assign(
     req: &DispatchRequest,
     slots: &mut HashMap<SlotKey, SlotState>,
     authoritative_caps: Option<&HashMap<SlotKey, Option<usize>>>,
     rest_cache: &RestCache,
     now: Timestamp,
-) -> Option<(usize, DispatchDecision)> {
-    // Build the full state vector, indexed by candidate index (not order
-    // position) so consumers can look up states directly by candidate. Sized by
-    // caps, not by `order`: states are indexed by the candidate index, and a
-    // non-dense order would otherwise leave later indices out of bounds.
+    release_tx: &mpsc::UnboundedSender<DispatchEvent>,
+) -> Option<Assignment> {
     let mut states = vec![CandidateState::Ready; req.caps.len()];
-
+    let mut selected = None;
+    let mut eligible = 0;
     let mut primary_capacity_wait = false;
-    for &index in &req.order {
-        if index >= req.primary_len {
-            continue;
+    let full = |key, cap: Option<usize>| {
+        cap.is_some_and(|limit| slots.get(&key).is_some_and(|state| state.inflight >= limit))
+    };
+    // Once we have a winner, only look for one alternative; never reserve its slots.
+    let primary = req.order.iter().filter(|&&i| i < req.primary_len);
+    let fallback = req.order.iter().filter(|&&i| i >= req.primary_len);
+    for &index in primary.chain(fallback) {
+        if index >= req.primary_len && selected.is_none() && primary_capacity_wait {
+            return None;
         }
         if is_unavailable(req, index, rest_cache, now) {
             states[index] = CandidateState::Rested;
             continue;
         }
-        match try_one(req, index, slots, authoritative_caps, &mut states) {
-            OneOutcome::Assigned(index, decision) => return Some((index, decision)),
-            OneOutcome::CapacityFull => primary_capacity_wait = true,
-            OneOutcome::Excluded => {}
+        let candidate = &req.caps[index];
+        let Some((key_cap, entry_cap)) = enabled_caps(candidate, authoritative_caps) else {
+            states[index] = CandidateState::Disabled;
+            continue;
+        };
+        eligible += 1;
+        if selected.is_some() {
+            break;
         }
-    }
-    if primary_capacity_wait {
-        return None;
-    }
-
-    for &index in &req.order {
-        if index < req.primary_len {
+        if full(candidate.key_slot, key_cap)
+            || candidate.entry_slot.is_some_and(|key| full(key, entry_cap))
+        {
+            states[index] = CandidateState::Full;
+            primary_capacity_wait = index < req.primary_len;
             continue;
         }
-        if is_unavailable(req, index, rest_cache, now) {
-            states[index] = CandidateState::Rested;
-            continue;
-        }
-        match try_one(req, index, slots, authoritative_caps, &mut states) {
-            OneOutcome::Assigned(index, decision) => return Some((index, decision)),
-            OneOutcome::CapacityFull | OneOutcome::Excluded => {}
+        selected = Some(index);
+        if eligible > 1 {
+            break;
         }
     }
-
-    None
+    let index = selected?;
+    let candidate = &req.caps[index];
+    slots.entry(candidate.key_slot).or_default().inflight += 1;
+    if let Some(entry) = candidate.entry_slot {
+        slots.entry(entry).or_default().inflight += 1;
+    }
+    states[index] = CandidateState::Selected;
+    Some(Assignment {
+        index,
+        is_last: eligible == 1,
+        slot: SlotGuard {
+            key_slot_key: candidate.key_slot,
+            entry_slot_key: candidate.entry_slot,
+            release_tx: release_tx.clone(),
+        },
+        decision: DispatchDecision {
+            selected: index,
+            candidates: states,
+        },
+    })
 }
 
 /// When the candidate is unavailable: the later of its account rest (keyed by
@@ -446,7 +418,7 @@ fn is_unavailable(
 /// The account key a candidate belongs to. The key slot is always `Key`; a
 /// request that names only an entry slot has no account to rest-check.
 fn key_id(req: &DispatchRequest, index: usize) -> Option<i64> {
-    match req.slot_keys[index].0 {
+    match req.caps[index].key_slot {
         SlotKey::Key(id) => i64::try_from(id).ok(),
         SlotKey::Entry(_) => None,
     }
@@ -483,85 +455,6 @@ fn rest_wake(
     })
 }
 
-/// Try to assign a single candidate: full-capacity and zero-cap are distinct
-/// outcomes so the primary stage can tell a capacity wait from exclusion.
-fn try_one(
-    req: &DispatchRequest,
-    index: usize,
-    slots: &mut HashMap<SlotKey, SlotState>,
-    authoritative_caps: Option<&HashMap<SlotKey, Option<usize>>>,
-    states: &mut [CandidateState],
-) -> OneOutcome {
-    let caps = &req.caps[index];
-    let (key_slot_key, entry_slot_key) = req.slot_keys[index];
-    let key_cap = slot_cap(key_slot_key, caps.key_cap, authoritative_caps);
-    let entry_cap =
-        entry_slot_key.map(|entry_key| slot_cap(entry_key, caps.entry_cap, authoritative_caps));
-
-    // Refresh both slot caps before checking. Zero-cap exclusion wins over a
-    // full sibling slot: a full key whose entry cap is 0 is Excluded (fallback
-    // eligible), never CapacityFull (30s wait).
-    {
-        let key_state = slots.entry(key_slot_key).or_insert(SlotState {
-            inflight: 0,
-            cap: key_cap,
-        });
-        key_state.cap = key_cap;
-    }
-    if let Some(entry_key) = entry_slot_key {
-        let cap = entry_cap.flatten();
-        let entry_state = slots
-            .entry(entry_key)
-            .or_insert(SlotState { inflight: 0, cap });
-        entry_state.cap = cap;
-    }
-    if key_cap == Some(0) || entry_cap == Some(Some(0)) {
-        states[index] = CandidateState::Full;
-        return OneOutcome::Excluded;
-    }
-
-    if let Some(cap) = key_cap {
-        let key_state = slots.get(&key_slot_key).expect("key slot inserted above");
-        if key_state.inflight >= cap {
-            states[index] = CandidateState::Full;
-            return OneOutcome::CapacityFull;
-        }
-    }
-    if let Some(entry_key) = entry_slot_key
-        && let Some(cap) = entry_cap.flatten()
-    {
-        let entry_state = slots.get(&entry_key).expect("entry slot inserted above");
-        if entry_state.inflight >= cap {
-            states[index] = CandidateState::Full;
-            return OneOutcome::CapacityFull;
-        }
-    }
-
-    // Both caps available: assign!
-
-    // Increment inflight counts
-    let key_state = slots
-        .get_mut(&key_slot_key)
-        .expect("key slot inserted above");
-    key_state.inflight += 1;
-
-    if let Some(entry_key) = entry_slot_key {
-        let entry_state = slots
-            .get_mut(&entry_key)
-            .expect("entry slot inserted above");
-        entry_state.inflight += 1;
-    }
-
-    states[index] = CandidateState::Selected;
-
-    let decision = DispatchDecision {
-        selected: index,
-        candidates: states.to_vec(),
-    };
-
-    OneOutcome::Assigned(index, decision)
-}
-
 fn slot_cap(
     key: SlotKey,
     request_cap: Option<usize>,
@@ -570,32 +463,6 @@ fn slot_cap(
     authoritative_caps
         .map(|caps| caps.get(&key).copied().unwrap_or(Some(0)))
         .unwrap_or(request_cap)
-}
-
-fn update_pending_caps(
-    pending: &mut VecDeque<PendingRequest>,
-    generation: u64,
-    slots: &HashMap<SlotKey, SlotState>,
-    authoritative_caps: &HashMap<SlotKey, Option<usize>>,
-) {
-    for pending in pending {
-        if pending.request.cap_generation > generation {
-            continue;
-        }
-        for (index, (key, entry)) in pending.request.slot_keys.iter().enumerate() {
-            pending.request.caps[index].key_cap = authoritative_caps
-                .get(key)
-                .copied()
-                .unwrap_or_else(|| slots.get(key).map_or(Some(0), |state| state.cap));
-            pending.request.caps[index].entry_cap = entry.and_then(|entry| {
-                authoritative_caps
-                    .get(&entry)
-                    .copied()
-                    .unwrap_or_else(|| slots.get(&entry).map_or(Some(0), |state| state.cap))
-            });
-        }
-        pending.request.cap_generation = generation;
-    }
 }
 
 /// Try to assign every pending request that can run now, in arrival order.
@@ -625,19 +492,26 @@ fn drain_pending(
         if entry.request.reply.is_closed() {
             continue;
         }
-        if !has_possible_candidate(&entry.request, authoritative_caps) {
+        if !entry
+            .request
+            .order
+            .iter()
+            .any(|&index| enabled_caps(&entry.request.caps[index], authoritative_caps).is_some())
+        {
             let _ = entry.request.reply.send(None);
             continue;
         }
-        match try_assign(&entry.request, slots, authoritative_caps, rest_cache, now) {
-            Some((index, decision)) => {
-                let key_slot = entry.request.slot_keys[index].0;
-                let slot = make_slot_guard(&entry.request, index, release_tx);
-                let _ = entry.request.reply.send(Some(Assignment {
-                    index,
-                    slot,
-                    decision,
-                }));
+        match try_assign(
+            &entry.request,
+            slots,
+            authoritative_caps,
+            rest_cache,
+            now,
+            release_tx,
+        ) {
+            Some(assignment) => {
+                let key_slot = assignment.slot.key_slot_key;
+                let _ = entry.request.reply.send(Some(assignment));
                 publish_slot(sink, slots, key_slot);
             }
             None => {
@@ -650,21 +524,16 @@ fn drain_pending(
     }
 }
 
-/// Whether any candidate is still admissible by cap alone. A resting account
-/// counts as possible: its rest expires and the request becomes assignable
-/// again, so only caps set to zero make a request permanently unassignable.
-fn has_possible_candidate(
-    req: &DispatchRequest,
+/// Zero on either slot excludes the candidate, even if the other is full.
+fn enabled_caps(
+    candidate: &CandidateCaps,
     authoritative_caps: Option<&HashMap<SlotKey, Option<usize>>>,
-) -> bool {
-    req.order.iter().any(|&index| {
-        let caps = &req.caps[index];
-        let key_cap = slot_cap(req.slot_keys[index].0, caps.key_cap, authoritative_caps);
-        let entry_cap = req.slot_keys[index]
-            .1
-            .map(|key| slot_cap(key, caps.entry_cap, authoritative_caps));
-        key_cap != Some(0) && entry_cap != Some(Some(0))
-    })
+) -> Option<(Option<usize>, Option<usize>)> {
+    let key = slot_cap(candidate.key_slot, candidate.key_cap, authoritative_caps);
+    let entry = candidate
+        .entry_slot
+        .and_then(|slot| slot_cap(slot, candidate.entry_cap, authoritative_caps));
+    (key != Some(0) && entry != Some(0)).then_some((key, entry))
 }
 
 /// Announce a key-level slot's occupancy (absolute, after the change) to the

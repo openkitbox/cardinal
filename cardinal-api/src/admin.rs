@@ -245,11 +245,3 @@ pub struct ZcodeLoginStatus {
     pub candidates: Option<Vec<ZcodeTeamCandidate>>,
     pub key_id: Option<i64>,
 }
-
-#[derive(Clone, Debug, serde::Serialize)]
-pub struct AntigravityImportResult {
-    pub key_id: i64,
-    pub created: bool,
-    pub email: Option<String>,
-    pub plan_type: Option<String>,
-}

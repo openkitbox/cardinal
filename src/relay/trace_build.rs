@@ -12,7 +12,7 @@ pub(super) struct TraceInputs<'a> {
     pub(super) alias: Option<&'a str>,
     pub(super) strategy: &'a store::RouteStrategy,
     pub(super) candidates: &'a [candidates::Candidate],
-    pub(super) excluded: &'a [(candidates::Candidate, trace::SkipReason)],
+    pub(super) excluded: Vec<trace::CandidateTrace>,
     pub(super) decision: &'a DispatchDecision,
     /// Verdict reasons, indexed by candidate index (empty when no quota
     /// snapshots were available; absent for the resting tail).
@@ -36,18 +36,9 @@ pub(super) fn build_trace(inputs: TraceInputs<'_>) -> trace::DispatchTrace {
         decision,
         reasons,
     } = inputs;
-    let mut trace_candidates = Vec::new();
-
-    // Add excluded candidates first (they weren't in the ordered list).
-    for (candidate, reason) in excluded {
-        trace_candidates.push(trace::CandidateTrace {
-            key_label: candidate.key.label.clone(),
-            provider_name: candidate.provider.name.clone(),
-            model: candidate.upstream_model.clone(),
-            skipped: Some(reason.clone()),
-            smart_reason: String::new(), // excluded candidates don't have smart reasons
-        });
-    }
+    // Expansion already produced the excluded prefix in stored order.
+    let mut trace_candidates = excluded;
+    trace_candidates.reserve(decision.candidates.len());
 
     // Add ordered candidates (from the dispatcher's decision).
     // decision.candidates is indexed by candidate index, matching `candidates`.
@@ -57,6 +48,7 @@ pub(super) fn build_trace(inputs: TraceInputs<'_>) -> trace::DispatchTrace {
 
         let skipped = match state {
             dispatcher::CandidateState::Selected | dispatcher::CandidateState::Ready => None,
+            dispatcher::CandidateState::Disabled => Some(trace::SkipReason::Disabled),
             dispatcher::CandidateState::Full => Some(trace::SkipReason::ConcurrencyFull),
             dispatcher::CandidateState::Rested => Some(trace::SkipReason::Resting),
         };

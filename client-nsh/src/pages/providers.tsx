@@ -117,7 +117,6 @@ const KIND_BY_AUTH: Record<string, CredentialKind> = {
   cursor_oauth: "cursor",
   openai_oauth: "openai",
   workbuddy_oauth: "workbuddy",
-  antigravity_oauth: "antigravity",
   zcode_oauth: "zcode",
 };
 export const accountKind = (authKind: string) =>
@@ -139,7 +138,6 @@ const newDraft = (selection: ProviderSelection): AccountDraft => ({
   groupIds: [],
   models: [],
   catalog: [],
-  entrance: "personal",
   credential: "",
   authKind: "static",
 });
@@ -373,7 +371,7 @@ export function ProvidersPage(props: {
     invalidate();
     draft.set({
       ...d, choice, label: d.automatic ? suggestedLabel(choice, formProviders()) : d.label,
-      entrance: "personal", credential: "", kiro: undefined, kiroIssue: undefined, apiKey: "", proxy: "",
+      credential: "", kiro: undefined, kiroIssue: undefined, apiKey: "", proxy: "",
       models: [], catalog: [], validation: undefined,
     });
   };
@@ -388,8 +386,6 @@ export function ProvidersPage(props: {
     if (patch.models && validated && patch.models.length > d.models.length) {
       next.models = patch.models.filter(id => validated.some(m => m.id === id));
     }
-    if (patch.entrance === d.entrance) return;
-    if (patch.entrance !== undefined && patch.entrance !== d.entrance) next.credential = "";
     if (d.id === null && kind() === "kiro" && patch.credential !== undefined) {
       next.kiroIssue = undefined;
       try { next.kiro = parseKiroExport(patch.credential); }
@@ -552,8 +548,6 @@ export function ProvidersPage(props: {
     }
     const base = { label, max_concurrency: limit ? Number(limit) : null, group_ids: d.groupIds, proxy_url: d.proxy.trim() || null };
     const flow = kind();
-    const antigravity = () => ({ ...base, refresh_token: d.credential.trim(), client_kind: d.entrance });
-    if (flow === "antigravity" && !d.credential.trim()) { error.set("请填写刷新令牌"); return; }
     void perform(async mine => {
       if (retry) {
         writing.set(true);
@@ -565,8 +559,7 @@ export function ProvidersPage(props: {
         const id = d.choice.selection;
         if (typeof id !== "number") return;
         writing.set(true);
-        if (flow === "antigravity") await props.gateway.importAntigravity(id, { ...antigravity(), key_id: d.id });
-        else await props.gateway.patchUpstreamKey(id, d.id, {
+        await props.gateway.patchUpstreamKey(id, d.id, {
           label, max_concurrency: base.max_concurrency, group_ids: d.groupIds,
           allowed_models: d.models.length ? d.models : null,
           ...(d.proxyClear || d.proxy.trim() ? { proxy_url: base.proxy_url } : {}),
@@ -612,10 +605,6 @@ export function ProvidersPage(props: {
         });
         if (!Number.isSafeInteger(key.id) || key.id <= 0) throw new Error("账号创建结果未知");
         await snapshot(key.id, models!);
-      } else if (flow === "antigravity") {
-        writing.set(true);
-        await props.gateway.importAntigravity(providerId, antigravity());
-        completed();
       } else if (flow === "kiro" && d.kiro && labels) {
         writing.set(true);
         const pending = d.kiro.items.map((credentials, i) => ({ label: labels[i]!, credentials }));

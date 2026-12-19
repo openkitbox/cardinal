@@ -25,6 +25,7 @@ pub struct StreamTranslator {
     model: String,
     request_id: String,
     state: State,
+    pending_responses_tools: Vec<StreamEvent>,
 }
 
 enum State {
@@ -107,7 +108,49 @@ impl StreamTranslator {
             model: model.to_owned(),
             request_id: request_id.to_owned(),
             state: State::Open,
+            pending_responses_tools: Vec::new(),
         })
+    }
+
+    /// Keep the first provisional tool call and everything after it in order.
+    /// The decoder emits Finish last, only on completion or truncation. The
+    /// pump handles failure/cancellation without releasing this buffer. Even
+    /// valid JSON cannot be delivered as a tool call on a length finish.
+    pub(crate) fn stage_responses_chat_events(
+        &mut self,
+        mut events: Vec<StreamEvent>,
+        terminal: Terminal,
+    ) -> Vec<StreamEvent> {
+        let pending = &mut self.pending_responses_tools;
+        if pending.is_empty() {
+            let Some(first) = events
+                .iter()
+                .position(|event| matches!(event, StreamEvent::ToolCallDelta { .. }))
+            else {
+                return events;
+            };
+            if first == 0 {
+                *pending = std::mem::take(&mut events);
+            } else {
+                *pending = events.split_off(first);
+            }
+        } else {
+            pending.append(&mut events);
+        }
+        match pending.last() {
+            Some(StreamEvent::Finish { .. }) if terminal == Terminal::Completed => {}
+            Some(StreamEvent::Finish { reason })
+                if terminal == Terminal::Incomplete && reason == "length" =>
+            {
+                pending.retain(|event| !matches!(event, StreamEvent::ToolCallDelta { .. }));
+            }
+            _ => return events,
+        }
+        if events.is_empty() {
+            return std::mem::take(pending);
+        }
+        events.append(pending);
+        events
     }
 
     /// Feed one batch of upstream events, receiving client frames to forward.

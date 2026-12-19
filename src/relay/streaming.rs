@@ -150,11 +150,7 @@ pub(super) enum AttemptSuccess {
 /// Streaming relay pump.
 pub(super) enum StreamPump {
     /// Same-protocol passthrough: forward upstream frames verbatim, observing usage on the side.
-    PassThrough {
-        decoder: protocol::Decoder,
-        /// Cloud Code wraps every Gemini SSE data payload in `response`.
-        cloudcode: bool,
-    },
+    PassThrough { decoder: protocol::Decoder },
     /// Cross-protocol translation: synthesize upstream events into source-protocol SSE frames.
     Translated {
         upstream: ProtocolId,
@@ -167,8 +163,6 @@ pub(super) enum StreamPump {
         /// leaves the pump (client frames and the ledger). A stream that
         /// fails first drops it unsettled.
         cache_read: Option<PendingRead>,
-        /// Cloud Code wraps every Gemini SSE data payload in `response`.
-        cloudcode: bool,
     },
 }
 
@@ -291,44 +285,6 @@ fn explicit_non_success_terminal(verdict: protocol::Terminal) -> bool {
         verdict,
         protocol::Terminal::Incomplete | protocol::Terminal::Failed | protocol::Terminal::Cancelled
     )
-}
-
-/// Hold the first Responses tool event and every event after it until the
-/// terminal verdict is known. A tool delta is executable only as part of the
-/// validated completed snapshot; releasing only the tool deltas would reorder
-/// them behind later text or reasoning.
-fn stage_responses_chat_events(
-    events: Vec<protocol::StreamEvent>,
-    pending: &mut Vec<protocol::StreamEvent>,
-    terminal: protocol::Terminal,
-) -> Vec<protocol::StreamEvent> {
-    let mut safe = Vec::with_capacity(events.len());
-    for event in events {
-        if !pending.is_empty() {
-            match event {
-                protocol::StreamEvent::Finish { reason } => {
-                    if terminal == protocol::Terminal::Completed {
-                        safe.append(pending);
-                    } else {
-                        // A tool delta is executable only after a completed
-                        // Responses snapshot validates it. Non-tool events are
-                        // safe evidence and may share this terminal frame.
-                        safe.extend(pending.drain(..).filter(|event| {
-                            !matches!(event, protocol::StreamEvent::ToolCallDelta { .. })
-                        }));
-                    }
-                    safe.push(protocol::StreamEvent::Finish { reason });
-                }
-                event => pending.push(event),
-            }
-        } else {
-            match event {
-                event @ protocol::StreamEvent::ToolCallDelta { .. } => pending.push(event),
-                event => safe.push(event),
-            }
-        }
-    }
-    safe
 }
 
 /// One read step of the pump loop.
@@ -678,10 +634,7 @@ async fn drive_stream(
     // clones — `split()` is what makes that safe).
     let mut wire = bytes::BytesMut::new();
     match pump {
-        StreamPump::PassThrough {
-            mut decoder,
-            cloudcode,
-        } => {
+        StreamPump::PassThrough { mut decoder } => {
             // Responses diagnostics are enabled at the relay boundary for both
             // passthrough and translated streams; other decoders ignore it.
             decoder.set_payload_log(payload_log);
@@ -741,25 +694,7 @@ async fn drive_stream(
                     }
                     PumpRead::Frame(frame) => {
                         let frame = match frame {
-                            WireFrame::Sse(frame) => {
-                                if cloudcode {
-                                    match crate::antigravity::wire::unwrap_sse_frame(&frame) {
-                                        Ok(frame) => frame,
-                                        Err(error) => {
-                                            if hold.is_some() {
-                                                signal_hold(&mut commit_tx, HoldSignal::Aborted);
-                                                return (None, ttft_ms, captured, None, false);
-                                            }
-                                            interrupted = Some(format!(
-                                                "invalid Cloud Code SSE payload: {error}"
-                                            ));
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    frame
-                                }
-                            }
+                            WireFrame::Sse(frame) => frame,
                             // Normalized above; stop rather than panic if that
                             // invariant ever changes.
                             WireFrame::Aws(_) | WireFrame::Connect(_) => {
@@ -983,17 +918,8 @@ async fn drive_stream(
             mut translator,
             context_window,
             mut cache_read,
-            cloudcode,
         } => {
             let mut cache_hit = None;
-            // Responses tool deltas are provisional until the completed snapshot
-            // validates them. Chat consumers may execute valid JSON even on a
-            // length finish, so never expose partial calls before that verdict.
-            // Decoder events are provisional: argument deltas may arrive before the
-            // completed snapshot has authenticated identity and the final argument
-            // string. Keep this small pump-side staging buffer so no tool call can
-            // reach Chat before the decoder's terminal validation succeeds.
-            let mut pending_responses_tools = Vec::new();
             let mut upstream = protocol::Decoder::new(upstream_protocol, context_window);
             upstream.set_payload_log(payload_log);
             // The source decoder emits its terminal usage snapshot. The translator
@@ -1058,24 +984,6 @@ async fn drive_stream(
                         break;
                     }
                     PumpRead::Frame(frame) => {
-                        let frame = match frame {
-                            WireFrame::Sse(frame) if cloudcode => {
-                                match crate::antigravity::wire::unwrap_sse_frame(&frame) {
-                                    Ok(frame) => WireFrame::Sse(frame),
-                                    Err(error) => {
-                                        if hold.is_some() {
-                                            signal_hold(&mut commit_tx, HoldSignal::Aborted);
-                                            return (None, ttft_ms, captured, None, false);
-                                        }
-                                        interrupted = Some(format!(
-                                            "invalid Cloud Code SSE payload: {error}"
-                                        ));
-                                        break;
-                                    }
-                                }
-                            }
-                            other => other,
-                        };
                         if payload_log {
                             match &frame {
                                 WireFrame::Sse(frame) => tracing::debug!(
@@ -1280,11 +1188,8 @@ async fn drive_stream(
                             events
                         };
                         if responses_chat {
-                            events = stage_responses_chat_events(
-                                events,
-                                &mut pending_responses_tools,
-                                terminal_verdict,
-                            );
+                            events =
+                                translator.stage_responses_chat_events(events, terminal_verdict);
                         }
                         if let Some(counts) = upstream.usage_if_changed(usage.as_ref()) {
                             usage = Some(counts);

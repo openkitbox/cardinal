@@ -344,6 +344,34 @@ fn write_json_value(
     }
 }
 
+/// A planned rewrite replaces either a scalar or one child of an existing
+/// object. Keep the client's key order and borrow all siblings, even schemas.
+fn write_effort_field(
+    out: &mut Vec<u8>,
+    value: &Value,
+    replacement: Option<&Value>,
+    strip_images: bool,
+) -> Result<(), ProtocolError> {
+    let Some(replacement) = replacement else {
+        return write_json_value(out, value, strip_images);
+    };
+    let Some(fields) = replacement.as_object() else {
+        return write_json_value(out, replacement, strip_images);
+    };
+    let object = value.as_object().ok_or(ProtocolError::InvalidRequest)?;
+    out.push(b'{');
+    for (index, (key, item)) in object.iter().enumerate() {
+        if index != 0 {
+            out.push(b',');
+        }
+        write_json(out, key)?;
+        out.push(b':');
+        write_json_value(out, fields.get(key).unwrap_or(item), strip_images)?;
+    }
+    out.push(b'}');
+    Ok(())
+}
+
 /// Borrowed, zero-copy view of one observed JSON field (`serde_json`
 /// `raw_value` feature): a reference into the response bytes, never a copy.
 /// Non-streaming responses can be tens of megabytes while observation reads a
@@ -403,16 +431,53 @@ pub fn prepare(
     dialect: openai_chat::ChatDialect,
 ) -> Result<Prepared, ProtocolError> {
     debug_assert_eq!(protocol, target.protocol);
-    match protocol {
-        ProtocolId::OpenAiChat => {
-            openai_chat::prepare(client_body, target, stream, skip, strip_images, dialect)
-        }
-        ProtocolId::OpenAiResponses => {
-            openai_responses::prepare(client_body, target, stream, skip, strip_images)
-        }
-        ProtocolId::AnthropicMessages => {
-            anthropic_messages::prepare(client_body, target, stream, skip, strip_images)
-        }
+    prepare_with_effort(
+        client_body,
+        target,
+        stream,
+        skip,
+        strip_images,
+        dialect,
+        &Value::Null,
+    )
+}
+
+/// Passthrough effort overrides only existing fields, after skip and forced-field checks.
+pub(crate) fn prepare_with_effort(
+    client_body: &Value,
+    target: &TargetView<'_>,
+    stream: bool,
+    skip: &[&str],
+    strip_images: bool,
+    dialect: openai_chat::ChatDialect,
+    effort: &Value,
+) -> Result<Prepared, ProtocolError> {
+    match target.protocol {
+        ProtocolId::OpenAiChat => openai_chat::prepare_with_effort(
+            client_body,
+            target,
+            stream,
+            skip,
+            strip_images,
+            dialect,
+            effort,
+        ),
+        ProtocolId::OpenAiResponses => openai_responses::prepare_with_effort(
+            client_body,
+            target,
+            stream,
+            skip,
+            strip_images,
+            effort,
+        ),
+        ProtocolId::AnthropicMessages => anthropic_messages::prepare_with_effort(
+            client_body,
+            target,
+            stream,
+            skip,
+            strip_images,
+            effort,
+        ),
         ProtocolId::Gemini => gemini::prepare(client_body, target, stream, skip),
         ProtocolId::OpenAiEmbeddings => embeddings::prepare(client_body, target, stream, skip),
         // Inbound Kiro never happens (no client path). As a translation target

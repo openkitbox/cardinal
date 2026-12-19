@@ -584,9 +584,6 @@ export class Gateway {
   importKiro(providerId: number, body: Record<string, unknown>): Promise<Record<string, unknown>> {
     return this.request<Record<string, unknown>>(`/api/providers/${providerId}/kiro-import`, { method: "POST", body: JSON.stringify(body) });
   }
-  importAntigravity(providerId: number, body: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return this.request<Record<string, unknown>>(`/api/providers/${providerId}/antigravity-import`, { method: "POST", body: JSON.stringify(body) });
-  }
   selectZcodeTeam(session: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
     return this.request<Record<string, unknown>>(`/api/zcode-logins/${encodeURIComponent(session)}/select`, {
       method: "POST",

@@ -3,6 +3,7 @@
 use crate::body_log::BodyLog;
 use crate::body_log::CapturedBodies;
 use serde_json::Value;
+use std::borrow::Cow;
 /// Payload logs are truncated: bodies can carry whole conversations.
 pub(super) const MAX_PAYLOAD_LOG_BYTES: usize = 64 * 1024;
 
@@ -63,7 +64,8 @@ pub(super) fn render_payload_bounded(body: &Value) -> RenderedPayload {
     let _ = serde_json::to_writer(&mut writer, body);
     // A cut can land inside a UTF-8 character; lossy decoding repairs the tail
     // (a stray U+FFFD in a diagnostic capture, never anything on the wire).
-    let text = String::from_utf8_lossy(&writer.buf).into_owned();
+    let text = String::from_utf8(writer.buf)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
     RenderedPayload {
         text,
         total_bytes: writer.total,
@@ -73,15 +75,16 @@ pub(super) fn render_payload_bounded(body: &Value) -> RenderedPayload {
 /// Cut a rendered payload down to the log-line cap. `total_bytes` is the FULL
 /// body size — the caller may have rendered a bounded prefix (see
 /// [`render_payload_bounded`]) while still owing the log the true total.
-pub(super) fn truncate_payload(text: &str, total_bytes: usize) -> String {
+pub(super) fn truncate_payload(text: &str, total_bytes: usize) -> Cow<'_, str> {
     if text.len() <= MAX_PAYLOAD_LOG_BYTES {
-        return text.to_string();
+        return Cow::Borrowed(text);
     }
-    let mut end = MAX_PAYLOAD_LOG_BYTES;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}… [truncated, {} bytes total]", &text[..end], total_bytes)
+    let end = text.floor_char_boundary(MAX_PAYLOAD_LOG_BYTES);
+    Cow::Owned(format!(
+        "{}… [truncated, {} bytes total]",
+        &text[..end],
+        total_bytes
+    ))
 }
 
 /// Diagnostic body capture of one in-flight request: the
@@ -111,8 +114,8 @@ pub(super) fn push_capture(
     // Credentials can ride inside the captured bodies (auth translations,
     // upstream error echoes): the payload log is operator-readable, so mask
     // secrets before they ever hit disk.
-    let request = crate::body_log::mask_secrets(&capture.request_text);
-    let response = response.map(|text| crate::body_log::mask_secrets(&text));
+    let request = crate::body_log::mask_secrets(capture.request_text);
+    let response = response.map(crate::body_log::mask_secrets);
     body_log.push(
         request_id,
         CapturedBodies {

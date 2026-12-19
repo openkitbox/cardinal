@@ -200,36 +200,50 @@ pub(super) fn is_deepseek_model(model: &str) -> bool {
 /// assistant message) flattens a string neighbour into a text part — the result
 /// stays a plain string whenever both sides are, so the common body keeps its
 /// exact shape.
-fn concat_content(into: Option<&Value>, from: Option<&Value>) -> Value {
-    let parts = |value: Option<&Value>| -> Vec<Value> {
-        match value {
-            Some(Value::String(text)) if !text.is_empty() => vec![Value::String(text.clone())],
-            Some(Value::Array(items)) => items.clone(),
-            _ => Vec::new(),
-        }
+fn concat_content(into: Value, from: Value) -> Value {
+    let parts = |value| match value {
+        Value::String(text) if !text.is_empty() => vec![Value::String(text)],
+        Value::Array(items) => items,
+        _ => Vec::new(),
     };
     let mut merged = parts(into);
     merged.extend(parts(from));
-    match merged.len() {
-        0 => Value::Null,
-        1 if merged[0].is_string() => merged.swap_remove(0),
-        _ if merged.iter().all(Value::is_string) => {
-            let text: String = merged.iter().filter_map(Value::as_str).collect();
-            Value::String(text)
-        }
-        _ => {
-            // Mixed shapes: a string beside an array becomes a text part, keeping the
-            // text before the parts it preceded.
-            let parts = merged
+    if merged.is_empty() {
+        return Value::Null;
+    }
+    if merged.iter().all(Value::is_string) {
+        let text: String = merged
+            .into_iter()
+            .filter_map(|item| match item {
+                Value::String(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        return Value::String(text);
+    }
+    // Mixed shapes: wrap strings as text parts in their original positions.
+    for item in &mut merged {
+        if item.is_string() {
+            *item = Value::Object(
+                [
+                    ("type".into(), Value::from("text")),
+                    ("text".into(), item.take()),
+                ]
                 .into_iter()
-                .flat_map(|item| match item {
-                    Value::String(text) => vec![serde_json::json!({"type": "text", "text": text})],
-                    other => vec![other],
-                })
-                .collect();
-            Value::Array(parts)
+                .collect(),
+            );
         }
     }
+    Value::Array(merged)
+}
+
+fn follows_tool_call(previous: &Value, current: &Value) -> bool {
+    current.get("role").and_then(Value::as_str) == Some("assistant")
+        && previous.get("role").and_then(Value::as_str) == Some("assistant")
+        && previous
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|calls| !calls.is_empty())
 }
 
 /// Read-only dry run for [`join_split_tool_call_turns`]: a join is pending
@@ -244,17 +258,9 @@ pub(super) fn join_split_tool_call_turns_pending(body: &Value) -> bool {
     let Some(messages) = body.get("messages").and_then(Value::as_array) else {
         return false;
     };
-    messages.windows(2).any(|pair| {
-        let [previous, current] = pair else {
-            return false;
-        };
-        current.get("role").and_then(Value::as_str) == Some("assistant")
-            && previous.get("role").and_then(Value::as_str) == Some("assistant")
-            && previous
-                .get("tool_calls")
-                .and_then(Value::as_array)
-                .is_some_and(|calls| !calls.is_empty())
-    })
+    messages
+        .windows(2)
+        .any(|pair| follows_tool_call(&pair[0], &pair[1]))
 }
 
 /// Join every assistant message that follows a call-bearing assistant message
@@ -283,74 +289,39 @@ pub(super) fn join_split_tool_call_turns(body: &mut Value) {
     let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
     };
-    // Walk with an index: a merged follower is removed from the array, so the
-    // position is re-examined rather than advanced — the merged message still
-    // carries the call and may precede another assistant turn.
-    let mut index = 1;
-    while index < messages.len() {
-        let follows_call = {
-            let (previous, current) = (&messages[index - 1], &messages[index]);
-            current.get("role").and_then(Value::as_str) == Some("assistant")
-                && previous.get("role").and_then(Value::as_str) == Some("assistant")
-                && previous
-                    .get("tool_calls")
-                    .and_then(Value::as_array)
-                    .is_some_and(|calls| !calls.is_empty())
+    // dedup_by passes the follower first and keeps the merged previous turn
+    // for comparison with the next message in the run.
+    messages.dedup_by(|follower, previous| {
+        if !follows_tool_call(previous, follower) {
+            return false;
+        }
+        let (Value::Object(previous), Value::Object(follower)) = (previous, follower) else {
+            return false;
         };
-        if !follows_call {
-            index += 1;
-            continue;
-        }
+        let mut follower = std::mem::take(follower);
+        let content = previous.entry("content").or_insert(Value::Null);
+        *content = concat_content(
+            content.take(),
+            follower.remove("content").unwrap_or_default(),
+        );
+        if let Some(Value::Array(calls)) = follower.remove("tool_calls")
+            && let Some(Value::Array(merged)) = previous.get_mut("tool_calls")
         {
-            let (left, right) = messages.split_at_mut(index - 1);
-            // Both slices are populated: `index` starts at 1 and stays below
-            // the array length. A non-object message cannot merge — unreachable
-            // for valid chat JSON; the follower is dropped there, the way the
-            // old rebuild loop dropped it, instead of panicking on it.
-            let previous = match left.last_mut().and_then(Value::as_object_mut) {
-                Some(object) => object,
-                None => {
-                    messages.remove(index);
-                    continue;
-                }
-            };
-            let follower = match right.first().and_then(Value::as_object) {
-                Some(object) => object,
-                None => {
-                    messages.remove(index);
-                    continue;
-                }
-            };
-            previous.insert(
-                "content".to_owned(),
-                concat_content(previous.get("content"), follower.get("content")),
-            );
-            if let Some(calls) = follower.get("tool_calls").and_then(Value::as_array) {
-                let mut merged = previous
-                    .get("tool_calls")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                merged.extend(calls.iter().cloned());
-                previous.insert("tool_calls".to_owned(), Value::Array(merged));
-            }
-            // The follower's thinking, if the joined-into message has none of its own.
-            let keeps_reasoning = previous
-                .get("reasoning_content")
-                .and_then(Value::as_str)
-                .is_some_and(|text| !text.is_empty());
-            if !keeps_reasoning && let Some(reasoning) = follower.get("reasoning_content") {
-                previous.insert("reasoning_content".to_owned(), reasoning.clone());
-            }
-            // Any other field the follower carried alone (a `name`, say) rides along.
-            for (key, value) in follower {
-                if !previous.contains_key(key) {
-                    previous.insert(key.clone(), value.clone());
-                }
-            }
+            merged.extend(calls);
         }
-        messages.remove(index);
-    }
+        // Keep the first non-empty reasoning and any fields unique to the follower.
+        let keeps_reasoning = previous
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.is_empty());
+        if !keeps_reasoning && let Some(reasoning) = follower.remove("reasoning_content") {
+            previous.insert("reasoning_content".to_owned(), reasoning);
+        }
+        for (key, value) in follower {
+            previous.entry(key).or_insert(value);
+        }
+        true
+    });
 }
 
 /// Whether any assistant turn carries non-empty `reasoning_content` —

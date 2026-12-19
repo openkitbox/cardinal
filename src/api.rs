@@ -11,7 +11,6 @@ use serde_json::Value;
 use crate::protocol::ProtocolId;
 use crate::relay::{self, RelayRequest};
 use crate::store::Principal;
-use crate::upstream::transport;
 
 fn retain_allowed_routes<T>(
     routes: &mut Vec<T>,
@@ -24,86 +23,8 @@ fn retain_allowed_routes<T>(
 /// Shared in-process state.
 pub struct AppState {
     pub pool: sqlx::PgPool,
-    pub transport: transport::Transport,
-    /// Wait for a dispatcher slot assignment before answering 429
-    /// ([gateway].queue_timeout_secs; at least one second).
-    pub queue_timeout: std::time::Duration,
-    /// Failover state: consecutive-failure counters + the last-candidate retry pause.
-    pub failover: Arc<relay::Failover>,
-    /// Per-user in-flight exposure counts (in-process; no DB, no persistence).
-    pub exposure: Arc<crate::exposure::Exposure>,
-    /// Centralized dispatcher for slot assignment.
-    pub dispatcher: tokio::sync::mpsc::UnboundedSender<crate::relay::dispatcher::DispatchEvent>,
-    /// Routing trace ring (last N dispatches), shared with relay dispatch and
-    /// the admin surface.
-    pub trace_ring: Arc<relay::trace::TraceRing>,
-    /// Diagnostic body ring (shared with relay dispatch and the admin surface).
-    pub body_log: crate::body_log::BodyLog,
-    /// Live-activity publisher (shared with relay dispatch).
-    pub activity: crate::activity::ActivitySink,
-    /// In-memory quota snapshots for Smart ordering.
-    pub smart_cache: relay::SmartCache,
-    /// In-memory session-affinity hints for candidate ordering. Process-local:
-    /// replicas keep independent pins, and a restart drops them.
-    pub sticky: relay::StickyPins,
-    /// Per-alias round-robin cursors for Rotate ordering.
-    pub rotate_cursors: relay::RotateCursors,
-    /// In-memory route/provider/key cache.
-    pub route_cache: relay::RouteCache,
-    /// In-memory cooldown cache.
-    pub rest_cache: relay::RestCache,
-    /// In-memory price cache.
-    pub price_cache: relay::PriceCache,
-    /// Process-wide bootstrap document shared by the admin surface and the
-    /// activity stream (see [`crate::admin_ops::AdminSnapshot`]).
-    pub admin_snapshot: crate::admin_ops::AdminSnapshot,
-    /// Per-key Kiro OIDC token manager: lazy refresh, single-flight per key and
-    /// write-back of the rotated bundle. The admin plane updates it on
-    /// credential replace/delete.
-    pub kiro_tokens: Arc<crate::upstream::KiroTokens>,
-    pub antigravity_tokens: Arc<crate::upstream::AntigravityTokens>,
-    /// Simulated Kiro prompt cache (remembered prompt prefixes).
-    pub prompt_cache: relay::PromptCache,
-    /// Per-key OpenCode account bearer manager, same contract; shared with model
-    /// and quota probing.
-    pub opencode_tokens: Arc<crate::upstream::OpencodeTokens>,
-    /// Per-key OpenAI Codex account bearer manager, same contract.
-    pub openai_tokens: Arc<crate::upstream::OpenaiTokens>,
-    pub codex_version: crate::upstream::codex_version::CodexClientVersion,
-    /// The stateless OpenAI issuer client shared by the token manager and the
-    /// admin surface's device-login flow.
-    pub openai_client: Arc<crate::openai::auth::Client>,
-    /// In-flight OpenAI device logins: the admin surface starts one, the GUI
-    /// polls it, an operator can cancel it.
-    pub openai_logins: crate::openai::login::OpenaiLogins,
-    /// Per-key Cursor bearer manager, same contract; shared with model probing.
-    pub cursor_tokens: Arc<crate::upstream::CursorTokens>,
-    /// Per-key WorkBuddy account bearer manager, shared with dispatch and probes.
-    pub workbuddy_tokens: Arc<crate::upstream::WorkbuddyTokens>,
-    /// The WorkBuddy browser-login client and session registry.
-    pub workbuddy_client: Arc<crate::workbuddy::Client>,
-    /// In-flight WorkBuddy browser logins.
-    pub workbuddy_logins: crate::workbuddy::WorkbuddyLogins,
-    /// The Cursor usage reconciler, shared with every settlement task.
-    pub cursor_usage: Arc<crate::upstream::CursorUsage>,
-    /// The stateless OpenCode Console client: one instance serves the login
-    /// flow, dispatch and probing (tokens are per-call arguments).
-    pub opencode_client: Arc<crate::opencode::auth::Client>,
-    /// In-flight OpenCode device logins: the admin surface starts one, the GUI
-    /// polls it, an operator can cancel it.
-    pub opencode_logins: crate::opencode::login::OpencodeLogins,
-    /// The Cursor browser-login client (stateless; the admin surface's login
-    /// flow is its only caller).
-    pub cursor_client: Arc<crate::cursor::Client>,
-    /// In-flight Cursor browser logins: started, polled and cancelled by the
-    /// admin surface.
-    pub cursor_logins: crate::cursor::CursorLogins,
-    /// Batch ledger writer: relay dispatch queues attempt rows here.
-    pub ledger: relay::LedgerWriter,
-    /// Cancelled once graceful shutdown has stopped the HTTP surface (shared
-    /// with relay dispatch; stream pumps settle on it).
-    pub server_stopped: tokio_util::sync::CancellationToken,
-    /// `[gateway].payloads`: relay mirrors request/response bodies into the log.
+    pub dispatch: relay::DispatchDeps,
+    pub admin: crate::admin_ops::Admin,
     pub payload_log: bool,
 }
 
@@ -127,9 +48,9 @@ async fn list_models(depot: &mut Depot, response: &mut Response) {
         .remove_typed::<Principal>()
         .expect("gateway_auth principal");
     let state = depot.get_typed::<Arc<AppState>>().expect("state");
-    let mut routes = state.route_cache.routes_with_kind();
+    let mut routes = state.dispatch.route_cache.routes_with_kind();
     retain_allowed_routes(&mut routes, &principal, |(route, _)| &route.alias);
-    let keys = state.route_cache.all_key_models();
+    let keys = state.dispatch.route_cache.all_key_models();
     let data: Vec<Value> = routes
         .iter()
         .map(|(route, chat_capable)| crate::models::route_model_object(route, &keys, *chat_capable))
@@ -168,7 +89,7 @@ enum BodyRead {
 /// open forever while the request never dispatches — observed on prod behind a
 /// tunnel as a request sitting "connecting" for minutes with zero dispatch.
 async fn read_json_body(request: &mut Request, state: &AppState) -> BodyRead {
-    let limits = state.transport.limits();
+    let limits = state.dispatch.transport.limits();
     request.set_secure_max_size(limits.max_json_bytes);
     let start = Instant::now();
     match tokio::time::timeout(limits.body_read, request.parse_json::<Value>()).await {
@@ -276,38 +197,7 @@ async fn relay_dispatch(
         session,
     };
 
-    let observability = relay::Observability {
-        body_log: &state.body_log,
-        activity: &state.activity,
-    };
-    let deps = relay::DispatchDeps {
-        pool: &state.pool,
-        transport: &state.transport,
-        queue_timeout: state.queue_timeout,
-        dispatcher: &state.dispatcher,
-        failover: &state.failover,
-        exposure: &state.exposure,
-        admin_snapshot: &state.admin_snapshot,
-        kiro_tokens: state.kiro_tokens.as_ref(),
-        prompt_cache: &state.prompt_cache,
-        opencode_tokens: state.opencode_tokens.as_ref(),
-        openai_tokens: state.openai_tokens.as_ref(),
-        codex_version: &state.codex_version,
-        cursor_tokens: state.cursor_tokens.as_ref(),
-        workbuddy_tokens: state.workbuddy_tokens.as_ref(),
-        antigravity_tokens: state.antigravity_tokens.as_ref(),
-        cursor_usage: &state.cursor_usage,
-        trace_ring: &state.trace_ring,
-        smart_cache: &state.smart_cache,
-        sticky: &state.sticky,
-        rotate_cursors: &state.rotate_cursors,
-        route_cache: &state.route_cache,
-        rest_cache: &state.rest_cache,
-        price_cache: &state.price_cache,
-        ledger: &state.ledger,
-        server_stopped: &state.server_stopped,
-    };
-    match relay::dispatch(&deps, &observability, request).await {
+    match relay::dispatch(&state.dispatch, request).await {
         relay::DispatchOutcome::Json { status, body } => {
             response.status_code(
                 StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
@@ -568,9 +458,9 @@ async fn list_gemini_models(depot: &mut Depot, response: &mut Response) {
         .remove_typed::<Principal>()
         .expect("gateway_auth principal");
     let state = depot.get_typed::<Arc<AppState>>().expect("state");
-    let mut routes = state.route_cache.chat_routes();
+    let mut routes = state.dispatch.route_cache.chat_routes();
     retain_allowed_routes(&mut routes, &principal, |route| &route.alias);
-    let keys = state.route_cache.all_key_models();
+    let keys = state.dispatch.route_cache.all_key_models();
     let data: Vec<Value> = routes
         .iter()
         .map(|route| crate::models::gemini_model_object(route, &keys))

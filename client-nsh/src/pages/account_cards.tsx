@@ -70,7 +70,7 @@ export function accounts(data?: Bootstrap, now = Date.now()): AccountView[] {
     });
 }
 export { providerTitle };
-const logos = { anthropic, commandcode, cursor, deepseek, gemini, antigravity: gemini, kimi, kiro, openai, opencode, workbuddy, glm: zhipu, zcode: zhipu } satisfies Record<BrandKey, unknown>;
+const logos = { anthropic, commandcode, cursor, deepseek, gemini, kimi, kiro, openai, opencode, workbuddy, glm: zhipu, zcode: zhipu } satisfies Record<BrandKey, unknown>;
 export function Brand(props: { name: string }): JSX.Element {
   const logo = computed(() => {
     const brand = brandForName(props.name);

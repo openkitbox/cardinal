@@ -1,9 +1,11 @@
 //! Model-string resolution into the candidate set (direct provider or route alias).
 
+use std::sync::Arc;
+
 use super::{candidates, route_cache, trace, weighted};
 use crate::store;
 use crate::translation::ir::Effort;
-use secrecy::SecretString;
+
 /// Model resolution: the client-supplied model string picks the candidate set.
 ///
 /// Two ways to call:
@@ -31,8 +33,8 @@ pub(super) enum Resolution {
         strategy: store::RouteStrategy,
         weighted: Option<weighted::Snapshot>,
         candidates: Vec<candidates::Candidate>,
-        /// Candidates excluded during expansion, with the reason.
-        excluded: Vec<(candidates::Candidate, trace::SkipReason)>,
+        /// Trace summaries only: excluded entries never retain key rows.
+        excluded: Vec<trace::CandidateTrace>,
         window_skipped: usize,
         secret_skipped: usize,
         /// 路由层固定 effort 档位(升序,解析自 `RouteRow.efforts`):
@@ -51,138 +53,51 @@ pub(super) enum Resolution {
     NoRoute,
 }
 
-/// Credentials now ride on the key rows themselves (0013). The branch is on
-/// `auth_kind` before the `api_key` emptiness check, because the two shapes are
-/// disjoint by construction:
-///
-/// * `static` — the row's plaintext key is the credential (unchanged);
-/// * `kiro_oidc` — the row's OAuth bundle is the credential and `api_key` is
-///   NULL. The access token inside that bundle rotates, so it is resolved per
-///   attempt by [`crate::upstream::KiroTokens`], not carried in the candidate:
-///   the candidate's placeholder secret is empty and never reaches the wire;
-/// * `opencode_oauth` — the same shape, resolved per attempt by
-///   [`crate::upstream::OpencodeTokens`];
-/// * `openai_oauth` — the same shape, resolved per attempt by
-///   [`crate::upstream::OpenaiTokens`];
-/// * `cursor_oauth` — the same shape, resolved per attempt by
-///   [`crate::upstream::CursorTokens`] (a `static` key on a Cursor provider is
-///   exchanged for a bearer by the same manager).
-/// * `workbuddy_oauth` — the same shape, resolved per attempt by
-///   [`crate::upstream::WorkbuddyTokens`]; a WorkBuddy key's account tokens are
-///   never carried in the candidate's placeholder secret.
-/// * `zcode_oauth` — the same shape, resolved per attempt by
-///   [`crate::upstream::ZcodeTokens`]; neither the ZCode JWT nor the derived PAT
-///   is ever carried in the candidate's placeholder secret.
-///
-/// A row missing the credential its `auth_kind` requires is dropped from
-/// candidacy with a warning — never cooled, since a missing credential is not an
-/// upstream failure.
-///
-/// Inactive rows (disabled or archived) are deliberately NOT dropped here: the
-/// expansion decides that, so a route entry naming a disabled account is
-/// reported as `SkipReason::Disabled` instead of vanishing as a dangling entry.
-pub(super) fn fetch_key_secrets(
-    keys: Vec<std::sync::Arc<crate::store::ProviderKeyRow>>,
-) -> (
-    Vec<(std::sync::Arc<crate::store::ProviderKeyRow>, SecretString)>,
-    usize,
-) {
-    let mut resolved = Vec::with_capacity(keys.len());
-    let mut skipped = 0usize;
-    for key in keys {
-        if key.auth_kind == "kiro_oidc" {
-            if key.kiro_oauth().is_some() {
-                resolved.push((key, SecretString::from(String::new())));
-            } else {
-                skipped += 1;
-                tracing::warn!(
-                    key_id = key.id,
-                    "Kiro provider key has no OAuth bundle; skipped"
-                );
-            }
-            continue;
+/// Check the required credential once per shared row. Static keys are borrowed
+/// at injection; OAuth tokens are resolved per attempt. Keep inactive rows so
+/// expansion can report them as disabled rather than dangling.
+fn filter_credentials(
+    mut keys: Vec<Arc<store::ProviderKeyRow>>,
+) -> (Vec<Arc<store::ProviderKeyRow>>, usize) {
+    let total = keys.len();
+    keys.retain(|key| {
+        let (valid, warning) = match key.auth_kind.as_str() {
+            "kiro_oidc" => (
+                key.kiro_oauth().is_some(),
+                "Kiro provider key has no OAuth bundle; skipped",
+            ),
+            "opencode_oauth" => (
+                key.opencode_oauth().is_some(),
+                "OpenCode provider key has no OAuth bundle; skipped",
+            ),
+            "openai_oauth" => (
+                key.openai_oauth().is_some(),
+                "OpenAI provider key has no OAuth bundle; skipped",
+            ),
+            "cursor_oauth" => (
+                key.cursor_oauth().is_some(),
+                "Cursor provider key has no OAuth bundle; skipped",
+            ),
+            "workbuddy_oauth" => (
+                key.workbuddy_oauth().is_some(),
+                "WorkBuddy provider key has no OAuth bundle; skipped",
+            ),
+            "zcode_oauth" => (
+                key.zcode_oauth().is_some(),
+                "ZCode provider key has no OAuth bundle; skipped",
+            ),
+            _ => (
+                key.api_key.is_some(),
+                "provider key has no api_key; skipped",
+            ),
+        };
+        if !valid {
+            tracing::warn!(key_id = key.id, "{warning}");
         }
-        if key.auth_kind == "opencode_oauth" {
-            if key.opencode_oauth().is_some() {
-                resolved.push((key, SecretString::from(String::new())));
-            } else {
-                skipped += 1;
-                tracing::warn!(
-                    key_id = key.id,
-                    "OpenCode provider key has no OAuth bundle; skipped"
-                );
-            }
-            continue;
-        }
-        if key.auth_kind == "openai_oauth" {
-            if key.openai_oauth().is_some() {
-                resolved.push((key, SecretString::from(String::new())));
-            } else {
-                skipped += 1;
-                tracing::warn!(
-                    key_id = key.id,
-                    "OpenAI provider key has no OAuth bundle; skipped"
-                );
-            }
-            continue;
-        }
-        if key.auth_kind == "cursor_oauth" {
-            if key.cursor_oauth().is_some() {
-                resolved.push((key, SecretString::from(String::new())));
-            } else {
-                skipped += 1;
-                tracing::warn!(
-                    key_id = key.id,
-                    "Cursor provider key has no OAuth bundle; skipped"
-                );
-            }
-            continue;
-        }
-        if key.auth_kind == "workbuddy_oauth" {
-            if key.workbuddy_oauth().is_some() {
-                resolved.push((key, SecretString::from(String::new())));
-            } else {
-                skipped += 1;
-                tracing::warn!(
-                    key_id = key.id,
-                    "WorkBuddy provider key has no OAuth bundle; skipped"
-                );
-            }
-            continue;
-        }
-        if key.auth_kind == "antigravity_oauth" {
-            if key.antigravity_oauth().is_some() {
-                resolved.push((key, SecretString::from(String::new())));
-            } else {
-                skipped += 1;
-                tracing::warn!(
-                    key_id = key.id,
-                    "Antigravity provider key has no OAuth bundle; skipped"
-                );
-            }
-            continue;
-        }
-        if key.auth_kind == "zcode_oauth" {
-            if key.zcode_oauth().is_some() {
-                resolved.push((key, SecretString::from(String::new())));
-            } else {
-                skipped += 1;
-                tracing::warn!(
-                    key_id = key.id,
-                    "ZCode provider key has no OAuth bundle; skipped"
-                );
-            }
-            continue;
-        }
-        match key.api_key.clone() {
-            Some(api_key) => resolved.push((key, SecretString::from(api_key))),
-            None => {
-                skipped += 1;
-                tracing::warn!(key_id = key.id, "provider key has no api_key; skipped");
-            }
-        }
-    }
-    (resolved, skipped)
+        valid
+    });
+    let skipped = total - keys.len();
+    (keys, skipped)
 }
 
 pub(super) fn resolve(
@@ -198,7 +113,7 @@ pub(super) fn resolve(
             && provider.enabled
         {
             let keys = route_cache.keys_for_provider(provider.id);
-            let (keys, secret_skipped) = fetch_key_secrets(keys);
+            let (keys, secret_skipped) = filter_credentials(keys);
             let (candidates, excluded) = candidates::expand_direct(provider, keys, upstream_model);
             return Ok(Resolution::Candidates {
                 alias: None,
@@ -225,15 +140,14 @@ pub(super) fn resolve(
         Some((route, weighted)) => {
             // One candidate per entry: each entry names its own account, so
             // the key set is just the entries' key ids (dangling ids drop out).
-            // Deduped: one account serving several models on this route is the
-            // normal case, and the cache would share its row and clone its
-            // secret once per entry before expansion discards all but one.
+            // Deduplicate so one account serving multiple models has its
+            // credential checked (and any missing credential counted) once.
             let mut key_ids: Vec<i64> = route.entries.iter().map(|entry| entry.key_id).collect();
             key_ids.sort_unstable();
             key_ids.dedup();
             let keys = route_cache.keys_by_ids(&key_ids);
-            let (keys, secret_skipped) = fetch_key_secrets(keys);
-            let mut provider_ids: Vec<i64> = keys.iter().map(|(key, _)| key.provider_id).collect();
+            let (keys, secret_skipped) = filter_credentials(keys);
+            let mut provider_ids: Vec<i64> = keys.iter().map(|key| key.provider_id).collect();
             provider_ids.sort_unstable();
             provider_ids.dedup();
             let providers = route_cache

@@ -1,74 +1,60 @@
 //! One relay attempt: preparation, send, status validation and response handoff.
 
+use super::candidates::Candidate;
 use super::dialects::{
-    ChatFixups, fill_missing_reasoning, fill_missing_reasoning_pending, is_opencode_upstream,
-    join_split_tool_call_turns, join_split_tool_call_turns_pending, opencode_headers,
+    ChatFixups, conversation_seed, fill_missing_reasoning, fill_missing_reasoning_pending,
+    is_deepseek_model, is_glm_upstream, is_opencode_upstream, join_split_tool_call_turns,
+    join_split_tool_call_turns_pending, vendor_thinking_off_fields,
 };
-use super::dispatch::RelayRequest;
+use super::dispatch::{DispatchDeps, RelayRequest};
 use super::payload::{PAYLOAD_TARGET, truncate_payload};
-use super::policy::service_tier_forced;
-use super::vendor_auth::{
-    cursor_auth_headers, cursor_requires_max_mode, opencode_auth_headers, wrap_antigravity_body,
-    zcode_auth_headers,
-};
+use super::policy::{service_tier_allowed, service_tier_forced};
+use super::vendor_auth::{Auth, cursor_auth_headers, cursor_requires_max_mode};
+use crate::store::ModelPrice;
 use crate::upstream::cursor_tokens::CursorBearer;
-use crate::upstream::zcode_tokens::ZcodeBearer;
 
 use super::prepare::EFFORT_TARGET;
 use super::prepare::{ClientIr, PreparedBody, WireTweaks, chat_dialect, prepare_translated};
 
 use super::streaming::{CursorHandle, RelayOutcome, StreamPump};
 
-use super::{PromptCache, ProtocolId};
+use super::ProtocolId;
 use super::{failover, optional, prompt_cache};
 use crate::capabilities;
 use crate::credentials::KeyCredential;
 use crate::openai_tier::OpenAiServiceTier;
 use crate::protocol::{self, ProtocolError, TargetView};
 use crate::translation;
-use crate::translation::effort_dial::EffortDial;
+
 use crate::translation::ir::Effort;
 use crate::upstream::ProxySpec;
-use crate::upstream::antigravity_tokens::AntigravityTokens;
 use crate::upstream::cursor_run;
-use crate::upstream::cursor_tokens::{CursorTokenError, CursorTokens};
-use crate::upstream::cursor_usage::CursorUsage;
-use crate::upstream::kiro_tokens::{self, KiroCallContext, KiroTokens};
-use crate::upstream::openai_tokens::OpenaiTokens;
-use crate::upstream::opencode_tokens::OpencodeTokens;
 use crate::upstream::transport;
-use crate::upstream::transport::Transport;
-use crate::upstream::zcode_tokens::ZcodeTokens;
 use serde_json::Value;
-
-/// WorkBuddy's front door reads this much of a request before refusing the
-/// sign-in. A larger refused request is reset without a response, so that
-/// transport failure needs the billing meter's second opinion too.
-const WORKBUDDY_EDGE_READS: usize = 2 * 1024 * 1024;
-
-/// Whether a WorkBuddy failure needs the billing meter's second opinion.
-/// `None` is a send failure, where only an oversized body gets asked about.
-fn workbuddy_billing_needed(status: Option<u16>, body_len: usize) -> bool {
-    matches!(status, Some(550)) || (status.is_none() && body_len > WORKBUDDY_EDGE_READS)
-}
 
 /// Execute one relay attempt (non-streaming and streaming share preparation and send; streaming only takes response headers).
 pub(super) async fn attempt(
     ctx: &AttemptContext<'_>,
-    target_model: &str,
+    price: Option<&ModelPrice>,
     request: &RelayRequest,
     client_ir: &mut ClientIr,
     request_id: &str,
     deadline: std::time::Instant,
     fresh_connection: bool,
 ) -> Result<RelayOutcome, failover::AttemptError> {
+    let cache_caller_key_id = request
+        .principal
+        .as_ref()
+        .filter(|_| {
+            ctx.capability.protocol == ProtocolId::Kiro && prompt_cache::prices_cache_reads(price)
+        })
+        .map(|principal| principal.key_id);
     if !request.stream {
         attempt_json(
             ctx,
-            target_model,
+            cache_caller_key_id,
             request,
             client_ir,
-            request_id,
             deadline,
             fresh_connection,
         )
@@ -76,7 +62,7 @@ pub(super) async fn attempt(
     } else {
         attempt_stream(
             ctx,
-            target_model,
+            cache_caller_key_id,
             request,
             client_ir,
             request_id,
@@ -87,169 +73,359 @@ pub(super) async fn attempt(
     }
 }
 
-/// Everything the Kiro token plane needs for one candidate: the key row (its
-/// stored bundle seeds the manager and its id keys the per-key lock), the
-/// gateway database (rereads and write-backs), the manager itself, and the
-/// simulated prompt cache (KAS reports no cached-token split).
-///
-/// Bundled as one optional field so every non-Kiro candidate pays nothing for
-/// it — and so the credential path reads as one thing at the construction site.
-#[derive(Clone, Copy)]
-pub(super) struct KiroDeps<'a> {
-    pub(super) key: &'a crate::store::ProviderKeyRow,
-    pub(super) pool: &'a sqlx::PgPool,
-    pub(super) tokens: &'a KiroTokens,
-    pub(super) prompt_cache: &'a PromptCache,
-    /// The gateway key that called, when this candidate takes part in the
-    /// simulated cache: a cached prefix is only ever read back by the caller
-    /// that sent it. `None` disables the cache (in-process calls, or a model
-    /// with no cache-read price, whose hit would bill as free input).
-    pub(super) cache_caller_key_id: Option<i64>,
+pub(super) enum Skip {
+    Invalid,
+    Unserved,
+    StreamRequired,
 }
 
-/// Everything the OpenCode token plane needs for one candidate: the key's id
-/// (the cache and gate key), the gateway database (rereads and the CAS
-/// write-back), and the manager itself.
-///
-/// Selected by the key's `auth_kind`, never by the upstream protocol: one
-/// account serves chat, messages and responses. Bundled as one optional field so
-/// a static candidate pays nothing for it.
-#[derive(Clone, Copy)]
-pub(super) struct OpencodeDeps<'a> {
-    pub(super) tokens: &'a OpencodeTokens,
-    pub(super) pool: &'a sqlx::PgPool,
-    pub(super) key_id: i64,
-}
-
-/// Everything the OpenAI Codex token plane needs for one candidate: the key's
-/// id (the cache and gate key), the gateway database (rereads and the CAS
-/// write-back) and the manager itself.
-///
-/// Selected by the key's `auth_kind`, like [`OpencodeDeps`]. Bundled as one
-/// optional field so a static candidate pays nothing for it.
-#[derive(Clone, Copy)]
-pub(super) struct OpenaiDeps<'a> {
-    pub(super) tokens: &'a OpenaiTokens,
-    pub(super) pool: &'a sqlx::PgPool,
-    pub(super) key_id: i64,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct WorkbuddyDeps<'a> {
-    pub(super) tokens: &'a crate::upstream::WorkbuddyTokens,
-    pub(super) pool: &'a sqlx::PgPool,
-    pub(super) key_id: i64,
-    pub(super) build: capabilities::Build,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct AntigravityDeps<'a> {
-    pub(super) tokens: &'a AntigravityTokens,
-    pub(super) pool: &'a sqlx::PgPool,
-    pub(super) key_id: i64,
-}
-
-/// Everything the Cursor credential plane needs for one candidate: the
-/// manager, the gateway database (bundle rereads and write-back), the key's id
-/// and the credential the row holds — a browser-login bundle, or a static API
-/// key the manager exchanges for a bearer. Selected by the upstream protocol:
-/// every Cursor Run authenticates through the manager, never with the row's
-/// secret on the wire.
-#[derive(Clone, Copy)]
-pub(super) struct CursorDeps<'a> {
-    pub(super) tokens: &'a CursorTokens,
-    pub(super) pool: &'a sqlx::PgPool,
-    pub(super) key_id: i64,
-    pub(super) credential: &'a KeyCredential<'a>,
-    /// The usage reconciler the settlement reads the dashboard with.
-    pub(super) usage: &'a std::sync::Arc<CursorUsage>,
-    pub(super) dns: crate::upstream::Dns,
-    /// The account's egress proxy, parsed once at the request boundary.
-    pub(super) proxy: Option<&'a ProxySpec>,
-}
-
-/// Everything the ZCode credential plane needs for one candidate: the shared
-/// manager, the key row's id, and the credential the row holds. Selected by
-/// `auth_kind`, so a static candidate pays nothing for it.
-#[derive(Clone, Copy)]
-pub(super) struct ZcodeDeps<'a> {
-    pub(super) tokens: &'a ZcodeTokens,
-    pub(super) pool: &'a sqlx::PgPool,
-    pub(super) key_id: i64,
-    pub(super) credential: &'a KeyCredential<'a>,
-    pub(super) dns: crate::upstream::Dns,
-    pub(super) proxy: Option<&'a ProxySpec>,
-}
-
-/// The unchanging surroundings of one dispatch attempt: transport, the chosen
-/// upstream capability, credential material, the learned-refusal registry, the
-/// vendor fixup fields this candidate's upstream must never see, and — for
-/// OpenCode upstreams — the conversation seed computed once per dispatch.
-/// Bundled so the attempt functions stay under clippy's argument ceiling.
+/// Decisions and borrows shared by all retries on the selected account.
 pub(super) struct AttemptContext<'a> {
-    pub(super) transport: &'a Transport,
-    pub(super) capability: &'a capabilities::Capability,
-    pub(super) provider_name: &'a str,
-    pub(super) base_url: &'a str,
-    pub(super) credential: &'a crate::providers::AuthSchemeMaterial<'a>,
-    pub(super) unfit: &'a optional::Unfit,
-    pub(super) provider_id: i64,
-    pub(super) dns: crate::upstream::Dns,
-    /// This candidate's egress proxy, parsed once at the resolve boundary.
-    /// Every account-level send (pooled, fresh, stream, bidi, token refresh)
-    /// uses this same value; failover rebuilds the context for the next candidate.
-    pub(super) proxy: Option<&'a ProxySpec>,
-    pub(super) vendor_skip: &'a [&'static str],
-    /// The conversation seed (the serialized first user message), computed once
-    /// per dispatch; `None` when no OpenCode or Codex upstream is in play.
-    /// OpenCode derives `x-opencode-session` from it, Codex its session headers.
+    pub(super) deps: &'a DispatchDeps,
+    pub(super) candidate: &'a Candidate,
+    pub(super) capability: capabilities::Capability,
+    pub(super) proxy: Option<ProxySpec>,
+    pub(super) exchange: Option<KeyCredential<'a>>,
     pub(super) session_seed: Option<&'a str>,
-    pub(super) codex_version: &'a crate::upstream::codex_version::CodexClientVersion,
-    /// This candidate's Chat-body adaptations (none for the common request).
-    pub(super) fixups: ChatFixups,
-    /// This candidate model's supported effort levels (ascending, named only);
-    /// `None` = unconstrained.
-    pub(super) supported_efforts: Option<&'a [Effort]>,
-    /// The vendor-declared default level, used to repair names outside the
-    /// closed vocabulary.
-    pub(super) default_effort: Option<Effort>,
-    /// The candidate model's declared context window. `None` = unknown, so the
-    /// response decoder must omit usage rather than invent it.
-    pub(super) context_window: Option<u64>,
-    /// Route-configured speed tier (already validated by the candidate loop).
-    pub(super) service_tier: OpenAiServiceTier,
-    /// 路由层固定 effort 档位;`None` = 直连或 legacy 路由(快照 clamp)。
-    pub(super) route_efforts: Option<&'a [Effort]>,
-    /// 当前候选 (provider, model family) 的 effort 方言。
-    pub(super) dial: EffortDial,
-    /// Kiro only: this candidate's token plumbing. `None` for every non-Kiro
-    /// protocol, which therefore never touches the token manager or PG.
-    pub(super) kiro: Option<KiroDeps<'a>>,
-    /// OpenCode account rows only: this candidate's bearer plumbing. `None` for
-    /// every static key, so those never touch the token manager or PG.
-    pub(super) opencode: Option<OpencodeDeps<'a>>,
-    /// OpenAI Codex account rows only: this candidate's bearer plumbing. `None`
-    /// for every static key. Its presence also selects the Codex body
-    /// adaptation (forced `store`/`stream`, defaulted `instructions`).
-    pub(super) openai: Option<OpenaiDeps<'a>>,
-    /// WorkBuddy account rows only: this candidate's bearer plumbing.
-    pub(super) workbuddy: Option<WorkbuddyDeps<'a>>,
-    /// WorkBuddy provider build, present for both static and OAuth rows.
     pub(super) workbuddy_build: Option<capabilities::Build>,
-    /// Static WorkBuddy key; OAuth candidates resolve their bearer in the manager.
-    pub(super) workbuddy_key: Option<&'a str>,
-    pub(super) antigravity: Option<AntigravityDeps<'a>>,
-    /// Cursor upstreams only: this candidate's bearer plumbing.
-    pub(super) cursor: Option<CursorDeps<'a>>,
-    /// ZCode account rows only: this candidate's PAT/JWT plumbing. `None` on
-    /// every static key, which keeps the ordinary auth scheme untouched.
-    pub(super) zcode: Option<ZcodeDeps<'a>>,
+    vendor_skip: &'static [&'static str],
+    fixups: ChatFixups,
+    route_efforts: Option<&'a [Effort]>,
+    public_api: bool,
+}
+impl<'a> AttemptContext<'a> {
+    pub(super) fn select(
+        deps: &'a DispatchDeps,
+        candidate: &'a Candidate,
+        request: &RelayRequest,
+        route_efforts: Option<&'a [Effort]>,
+        session_seed: &'a mut Option<String>,
+    ) -> Result<Self, Skip> {
+        let protocol = request.protocol;
+        let provider = &candidate.provider;
+        let target_model = candidate.upstream_model.as_str();
+        // Parse the account's proxy once at the resolve boundary; the parsed
+        // spec is borrowed by AttemptContext and every send on this candidate.
+        let proxy = candidate.proxy();
+        // Per-candidate protocol selection, passthrough-first: an exact protocol
+        // match relays natively at the capability's endpoint; otherwise the
+        // capability table's preferred translation target (a candidate that can
+        // do neither is skipped — translation makes a candidate usable, never
+        // reorders them). Anthropic rows carrying `claude_only` (aggregator
+        // vendors) additionally gate on Claude model ids.
+        let caps = capabilities::capabilities(
+            &provider.name,
+            &provider.protocol,
+            &provider.base_url,
+            &provider.auth_scheme,
+        );
+        // The public OpenAI API serves this gateway exclusively through
+        // Responses; Chat clients take the existing Chat→Responses translation.
+        // Only the capability selection changes — the client's protocol and
+        // body stay untouched.
+        let public_api = capabilities::openai::is_public_api(&provider.name, &provider.base_url);
+        let client_protocol = if protocol == ProtocolId::OpenAiChat && public_api {
+            ProtocolId::OpenAiResponses
+        } else {
+            protocol
+        };
+        let Some(capability) = capabilities::select(&caps, client_protocol, target_model) else {
+            if caps.is_empty() {
+                tracing::warn!(
+                    "provider {} has an invalid protocol or credential scheme; skipping candidate",
+                    provider.name
+                );
+            } else {
+                tracing::info!(
+                    provider = provider.name.as_str(),
+                    key = candidate.key.label.as_str(),
+                    "no capability serves the {} protocol; skipping candidate",
+                    client_protocol.as_str()
+                );
+            }
+            return Err(if caps.is_empty() {
+                Skip::Invalid
+            } else {
+                Skip::Unserved
+            });
+        };
+        // Gemini bakes the upstream model into the URL; substitute the pattern's
+        // `{model}` placeholder now that the candidate's target model is known.
+        let capability = capabilities::resolve_for_model(capability, target_model);
+        let workbuddy_build = capabilities::Build::of(&provider.name);
+        if let Some(build) = workbuddy_build {
+            let allowed = reqwest::Url::parse(&capability.endpoint)
+                .ok()
+                .and_then(|url| {
+                    url.host_str()
+                        .map(|host| capabilities::workbuddy::host_allowed(build, host))
+                })
+                .unwrap_or(false);
+            if !allowed {
+                tracing::warn!(
+                    provider = provider.name.as_str(),
+                    key = candidate.key.label.as_str(),
+                    "WorkBuddy endpoint host is not allowed; skipping candidate"
+                );
+                return Err(Skip::Unserved);
+            }
+        }
+        // A ChatGPT Codex account's key kind decides (one provider row can hold
+        // many accounts). The backend only streams, and the gateway does not
+        // aggregate its SSE into a JSON reply: a non-streaming client cannot be
+        // served here, so this candidate is skipped like any unservable one.
+        let codex = candidate.key.auth_kind == "openai_oauth";
+        let service_tier_supported = candidate.service_tier_supported(public_api);
+        // A configured tier is a contract with two specific exits. A candidate
+        // that cannot satisfy it is dropped here, like any other unservable
+        // candidate, so later candidates still get their turn. This is a
+        // configuration mismatch, not a vendor outage: no cooldown (`unserved`).
+        if !service_tier_allowed(
+            candidate.service_tier,
+            public_api,
+            codex,
+            service_tier_supported,
+        ) {
+            tracing::warn!(
+                provider = provider.name.as_str(),
+                key = candidate.key.label.as_str(),
+                model = target_model,
+                "service tier is not supported by this upstream; skipping candidate"
+            );
+            return Err(Skip::Invalid);
+        }
+        if codex && !request.stream {
+            tracing::info!(
+                provider = provider.name.as_str(),
+                key = candidate.key.label.as_str(),
+                "the Codex backend only streams; skipping candidate for a non-streaming request"
+            );
+            return Err(Skip::StreamRequired);
+        }
+        if codex && !capabilities::codex::is_backend_endpoint(&capability.endpoint) {
+            // Fail closed: the bearer is minted for ChatGPT and goes nowhere else.
+            tracing::warn!(
+                provider = provider.name.as_str(),
+                key = candidate.key.label.as_str(),
+                "an OpenAI OAuth key is attached to a provider outside the ChatGPT backend; skipping candidate"
+            );
+            return Err(Skip::Unserved);
+        }
+        if session_seed.is_none()
+            && (codex || is_opencode_upstream(&capability.endpoint) || workbuddy_build.is_some())
+        {
+            *session_seed = Some(conversation_seed(&request.body));
+        }
+        let exchange = if candidate.key.auth_kind == "zcode_oauth" {
+            let Some(bundle) = candidate.key.zcode_oauth() else {
+                tracing::warn!(
+                    key_id = candidate.key.id,
+                    "ZCode provider key has no OAuth bundle; skipping candidate"
+                );
+                return Err(Skip::Unserved);
+            };
+            Some(KeyCredential::ZcodeOauth(bundle))
+        } else if capability.protocol == ProtocolId::Cursor {
+            Some(match candidate.key.cursor_oauth() {
+                Some(bundle) => KeyCredential::CursorOauth(bundle),
+                None => KeyCredential::Static(candidate.credential()),
+            })
+        } else {
+            None
+        };
+        // Zhipu GLM passthrough fixup: the 5.x always-thinking models reject
+        // `thinking: {"type": "disabled"}` (HTTP 400, code 1210 — "该模型始终思考，
+        // 不支持关闭思考；请使用 low、high 或 max"). The field never reaches the
+        // wire: prepare omits it for this candidate via the skip list (no body
+        // copy). Per candidate: a later non-glm candidate must see the client's
+        // original body — it does; the tree is never touched.
+        let vendor_skip = if codex {
+            // The Codex backend refuses sampling controls and output caps.
+            capabilities::codex::SKIP_FIELDS
+        } else {
+            vendor_thinking_off_fields(
+                &provider.name,
+                &provider.base_url,
+                target_model,
+                protocol,
+                capability.protocol,
+                &request.body,
+            )
+        };
+        if !vendor_skip.is_empty() {
+            tracing::info!(
+                provider = provider.name.as_str(),
+                model = target_model,
+                "always-thinking upstream: stripped thinking field"
+            );
+        }
+        // Chat upstreams only (the native anthropic surface's behavior is
+        // unverified, so it keeps the client's encoding), and candidate-scoped: a
+        // non-GLM, non-DeepSeek sibling in the same route sees the client's original
+        // body untouched.
+        let fixups = ChatFixups {
+            strip_glm_images: capability.protocol == ProtocolId::OpenAiChat
+                && is_glm_upstream(&provider.name, &provider.base_url),
+            // Any candidate serving a DeepSeek model — the official API, OpenCode
+            // Go/Zen, Command Code, a later reseller — obeys the same thinking dialect
+            // (see [`is_deepseek_model`]).
+            deepseek_dialect: capability.protocol == ProtocolId::OpenAiChat
+                && is_deepseek_model(target_model),
+        };
+        Ok(Self {
+            deps,
+            candidate,
+            capability,
+            proxy,
+            exchange,
+            session_seed: session_seed.as_deref(),
+            workbuddy_build,
+            vendor_skip,
+            fixups,
+            route_efforts,
+            public_api,
+        })
+    }
+
+    pub(super) fn codex(&self) -> bool {
+        self.candidate.key.auth_kind == "openai_oauth"
+    }
+
+    pub(super) async fn classify_failure(
+        &self,
+        error: &failover::AttemptError,
+    ) -> failover::Failure {
+        let candidate = self.candidate;
+        let provider = &candidate.provider;
+        let key_id = candidate.rest_key();
+        let DispatchDeps {
+            pool,
+            transport,
+            opencode_tokens,
+            smart_cache,
+            activity,
+            failover,
+            opencode_refresh,
+            ..
+        } = self.deps;
+        let proxy = &self.proxy;
+        let mut failure = failover::classify(error);
+        // Every key-blaming failure advances the generation before any
+        // await in the error path, so an in-flight success that started
+        // earlier cannot clear the newer streak (Quota/Credit/Unserved
+        // and coalesced Rate included).
+        let mut failure_marked = false;
+        if failure.marks_failure_generation() {
+            failover.failures().mark_failure(key_id);
+            failure_marked = true;
+        }
+        // OpenCode Go OAuth 429s ask the vendor's exact console status
+        // before finalizing the failure: an exhausted window earns a
+        // trusted quota rest at its real reset, while a healthy status
+        // proves the refusal is a short rate/concurrency limit (not a
+        // body-word quota rest). The shared quota probe path owns the
+        // credential, parser, persistence and SmartCache update.
+        if error.is_rate_limited()
+            && candidate.key.auth_kind == "opencode_oauth"
+            && crate::quota::is_opencode_go(&provider.name, &provider.base_url)
+        {
+            let refreshed = crate::quota::refresh_opencode_go_status(
+                crate::quota::OpencodeProbeInput {
+                    pool,
+                    transport,
+                    tokens: opencode_tokens,
+                    key_id,
+                    provider_name: &provider.name,
+                    base_url: &provider.base_url,
+                    dns: provider.dns,
+                    proxy: proxy.as_ref(),
+                },
+                smart_cache,
+                activity,
+                opencode_refresh,
+            )
+            .await;
+            let retry_after = error
+                .retry_after_duration()
+                .and_then(|d| jiff::SignedDuration::try_from(d).ok());
+            let short_failure = failover::rate_failure_for_429(error).unwrap_or(failure);
+            failure = failover::refine_opencode_go_failure(
+                failure,
+                refreshed.status,
+                refreshed.quota.as_ref(),
+                refreshed.active_until,
+                retry_after,
+                short_failure,
+                jiff::Timestamp::now(),
+            );
+        }
+        if !failure_marked && failure.marks_failure_generation() {
+            failover.failures().mark_failure(key_id);
+        }
+        // A quota refusal with no word of when (static keys only):
+        // ask the vendor's own quota endpoint whether a window
+        // reports its reset — rest to that instead of re-probing
+        // every 15 minutes for the rest of the month.
+        if matches!(
+            failure,
+            failover::Failure::Quota {
+                reset_until: None,
+                ..
+            }
+        ) && let Some(api_key) = candidate.key.api_key.as_deref()
+        {
+            let reset = probe_quota_reset(
+                provider.name.as_str(),
+                provider.base_url.as_str(),
+                api_key,
+                provider.dns,
+                transport,
+                proxy.as_ref(),
+            )
+            .await;
+            failure = failover::Failure::Quota {
+                reset_until: reset,
+                source: failover::QuotaResetSource::Body,
+            };
+        }
+        failure
+    }
+}
+
+/// Ask the vendor's quota endpoint when a quota-refused key's window resets.
+/// The binding constraint is the latest-stated reset among the windows — a
+/// monthly exhaustion outlasts the weekly one. This fallback is for static
+/// keys only: an OAuth row has no api_key, and OpenCode Go OAuth 429s refresh
+/// through the shared token manager instead. `None` = no source, probe
+/// failure, or no forward-looking reset; the caller then rests the default.
+async fn probe_quota_reset(
+    provider_name: &str,
+    base_url: &str,
+    api_key: &str,
+    dns: crate::upstream::Dns,
+    transport: &crate::upstream::transport::Transport,
+    proxy: Option<&ProxySpec>,
+) -> Option<jiff::Timestamp> {
+    let quota = crate::quota::fetch_quota(
+        provider_name,
+        base_url,
+        api_key,
+        None,
+        dns,
+        transport,
+        proxy,
+    )
+    .await?;
+    let now = jiff::Timestamp::now();
+    let reset = super::smart::exhausted_reset(&quota.windows, now)?;
+    tracing::info!(provider = provider_name, %reset, "quota refused: resting until the vendor's stated window reset");
+    Some(reset)
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct SendContext<'a> {
-    request_id: &'a str,
+struct SendContext {
     stream: bool,
+    cache_caller_key_id: Option<i64>,
     deadline: std::time::Instant,
     fresh_connection: bool,
 }
@@ -262,178 +438,40 @@ pub(super) struct SendContext<'a> {
 /// know (Mistral's extra_forbidden for OpenCode's `store`) is
 /// asked again without the fields it named, and the refusal is remembered in
 /// `unfit` so later requests pre-strip instead of paying the round-trip.
-pub(super) async fn send_attempt(
+async fn send_attempt(
     ctx: &AttemptContext<'_>,
     target_model: &str,
     request: &RelayRequest,
     client_ir: &mut ClientIr,
-    send: SendContext<'_>,
+    send: SendContext,
 ) -> Result<Sent, failover::AttemptError> {
     let SendContext {
-        request_id,
         stream,
         deadline,
         fresh_connection,
+        cache_caller_key_id,
     } = send;
-    let AttemptContext {
-        transport,
-        capability,
-        provider_name,
-        base_url,
-        credential,
-        unfit,
-        provider_id,
-        dns,
-        proxy,
-        vendor_skip,
-        session_seed,
-        codex_version,
-        fixups,
-        supported_efforts,
-        default_effort,
-        // Only the response decoders read the window; the request path never needs it.
-        context_window: _,
-        route_efforts,
-        dial,
-        service_tier,
-        kiro,
-        opencode,
-        openai,
-        workbuddy,
-        workbuddy_build,
-        workbuddy_key,
-        antigravity,
-        cursor,
-        zcode,
-    } = *ctx;
-    let codex_version = openai.map(|_| codex_version.current());
-    // matches the client protocol, translation target otherwise.
+    let candidate = ctx.candidate;
+    let provider = &candidate.provider;
+    let provider_name = provider.name.as_str();
+    let provider_id = provider.id;
+    let dns = provider.dns;
+    let proxy = ctx.proxy.as_ref();
+    let transport = &ctx.deps.transport;
+    let unfit = ctx.deps.failover.unfit();
+    let capability = &ctx.capability;
     let protocol = capability.protocol;
-    // A Cursor Run authenticates with a bearer the manager produced from the
-    // row's credential (a login bundle refreshed under the key's gate, or an
-    // API key exchanged once and cached); the row's own secret never goes on
-    // the wire. A missing plumbing for a Cursor upstream is a wiring fault,
-    // reported as a missing credential rather than sent unauthenticated.
-    let cursor_bearer = match (protocol, cursor) {
-        (ProtocolId::Cursor, Some(deps)) => Some(
-            deps.tokens
-                .resolve(deps.pool, deps.key_id, deps.credential, dns, proxy)
-                .await
-                .map_err(failover::AttemptError::CursorTokenError)?,
-        ),
-        (ProtocolId::Cursor, None) => {
-            return Err(failover::AttemptError::CursorTokenError(
-                CursorTokenError::Missing,
-            ));
-        }
-        _ => None,
-    };
-    // A ZCode account authenticates with a PAT (paid plans) or with the ZCode
-    // JWT (Start Plan). The row's own secret is NULL and never reaches the wire.
-    let mut zcode_bearer = match zcode {
-        Some(deps) => Some(
-            deps.tokens
-                .resolve(
-                    deps.pool,
-                    deps.key_id,
-                    deps.credential,
-                    deps.dns,
-                    deps.proxy,
-                )
-                .await
-                .map_err(failover::AttemptError::ZcodeTokenError)?,
-        ),
-        None => None,
-    };
-    // Kiro: one logical call per dispatch attempt (the reference's one
-    // `execute()`). The invocation id and attempt counter live here, outside
-    // the send/re-prepare loop, so an optional-field strip re-prepare advances
-    // the attempt instead of presenting the upstream with an invocation it has
-    // never seen. A failover to the next candidate enters this function again
-    // and therefore starts a new logical call.
+    let vendor_skip = ctx.vendor_skip;
+    let fixups = ctx.fixups;
+    let dial = capabilities::effort_dial(provider_name, target_model);
+    let supported_efforts = candidate.supported_efforts.as_deref();
+    let default_effort = candidate.default_effort;
+    let route_efforts = ctx.route_efforts;
+    let workbuddy_build = ctx.workbuddy_build;
+    let service_tier = candidate.service_tier;
+    let mut auth = Auth::resolve(ctx).await?;
     let kas_call = (protocol == ProtocolId::Kiro).then(crate::kiro::KasCall::default);
-    // Kiro's bearer rotates, so it is resolved per attempt. A still-fresh token
-    // costs one lock acquisition and no I/O; a stale one refreshes under the
-    // key's lock (single-flight) and persists the rotated bundle. The KAS
-    // body's `profileArn` comes from the same live bundle, so a refresh that
-    // moved the account identity is reflected before the body is prepared.
-    let mut kiro_call: Option<KiroCallContext> = match (protocol, kiro) {
-        (ProtocolId::Kiro, Some(deps)) => {
-            // The manager pins the destination to the credential's own runtime
-            // host before and after resolving it; fail closed on a mismatch.
-            let call = deps
-                .tokens
-                .access_token_for_endpoint(deps.pool, deps.key, &capability.endpoint, dns, proxy)
-                .await
-                .map_err(failover::AttemptError::KiroTokenError)?;
-            Some(call)
-        }
-        (ProtocolId::Kiro, None) => {
-            return Err(failover::AttemptError::KiroTokenError(
-                kiro_tokens::KiroTokenError::MissingCredential,
-            ));
-        }
-        _ => None,
-    };
-    // The account identity the prepared body carries (updated if a 401 refresh
-    // rotates it mid-attempt). Owned: the call context it came from is replaced
-    // by the refresh, while the strip round still prepares from this copy.
-    let mut kiro_profile_arn = kiro_call.as_ref().and_then(|call| call.profile_arn.clone());
-    // An OpenCode account bearer rotates on the console's schedule, so it is
-    // resolved per attempt: one cache lookup while the bundle is fresh, a
-    // single-flight refresh otherwise. The row's own credential never carries it
-    // (an `opencode_oauth` row's `api_key` is NULL).
-    let mut opencode_bundle = match opencode {
-        Some(deps) => Some(
-            deps.tokens
-                .resolve(deps.pool, deps.key_id, proxy)
-                .await
-                .map_err(failover::AttemptError::OpencodeTokenError)?,
-        ),
-        None => None,
-    };
-    // An OpenAI Codex account bearer is resolved per attempt the same way.
-    let mut openai_bundle = match openai {
-        Some(deps) => Some(
-            deps.tokens
-                .resolve(deps.pool, deps.key_id, proxy)
-                .await
-                .map_err(failover::AttemptError::OpenaiTokenError)?,
-        ),
-        None => None,
-    };
-    let mut workbuddy_bundle = match workbuddy {
-        Some(deps) => Some(
-            deps.tokens
-                .resolve_with_build(deps.pool, deps.key_id, dns, deps.build, proxy)
-                .await
-                .map_err(failover::AttemptError::WorkbuddyTokenError)?,
-        ),
-        None => None,
-    };
-    let mut antigravity_bundle = match antigravity {
-        Some(deps) => Some(
-            deps.tokens
-                .resolve(deps.pool, deps.key_id, proxy)
-                .await
-                .map_err(|_| {
-                    failover::AttemptError::Protocol(ProtocolError::UpstreamAuthenticationFailed)
-                })?,
-        ),
-        None => None,
-    };
-    if capability.protocol == ProtocolId::Gemini
-        && capability.endpoint.contains("v1internal:")
-        && antigravity_bundle
-            .as_ref()
-            .is_none_or(|bundle| bundle.project_id.trim().is_empty())
-    {
-        return Err(failover::AttemptError::Protocol(
-            ProtocolError::UnsupportedApi,
-        ));
-    }
-    let public_api = capabilities::openai::is_public_api(provider_name, base_url);
-    let Some(forced) = service_tier_forced(service_tier, public_api, openai.is_some()) else {
+    let Some(forced) = service_tier_forced(service_tier, ctx.public_api, ctx.codex()) else {
         return Err(failover::AttemptError::Protocol(
             ProtocolError::UnsupportedApi,
         ));
@@ -445,7 +483,7 @@ pub(super) async fn send_attempt(
         upstream_model: target_model,
         kas_call: kas_call.as_ref(),
         forced,
-        required: if openai.is_some() {
+        required: if ctx.codex() {
             capabilities::codex::REQUIRED_FIELDS
         } else {
             &[]
@@ -476,64 +514,43 @@ pub(super) async fn send_attempt(
     //   are structural, so they are detected read-only first and materialized
     //   as ONE owned copy only when either has real work; the edits then land
     //   in place.
-    let mut adapted_body: Option<std::borrow::Cow<'_, Value>> = None;
+    let mut passthrough_body = std::borrow::Cow::Borrowed(&request.body);
     if fixups.deepseek_dialect
         && (join_split_tool_call_turns_pending(&request.body)
             || fill_missing_reasoning_pending(&request.body))
     {
-        let body = adapted_body
-            .get_or_insert(std::borrow::Cow::Borrowed(&request.body))
-            .to_mut();
+        let body = passthrough_body.to_mut();
         join_split_tool_call_turns(body);
         fill_missing_reasoning(body);
     }
-    // Passthrough carries the client's own wire shape — no IR to normalize.
-    // Even without a snapshot, the dial is scrubbed against the closed
-    // vocabulary: aliases become canonical names and unknown/off values are
-    // repaired to the vendor's own markers, so a strict upstream never sees a
-    // name it would 400 on. Plan read-only first and materialize one owned
-    // copy only when a rewrite is due (same Cow discipline as the fixups).
-    let mut clamp_note: Option<(String, String)> = None;
+    // Apply only the planned leaves to an empty value, never to the history.
+    // Re-prepares reuse the same candidate-specific effort and diagnostic.
+    let mut effort = Value::Null;
     if request.protocol == protocol {
-        let current: &Value = adapted_body
-            .as_ref()
-            .map_or(&request.body, std::borrow::Cow::as_ref);
         let effort_target = translation::effort_clamp::EffortTarget {
             route: route_efforts,
             snapshot: supported_efforts.unwrap_or(&[]),
             default: default_effort.unwrap_or(Effort::Medium),
             dial,
         };
-        let rewrites = translation::effort_clamp::plan(protocol, current, &effort_target);
-        if !rewrites.is_empty() {
-            let body = adapted_body
-                .get_or_insert(std::borrow::Cow::Borrowed(&request.body))
-                .to_mut();
-            clamp_note = translation::effort_clamp::apply(body, &rewrites);
+        let rewrites = translation::effort_clamp::plan(protocol, &passthrough_body, &effort_target);
+        if let Some((from, to)) = translation::effort_clamp::apply(&mut effort, &rewrites) {
+            tracing::info!(
+                target: EFFORT_TARGET,
+                model = target_model,
+                provider_id,
+                from,
+                to,
+                "effort normalized for upstream"
+            );
         }
     }
-    if let Some((from, to)) = &clamp_note {
-        tracing::info!(
-            target: EFFORT_TARGET,
-            model = target_model,
-            provider_id,
-            from,
-            to,
-            "effort normalized for upstream"
-        );
-    }
-    let passthrough_body: &Value = adapted_body
-        .as_ref()
-        .map_or(&request.body, std::borrow::Cow::as_ref);
     // Kiro: the scope a simulated cache read is confined to (account, caller,
     // upstream model); `None` keeps every other attempt out of the cache.
-    let prompt_scope = kiro.and_then(|deps| {
-        deps.cache_caller_key_id
-            .map(|caller_key_id| prompt_cache::Scope {
-                account_key_id: deps.key.id,
-                caller_key_id,
-                model: target_model,
-            })
+    let prompt_scope = cache_caller_key_id.map(|caller_key_id| prompt_cache::Scope {
+        account_key_id: candidate.key.id,
+        caller_key_id,
+        model: target_model,
     });
     // Only the first preparation digests the prompt: a re-prepare strips
     // optional fields or rotates the profile, neither of which is prompt, so it
@@ -543,9 +560,8 @@ pub(super) async fn send_attempt(
                        prompt_scope: Option<prompt_cache::Scope<'_>>,
                        cursor_max_mode: bool| {
         if request.protocol == protocol {
-            protocol::prepare(
-                protocol,
-                passthrough_body,
+            protocol::prepare_with_effort(
+                &passthrough_body,
                 &target,
                 stream,
                 fields,
@@ -553,10 +569,12 @@ pub(super) async fn send_attempt(
                 chat_dialect(
                     provider_name,
                     target_model,
-                    passthrough_body,
+                    &passthrough_body,
                     workbuddy_build.is_some(),
                     protocol,
+                    &effort,
                 ),
+                &effort,
             )
             .map(|prepared| PreparedBody {
                 prepared,
@@ -582,6 +600,7 @@ pub(super) async fn send_attempt(
                         &request.body,
                         workbuddy_build.is_some(),
                         protocol,
+                        &Value::Null,
                     ),
                     kiro_profile_arn: profile_arn,
                     prompt_scope,
@@ -591,24 +610,17 @@ pub(super) async fn send_attempt(
         }
     };
     let PreparedBody {
-        prepared,
+        mut prepared,
         prompt_prefix,
-    } = prepare(&skip, kiro_profile_arn.as_deref(), prompt_scope, false)
+    } = prepare(&skip, auth.profile_arn(), prompt_scope, false)
         .map_err(failover::AttemptError::Protocol)?;
-    let mut prepared = wrap_antigravity_body(
-        prepared,
-        antigravity_bundle.as_deref(),
-        request_id,
-        target_model,
-    )
-    .map_err(failover::AttemptError::Protocol)?;
     // Cursor: two HTTP legs driven as one Run, with its own retry rules (no
     // optional-field strips — the body is protobuf the kernel wrote), so it
     // leaves the HTTP loop below.
-    if let (Some(bearer), Some(deps)) = (cursor_bearer, cursor) {
+    if let Auth::Cursor(credential, bearer) = auth {
         return send_cursor(
-            transport,
-            deps,
+            ctx,
+            credential,
             bearer,
             prepared,
             |max_mode| {
@@ -620,79 +632,10 @@ pub(super) async fn send_attempt(
         )
         .await;
     }
-    // OpenCode's gateway (Zen or Go) refuses requests that name no conversation
-    // (400 MissingSessionID), so its header family rides beside the credential.
-    // The session seed derives from the first user message — top-level field
-    // strips never move it — and was computed once per dispatch.
-    // Kiro's Authorization is the call-context bearer; the row's own credential
-    // (the static-scheme placeholder, or a secret an operator typed on a Kiro
-    // row) never goes upstream. The same holds for an OpenCode account row, whose
-    // bearer is the resolved bundle's access token.
-    let mut headers = if let Some(bearer) = zcode_bearer.as_deref() {
-        zcode_auth_headers(bearer)
-    } else if let Some(bundle) = antigravity_bundle.as_deref() {
-        vec![
-            ("authorization", format!("Bearer {}", bundle.access_token)),
-            ("x-goog-user-project", bundle.project_id.clone()),
-        ]
-    } else if let Some(build) = workbuddy_build {
-        match (workbuddy_bundle.as_deref(), workbuddy_key) {
-            (Some(bundle), _) => capabilities::workbuddy_headers(
-                build,
-                capabilities::WorkbuddyCredential::Account {
-                    access_token: &bundle.access_token,
-                    uid: &bundle.uid,
-                    domain: bundle.domain.as_deref(),
-                },
-                session_seed,
-            ),
-            (None, Some(key)) => capabilities::workbuddy_headers(
-                build,
-                capabilities::WorkbuddyCredential::Key(key),
-                session_seed,
-            ),
-            (None, None) => credential.headers(),
-        }
-    } else {
-        match (&kiro_call, &opencode_bundle, &openai_bundle) {
-            (_, _, Some(bundle)) => {
-                let version = codex_version.as_ref().map_or(
-                    crate::upstream::codex_version::FALLBACK_VERSION,
-                    AsRef::as_ref,
-                );
-                capabilities::codex::headers(bundle, session_seed, version)
-            }
-            (_, Some(bundle), None) => opencode_auth_headers(bundle),
-            (Some(call), None, None) => {
-                vec![("authorization", format!("Bearer {}", call.bearer()))]
-            }
-            (None, None, None) => credential.headers(),
-        }
-    };
-    if let Some(seed) = session_seed
-        && is_opencode_upstream(&capability.endpoint)
-    {
-        headers.extend(opencode_headers(seed));
-    }
-    let query_pairs = if antigravity_bundle.is_some()
-        || kiro_call.is_some()
-        || opencode_bundle.is_some()
-        || openai_bundle.is_some()
-        || workbuddy_build.is_some()
-        || zcode_bearer.is_some()
-    {
-        Vec::new()
-    } else {
-        credential.query_pairs()
-    };
-
+    let mut headers = auth.headers(ctx);
+    let query_pairs = auth.query_pairs();
     let mut rounds = 0u32;
-    let mut kiro_retried = false;
-    let mut opencode_retried = false;
-    let mut openai_retried = false;
-    let mut workbuddy_retried = false;
-    let mut antigravity_retried = false;
-    let mut zcode_retried = false;
+    let mut refreshed = false;
     let mut use_fresh_connection = fresh_connection;
     loop {
         let fresh = use_fresh_connection;
@@ -723,26 +666,12 @@ pub(super) async fn send_attempt(
         let response = match sent {
             Ok(response) => response,
             Err(error) => {
-                if !workbuddy_retried
+                if !refreshed
                     && matches!(&error, transport::TransportError::InvalidBody)
-                    && workbuddy_billing_needed(None, prepared.body.len())
-                    && let Some(deps) = workbuddy
-                    && let Some(presented) = workbuddy_bundle.as_deref()
-                    && deps
-                        .tokens
-                        .billing_refused(presented, deps.build, dns, proxy)
-                        .await
+                    && auth.refresh(ctx, None, &[], prepared.body.len()).await?
                 {
-                    workbuddy_retried = true;
-                    let (next_headers, bundle) =
-                        refresh_workbuddy(deps, presented, dns, proxy, session_seed).await?;
-                    headers = next_headers;
-                    workbuddy_bundle = Some(bundle);
-                    tracing::warn!(
-                        key_id = deps.key_id,
-                        body_bytes = prepared.body.len(),
-                        "WorkBuddy reset a refused oversized request; refreshed once, resending the same call"
-                    );
+                    refreshed = true;
+                    headers = auth.headers(ctx);
                     continue;
                 }
                 return Err(failover::AttemptError::Transport(error));
@@ -754,39 +683,14 @@ pub(super) async fn send_attempt(
         if (200..300).contains(&status) {
             // The vendor accepted this prompt; the cache is read and written
             // only once the attempt completes (the caller settles it).
-            let cache_read = match (kiro, prompt_prefix) {
-                (Some(deps), Some(prefix)) => {
-                    Some(prompt_cache::PendingRead::new(deps.prompt_cache, prefix))
-                }
-                _ => None,
-            };
+            let cache_read = prompt_prefix
+                .map(|prefix| prompt_cache::PendingRead::new(&ctx.deps.prompt_cache, prefix));
             return Ok(Sent {
                 status,
                 upstream: Upstream::Http(response),
                 protocol,
                 cache_read,
             });
-        }
-        if !antigravity_retried
-            && status == 401
-            && let Some(deps) = antigravity
-            && let Some(_presented) = antigravity_bundle.as_deref()
-        {
-            antigravity_retried = true;
-            deps.tokens.forget(deps.key_id);
-            let bundle = deps
-                .tokens
-                .resolve(deps.pool, deps.key_id, proxy)
-                .await
-                .map_err(|_| {
-                    failover::AttemptError::Protocol(ProtocolError::UpstreamAuthenticationFailed)
-                })?;
-            headers = vec![
-                ("authorization", format!("Bearer {}", bundle.access_token)),
-                ("x-goog-user-project", bundle.project_id.clone()),
-            ];
-            antigravity_bundle = Some(bundle);
-            continue;
         }
         // Capture the vendor's error body (bounded, best-effort: an unreadable body
         // still yields the Status error, just without evidence) so the relay can
@@ -796,165 +700,19 @@ pub(super) async fn send_attempt(
             .read_body(response, transport::MAX_ERROR_BODY, deadline)
             .await
             .unwrap_or_default();
-        // WorkBuddy licences exactly one forced refresh after a 401. An empty
-        // 550 is only an authentication failure when the billing meter, asked
-        // with the same sign-in, also returns 401.
-        let workbuddy_550_refused =
-            if !workbuddy_retried && workbuddy_billing_needed(Some(status), prepared.body.len()) {
-                if let Some(deps) = workbuddy
-                    && let Some(presented) = workbuddy_bundle.as_deref()
-                {
-                    deps.tokens
-                        .billing_refused(presented, deps.build, dns, proxy)
-                        .await
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-        if !workbuddy_retried
-            && (status == 401 || workbuddy_550_refused)
-            && let Some(deps) = workbuddy
-            && let Some(presented) = workbuddy_bundle.as_deref()
+        if !refreshed
+            && auth
+                .refresh(ctx, Some(status), &body, prepared.body.len())
+                .await?
         {
-            workbuddy_retried = true;
-            let (next_headers, bundle) =
-                refresh_workbuddy(deps, presented, dns, proxy, session_seed).await?;
-            headers = next_headers;
-            workbuddy_bundle = Some(bundle);
-            tracing::warn!(
-                key_id = deps.key_id,
-                status,
-                billing_refused = workbuddy_550_refused,
-                "WorkBuddy refused the sign-in; refreshed once, resending the same call"
-            );
-            continue;
-        }
-        // OpenCode: the gateway's own 401 licences exactly one refresh-and-resend
-        // of this same call. The wire body carries no bearer, so only the headers
-        // are rebuilt — same request, one attempt later. Concurrent requests that
-        // presented the same stale bearer de-duplicate on the key's gate, and a
-        // 401 raised after another request already rotated the bundle adopts that
-        // bundle instead of rotating it a second time.
-        if !opencode_retried
-            && status == 401
-            && let Some(deps) = opencode
-            && let Some(presented) = opencode_bundle.as_deref()
-        {
-            opencode_retried = true;
-            let bundle = deps
-                .tokens
-                .resolve_forced(deps.pool, deps.key_id, &presented.access_token, proxy)
-                .await
-                .map_err(failover::AttemptError::OpencodeTokenError)?;
-            headers = opencode_auth_headers(&bundle);
-            if let Some(seed) = session_seed {
-                headers.extend(opencode_headers(seed));
+            refreshed = true;
+            headers = auth.headers(ctx);
+            if protocol == ProtocolId::Kiro {
+                // Refresh may change the profile ARN, never the logical KAS call.
+                prepared = prepare(&skip, auth.profile_arn(), None, false)
+                    .map_err(failover::AttemptError::Protocol)?
+                    .prepared;
             }
-            opencode_bundle = Some(bundle);
-            tracing::warn!(
-                key_id = deps.key_id,
-                status,
-                "OpenCode rejected the bearer; refreshed once, resending the same call"
-            );
-            continue;
-        }
-        // OpenAI Codex: same contract as OpenCode above, one refresh-and-resend
-        // after a 401.
-        if !openai_retried
-            && status == 401
-            && let Some(deps) = openai
-            && let Some(presented) = openai_bundle.as_deref()
-        {
-            openai_retried = true;
-            let bundle = deps
-                .tokens
-                .resolve_forced(deps.pool, deps.key_id, &presented.access_token, proxy)
-                .await
-                .map_err(failover::AttemptError::OpenaiTokenError)?;
-            let version = codex_version.as_ref().map_or(
-                crate::upstream::codex_version::FALLBACK_VERSION,
-                AsRef::as_ref,
-            );
-            headers = capabilities::codex::headers(&bundle, session_seed, version);
-            openai_bundle = Some(bundle);
-            tracing::warn!(
-                key_id = deps.key_id,
-                status,
-                "Codex backend rejected the bearer; refreshed once, resending the same call"
-            );
-            continue;
-        }
-        // ZCode: one refresh-and-resend after the vendor refuses the PAT.
-        // Concurrent 401s presenting the same token share the key's gate.
-        if !zcode_retried
-            && status == 401
-            && let Some(deps) = zcode
-            && let Some(presented) = zcode_bearer.as_deref()
-        {
-            zcode_retried = true;
-            let bearer = deps
-                .tokens
-                .resolve_forced(
-                    deps.pool,
-                    deps.key_id,
-                    deps.credential,
-                    presented.token(),
-                    deps.dns,
-                    deps.proxy,
-                )
-                .await
-                .map_err(failover::AttemptError::ZcodeTokenError)?;
-            headers = zcode_auth_headers(&bearer);
-            zcode_bearer = Some(bearer);
-            tracing::warn!(
-                key_id = deps.key_id,
-                status,
-                "ZCode rejected the bearer; refreshed once, resending the same call"
-            );
-            continue;
-        }
-        // Kiro: the runtime's own invalidation signal licenses exactly one
-        // refresh-and-resend of this SAME invocation (same invocation id, the
-        // wire re-prepared with the refreshed identity, attempt advanced).
-        // Any other 401/403 — or a second rejection
-        // after the refresh — falls through to the ordinary failure path.
-        if !kiro_retried
-            && kiro_tokens::bearer_token_invalid(status, &body)
-            && let (Some(deps), Some(call)) = (kiro, &kiro_call)
-        {
-            kiro_retried = true;
-            // Concurrent requests that presented the same stale bearer
-            // de-duplicate in the manager: one CreateToken, everyone reuses.
-            let recovered = deps
-                .tokens
-                .recover_invalidated_for_endpoint(
-                    deps.pool,
-                    deps.key,
-                    &capability.endpoint,
-                    call.bearer(),
-                    dns,
-                    proxy,
-                )
-                .await
-                .map_err(failover::AttemptError::KiroTokenError)?;
-            kiro_profile_arn = recovered.profile_arn.clone();
-            headers = vec![("authorization", format!("Bearer {}", recovered.bearer()))];
-            kiro_call = Some(recovered);
-            // Cold path, at most once per attempt: rebuild the wire through the
-            // one preparation path. The refresh may have moved the account
-            // identity (`profileArn`), and `prepare` advances the shared
-            // `KasCall` itself, so the retry headers are replaced wholesale —
-            // same invocation id, one attempt later — with no second writer.
-            prepared = prepare(&skip, kiro_profile_arn.as_deref(), None, false)
-                .map_err(failover::AttemptError::Protocol)?
-                .prepared;
-            tracing::warn!(
-                key_id = deps.key.id,
-                status,
-                "Kiro runtime rejected the bearer; refreshed once, resending the same call"
-            );
             continue;
         }
         // Refusal detection skips Anthropic upstreams (its API never names
@@ -974,7 +732,7 @@ pub(super) async fn send_attempt(
                 skip.extend(refused.iter().copied());
                 if let Ok(PreparedBody {
                     prepared: retried, ..
-                }) = prepare(&skip, kiro_profile_arn.as_deref(), None, false)
+                }) = prepare(&skip, auth.profile_arn(), None, false)
                 {
                     for field in &refused {
                         unfit.record(provider_id, protocol, field);
@@ -985,13 +743,7 @@ pub(super) async fn send_attempt(
                         ?refused,
                         "upstream refused optional fields; stripped, retrying"
                     );
-                    prepared = wrap_antigravity_body(
-                        retried,
-                        antigravity_bundle.as_deref(),
-                        request_id,
-                        target_model,
-                    )
-                    .map_err(failover::AttemptError::Protocol)?;
+                    prepared = retried;
                     rounds += 1;
                     continue;
                 }
@@ -1004,60 +756,20 @@ pub(super) async fn send_attempt(
                 skip.push(optional::JSON_MODE_FIELD);
                 if let Ok(PreparedBody {
                     prepared: retried, ..
-                }) = prepare(&skip, kiro_profile_arn.as_deref(), None, false)
+                }) = prepare(&skip, auth.profile_arn(), None, false)
                 {
                     tracing::info!(
                         provider_id,
                         protocol = protocol.as_str(),
                         "upstream refused JSON output mode; dropped response_format, retrying"
                     );
-                    prepared = wrap_antigravity_body(
-                        retried,
-                        antigravity_bundle.as_deref(),
-                        request_id,
-                        target_model,
-                    )
-                    .map_err(failover::AttemptError::Protocol)?;
+                    prepared = retried;
                     rounds += 1;
                     continue;
                 }
             }
         }
-        // A vendor error body can echo the credential it just rejected; excise it
-        // before the body becomes the attempt's error — that error is what the
-        // caller reads, what the attempt log prints, and what the request row keeps.
-        let account_token = opencode_bundle
-            .as_deref()
-            .map(|bundle| bundle.access_token.as_str())
-            .or_else(|| {
-                openai_bundle
-                    .as_deref()
-                    .map(|bundle| bundle.access_token.as_str())
-            })
-            .or_else(|| {
-                workbuddy_bundle
-                    .as_deref()
-                    .map(|bundle| bundle.access_token.as_str())
-            })
-            .or_else(|| {
-                antigravity_bundle
-                    .as_deref()
-                    .map(|bundle| bundle.access_token.as_str())
-            })
-            .or_else(|| zcode_bearer.as_deref().map(ZcodeBearer::token));
-        let redacted = match (&kiro_call, account_token) {
-            (_, Some(token)) => crate::providers::AuthSchemeMaterial::new(
-                crate::providers::AuthScheme::Bearer,
-                token,
-            )
-            .redact(&body),
-            (Some(call), None) => crate::providers::AuthSchemeMaterial::new(
-                crate::providers::AuthScheme::Bearer,
-                call.bearer(),
-            )
-            .redact(&body),
-            (None, None) => credential.redact(&body),
-        };
+        let redacted = auth.redact(&body);
         let body = match redacted {
             Some(redacted) => bytes::Bytes::from(redacted),
             None => bytes::Bytes::from(body),
@@ -1072,67 +784,28 @@ pub(super) async fn send_attempt(
     }
 }
 
-/// Refresh a rejected WorkBuddy bearer once and rebuild the account headers.
-///
-/// The token manager enforces the presented-token check: a bundle another
-/// request already rotated is adopted instead of spending its refresh token
-/// again.
-async fn refresh_workbuddy(
-    deps: WorkbuddyDeps<'_>,
-    presented: &crate::workbuddy::WorkbuddyOAuth,
-    dns: crate::upstream::Dns,
-    proxy: Option<&ProxySpec>,
-    session_seed: Option<&str>,
-) -> Result<
-    (
-        Vec<(&'static str, String)>,
-        std::sync::Arc<crate::workbuddy::WorkbuddyOAuth>,
-    ),
-    failover::AttemptError,
-> {
-    let bundle = deps
-        .tokens
-        .resolve_forced_with_build(
-            deps.pool,
-            deps.key_id,
-            &presented.access_token,
-            dns,
-            deps.build,
-            proxy,
-        )
-        .await
-        .map_err(failover::AttemptError::WorkbuddyTokenError)?;
-    let headers = capabilities::workbuddy_headers(
-        deps.build,
-        capabilities::WorkbuddyCredential::Account {
-            access_token: &bundle.access_token,
-            uid: &bundle.uid,
-            domain: bundle.domain.as_deref(),
-        },
-        session_seed,
-    );
-    Ok((headers, bundle))
-}
-
-/// The Cursor leg of [`send_attempt`]: open the Run and apply the two retries
-/// the reference allows — one refresh-and-resend after Cursor rejects the
-/// bearer (401, either as the downlink's status or as the Run's first frame),
-/// and one re-prepare with Max Mode when the model demands it. Every other
-/// refusal is the attempt's error, with the bearer excised from Cursor's words.
-pub(super) async fn send_cursor(
-    transport: &Transport,
-    deps: CursorDeps<'_>,
+async fn send_cursor(
+    ctx: &AttemptContext<'_>,
+    credential: &KeyCredential<'_>,
     mut bearer: std::sync::Arc<CursorBearer>,
     mut prepared: protocol::Prepared,
     mut reprepare: impl FnMut(bool) -> Result<protocol::Prepared, failover::AttemptError>,
     deadline: std::time::Instant,
 ) -> Result<Sent, failover::AttemptError> {
+    let key_id = ctx.candidate.key.id;
+    let dns = ctx.candidate.provider.dns;
+    let proxy = ctx.proxy.as_ref();
     let mut headers = cursor_auth_headers(&bearer);
     let mut refreshed = false;
     let mut max_mode = false;
     loop {
         let error = match cursor_run::open(
-            transport, deps.dns, deps.proxy, &prepared, &headers, deadline,
+            &ctx.deps.transport,
+            dns,
+            proxy,
+            &prepared,
+            &headers,
+            deadline,
         )
         .await
         {
@@ -1154,21 +827,22 @@ pub(super) async fn send_cursor(
         };
         if !refreshed && *status == 401 {
             refreshed = true;
-            bearer = deps
-                .tokens
+            bearer = ctx
+                .deps
+                .cursor_tokens
                 .resolve_forced(
-                    deps.pool,
-                    deps.key_id,
-                    deps.credential,
+                    &ctx.deps.pool,
+                    key_id,
+                    credential,
                     bearer.access_token(),
-                    deps.dns,
-                    deps.proxy,
+                    dns,
+                    proxy,
                 )
                 .await
                 .map_err(failover::AttemptError::CursorTokenError)?;
             headers = cursor_auth_headers(&bearer);
             tracing::warn!(
-                key_id = deps.key_id,
+                key_id,
                 "Cursor rejected the bearer; refreshed once, opening the Run again"
             );
             continue;
@@ -1177,7 +851,7 @@ pub(super) async fn send_cursor(
             max_mode = true;
             prepared = reprepare(true)?;
             tracing::info!(
-                key_id = deps.key_id,
+                key_id,
                 "Cursor requires Max Mode for this model; asking again with it"
             );
             continue;
@@ -1205,15 +879,16 @@ pub(super) async fn send_cursor(
 // row carries every unit the formula needs (see store::ModelPrice::cost_split).
 
 /// Streaming attempt: send prepared, validate the status, then return the StreamReader and pump.
-pub(super) async fn attempt_stream(
+async fn attempt_stream(
     ctx: &AttemptContext<'_>,
-    target_model: &str,
+    cache_caller_key_id: Option<i64>,
     request: &RelayRequest,
     client_ir: &mut ClientIr,
     request_id: &str,
     deadline: std::time::Instant,
     fresh_connection: bool,
 ) -> Result<RelayOutcome, failover::AttemptError> {
+    let target_model = &ctx.candidate.upstream_model;
     let Sent {
         status,
         upstream,
@@ -1225,7 +900,7 @@ pub(super) async fn attempt_stream(
         request,
         client_ir,
         SendContext {
-            request_id,
+            cache_caller_key_id,
             stream: true,
             deadline,
             fresh_connection,
@@ -1233,14 +908,17 @@ pub(super) async fn attempt_stream(
     )
     .await?;
     let (reader, cursor) = match upstream {
-        Upstream::Http(response) => (ctx.transport.stream(response, deadline, protocol), None),
+        Upstream::Http(response) => (
+            ctx.deps.transport.stream(response, deadline, protocol),
+            None,
+        ),
         // The Run's driver already split the downlink into frames; the reader
         // takes them with the same idle/total bounds as an HTTP body.
         Upstream::Cursor { run, bearer } => {
             let cursor_run::Run { frames, report, .. } = *run;
             (
-                ctx.transport.stream_frames(frames, deadline),
-                cursor_handle(ctx, report, bearer),
+                ctx.deps.transport.stream_frames(frames, deadline),
+                Some(cursor_handle(ctx, report, bearer)),
             )
         }
     };
@@ -1248,8 +926,7 @@ pub(super) async fn attempt_stream(
 
     let pump = if request.protocol == protocol {
         StreamPump::PassThrough {
-            decoder: protocol::Decoder::new(protocol, ctx.context_window),
-            cloudcode: ctx.antigravity.is_some(),
+            decoder: protocol::Decoder::new(protocol, ctx.candidate.context_window),
         }
     } else {
         // Translation: synthesize frames in the client protocol.
@@ -1265,9 +942,8 @@ pub(super) async fn attempt_stream(
         StreamPump::Translated {
             upstream: protocol,
             translator,
-            context_window: ctx.context_window,
+            context_window: ctx.candidate.context_window,
             cache_read,
-            cloudcode: ctx.antigravity.is_some(),
         }
     };
     Ok(RelayOutcome::Stream {
@@ -1278,32 +954,31 @@ pub(super) async fn attempt_stream(
     })
 }
 
-/// The settlement handle of a Cursor Run, from the attempt's plumbing.
-pub(super) fn cursor_handle(
+/// Hand the Run report and the final bearer to deferred usage reconciliation.
+fn cursor_handle(
     ctx: &AttemptContext<'_>,
     report: tokio::sync::oneshot::Receiver<cursor_run::RunReport>,
     bearer: std::sync::Arc<CursorBearer>,
-) -> Option<CursorHandle> {
-    let deps = ctx.cursor?;
-    Some(CursorHandle {
+) -> CursorHandle {
+    CursorHandle {
         report,
         bearer,
-        usage: std::sync::Arc::clone(deps.usage),
-        key_id: deps.key_id,
-        dns: deps.dns,
-    })
+        usage: std::sync::Arc::clone(&ctx.deps.cursor_usage),
+        key_id: ctx.candidate.key.id,
+        dns: ctx.candidate.provider.dns,
+    }
 }
 
-/// Execute one relay attempt (non-streaming). Same protocol passes through; cross-protocol translates.
-pub(super) async fn attempt_json(
+/// Non-streaming: observe passthrough responses or translate back to the caller.
+async fn attempt_json(
     ctx: &AttemptContext<'_>,
-    target_model: &str,
+    cache_caller_key_id: Option<i64>,
     request: &RelayRequest,
     client_ir: &mut ClientIr,
-    request_id: &str,
     deadline: std::time::Instant,
     fresh_connection: bool,
 ) -> Result<RelayOutcome, failover::AttemptError> {
+    let target_model = &ctx.candidate.upstream_model;
     let Sent {
         status,
         upstream,
@@ -1315,17 +990,18 @@ pub(super) async fn attempt_json(
         request,
         client_ir,
         SendContext {
-            request_id,
+            cache_caller_key_id,
             stream: false,
             deadline,
             fresh_connection,
         },
     )
     .await?;
-    let limit = ctx.transport.limits().max_json_bytes;
-    let (mut body, cursor) = match upstream {
+    let limit = ctx.deps.transport.limits().max_json_bytes;
+    let (body, cursor) = match upstream {
         Upstream::Http(response) => (
-            ctx.transport
+            ctx.deps
+                .transport
                 .read_body(response, limit, deadline)
                 .await
                 .map_err(failover::AttemptError::Transport)?,
@@ -1338,17 +1014,13 @@ pub(super) async fn attempt_json(
                 .collect(limit, deadline)
                 .await
                 .map_err(failover::AttemptError::Transport)?;
-            (body, cursor_handle(ctx, run.report, bearer))
+            (body, Some(cursor_handle(ctx, run.report, bearer)))
         }
     };
 
-    if ctx.antigravity.is_some() {
-        body = crate::antigravity::wire::unwrap_response(&body)
-            .map_err(failover::AttemptError::Protocol)?;
-    }
     let mut observed = if request.protocol == protocol {
         // Passthrough: observe per the target protocol.
-        protocol::parse_json(protocol, &body, ctx.context_window)
+        protocol::parse_json(protocol, &body, ctx.candidate.context_window)
             .map_err(failover::AttemptError::Protocol)?
     } else {
         // Translation: upstream response → IR → source-protocol shape.
@@ -1356,7 +1028,7 @@ pub(super) async fn attempt_json(
             translation::dialect(protocol).map_err(failover::AttemptError::Protocol)?;
         let source_dialect =
             translation::dialect(request.protocol).map_err(failover::AttemptError::Protocol)?;
-        let mut ir = (upstream_dialect.response_to_ir)(&body, ctx.context_window)
+        let mut ir = (upstream_dialect.response_to_ir)(&body, ctx.candidate.context_window)
             .map_err(failover::AttemptError::Protocol)?;
         // Kiro reports no model identity. The client body must still carry a
         // sensible model, so fill an empty one with the model this attempt
@@ -1428,7 +1100,7 @@ pub(super) async fn attempt_json(
     })
 }
 /// A send the upstream accepted (2xx), still unread.
-pub(super) struct Sent {
+struct Sent {
     status: u16,
     upstream: Upstream,
     protocol: ProtocolId,
@@ -1439,7 +1111,7 @@ pub(super) struct Sent {
 /// The accepted upstream, in the shape its protocol delivers it: one HTTP
 /// response body for every protocol but Cursor, whose Run hands over the
 /// downlink frames (and a report for the settlement) instead.
-pub(super) enum Upstream {
+enum Upstream {
     Http(reqwest::Response),
     Cursor {
         run: Box<cursor_run::Run>,

@@ -20,7 +20,6 @@ use anyhow::anyhow;
 use jiff::SignedDuration;
 use jiff::Timestamp;
 
-use crate::antigravity::AntigravityOAuth;
 use crate::kiro::KiroOAuth;
 use crate::openai::OpenaiOAuth;
 use crate::opencode::OpencodeOAuth;
@@ -49,8 +48,6 @@ pub enum AuthKind {
     OpenaiOauth,
     /// The row's `oauth` bundle: WorkBuddy account-login tokens.
     WorkbuddyOauth,
-    /// The row's `oauth` bundle: Antigravity Google OAuth tokens.
-    AntigravityOauth,
     /// The row's `oauth` bundle: ZCode account-login tokens.
     ZcodeOauth,
 }
@@ -66,7 +63,6 @@ impl AuthKind {
             Self::CursorOauth => "cursor_oauth",
             Self::OpenaiOauth => "openai_oauth",
             Self::WorkbuddyOauth => "workbuddy_oauth",
-            Self::AntigravityOauth => "antigravity_oauth",
             Self::ZcodeOauth => "zcode_oauth",
         }
     }
@@ -81,10 +77,9 @@ impl AuthKind {
             "cursor_oauth" => Ok(Self::CursorOauth),
             "openai_oauth" => Ok(Self::OpenaiOauth),
             "workbuddy_oauth" => Ok(Self::WorkbuddyOauth),
-            "antigravity_oauth" => Ok(Self::AntigravityOauth),
             "zcode_oauth" => Ok(Self::ZcodeOauth),
             other => Err(anyhow!(
-                "unknown auth_kind {other:?} (expected \"static\", \"kiro_oidc\", \"opencode_oauth\", \"cursor_oauth\", \"openai_oauth\", \"workbuddy_oauth\", \"antigravity_oauth\" or \"zcode_oauth\")"
+                "unknown auth_kind {other:?} (expected \"static\", \"kiro_oidc\", \"opencode_oauth\", \"cursor_oauth\", \"openai_oauth\", \"workbuddy_oauth\" or \"zcode_oauth\")"
             )),
         }
     }
@@ -183,8 +178,6 @@ pub enum KeyCredential<'a> {
     OpenaiOauth(OpenaiOAuth),
     /// A WorkBuddy account-login bundle; the row stores no api_key.
     WorkbuddyOauth(WorkbuddyOAuth),
-    /// An Antigravity Google OAuth bundle; the row stores no api_key.
-    AntigravityOauth(AntigravityOAuth),
     /// A ZCode account-login bundle; the row stores no api_key.
     ZcodeOauth(ZcodeOAuth),
 }
@@ -201,10 +194,6 @@ impl std::fmt::Debug for KeyCredential<'_> {
             Self::OpenaiOauth(oauth) => formatter.debug_tuple("OpenaiOauth").field(oauth).finish(),
             Self::WorkbuddyOauth(oauth) => formatter
                 .debug_tuple("WorkbuddyOauth")
-                .field(oauth)
-                .finish(),
-            Self::AntigravityOauth(oauth) => formatter
-                .debug_tuple("AntigravityOauth")
                 .field(oauth)
                 .finish(),
             Self::ZcodeOauth(oauth) => formatter.debug_tuple("ZcodeOauth").field(oauth).finish(),
@@ -337,21 +326,6 @@ pub fn resolve_key_credential<'a>(
             let oauth: WorkbuddyOAuth = decode_bundle(oauth, auth_kind)?;
             oauth.validate()?;
             Ok(KeyCredential::WorkbuddyOauth(oauth))
-        }
-        AuthKind::AntigravityOauth => {
-            anyhow::ensure!(
-                protocol == "gemini",
-                "auth_kind \"antigravity_oauth\" requires a provider with protocol \"gemini\""
-            );
-            anyhow::ensure!(
-                api_key.is_none_or(|key| key.trim().is_empty()),
-                "an Antigravity OAuth key must not carry an api_key"
-            );
-            let oauth =
-                oauth.ok_or_else(|| anyhow!("auth_kind \"antigravity_oauth\" requires oauth"))?;
-            let oauth: AntigravityOAuth = decode_bundle(oauth, auth_kind)?;
-            oauth.validate()?;
-            Ok(KeyCredential::AntigravityOauth(oauth))
         }
         AuthKind::ZcodeOauth => {
             let (vendor, _) = crate::capabilities::provider_kind(provider_name);

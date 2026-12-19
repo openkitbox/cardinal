@@ -50,6 +50,24 @@ pub fn prepare(
     skip: &[&str],
     strip_images: bool,
 ) -> Result<Prepared, ProtocolError> {
+    prepare_with_effort(
+        client_body,
+        target,
+        stream,
+        skip,
+        strip_images,
+        &Value::Null,
+    )
+}
+
+pub(super) fn prepare_with_effort(
+    client_body: &Value,
+    target: &TargetView<'_>,
+    stream: bool,
+    skip: &[&str],
+    strip_images: bool,
+    effort: &Value,
+) -> Result<Prepared, ProtocolError> {
     validate_request(client_body)?;
     let object = client_body
         .as_object()
@@ -71,7 +89,7 @@ pub fn prepare(
         if field == "model" {
             super::write_json(&mut out, target.upstream_model)?;
         } else {
-            super::write_json_value(&mut out, value, strip_images)?;
+            super::write_effort_field(&mut out, value, effort.get(field), strip_images)?;
         }
     }
     out.push(b'}');
