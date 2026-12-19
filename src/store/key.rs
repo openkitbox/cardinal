@@ -618,6 +618,31 @@ pub async fn insert_provider_key(
     allowed_models: Option<Vec<String>>,
     proxy_url: Option<&str>,
 ) -> anyhow::Result<i64> {
+    insert_static_provider_key(
+        pool,
+        provider_id,
+        label,
+        api_key,
+        max_concurrency,
+        allowed_models,
+        NewKeyExtras {
+            proxy_url,
+            group_ids: None,
+        },
+    )
+    .await
+}
+
+/// Insert the static credential and any initial memberships atomically.
+pub(crate) async fn insert_static_provider_key(
+    pool: &PgPool,
+    provider_id: i64,
+    label: &str,
+    api_key: &str,
+    max_concurrency: Option<i32>,
+    allowed_models: Option<Vec<String>>,
+    extras: NewKeyExtras<'_>,
+) -> anyhow::Result<i64> {
     insert_key_row(
         pool,
         provider_id,
@@ -625,10 +650,7 @@ pub async fn insert_provider_key(
         KeyCredential::Static(api_key),
         max_concurrency,
         allowed_models,
-        NewKeyExtras {
-            proxy_url,
-            group_ids: None,
-        },
+        extras,
     )
     .await
 }
@@ -1078,11 +1100,10 @@ pub struct LabelTaken {
     pub provider_id: i64,
 }
 
-/// Optional columns of a new key row, grouped so the shared insert stays
-/// within Rust's argument budget without suppressing the lint.
-struct NewKeyExtras<'a> {
-    proxy_url: Option<&'a str>,
-    group_ids: Option<&'a [i64]>,
+/// Optional proxy and group assignments persisted with a new key row.
+pub(crate) struct NewKeyExtras<'a> {
+    pub(crate) proxy_url: Option<&'a str>,
+    pub(crate) group_ids: Option<&'a [i64]>,
 }
 
 /// Shared insert body for every credential shape: validates, normalizes and

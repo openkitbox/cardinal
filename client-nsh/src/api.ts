@@ -497,30 +497,21 @@ export class Gateway {
   revealUpstreamKey(providerId: number, keyId: number): Promise<Record<string, unknown>> {
     return this.request<Record<string, unknown>>(`/api/providers/${providerId}/keys/${keyId}/reveal`);
   }
-  /** A saved key's model catalogue; the server re-probes the provider, so this
-   *  is a write as well as a read (it refreshes the persisted snapshot). */
-  probeKey(keyId: number): Promise<Record<string, unknown>> {
-    return this.request<Record<string, unknown>>(`/api/keys/${keyId}/models`);
-  }
-  /** Probe a not-yet-saved key against a provider spec (the server's
-   *  `ProviderSpecBody` + `api_key` shape); returns the model list. */
-  validateKey(
-    spec: { name: string; protocol: string; base_url: string; auth_scheme?: string; dns?: string },
-    apiKey: string,
-    proxyUrl?: string | null,
-  ): Promise<Record<string, unknown>> {
-    return this.request<Record<string, unknown>>("/api/keys/validate", {
+  /** The validation endpoint returns ProbeModel[] directly. Preserve all
+   * metadata for PUT, never substitute an empty snapshot for a bad reply. */
+  async validateKey(spec: Omit<Provider, "id">, apiKey: string, proxyUrl: string | null): Promise<AccountModel[]> {
+    const models = await this.request<unknown>("/api/keys/validate", {
       method: "POST",
-      body: JSON.stringify({
-        name: spec.name,
-        protocol: spec.protocol,
-        base_url: spec.base_url,
-        auth_scheme: spec.auth_scheme ?? "bearer",
-        dns: spec.dns ?? "overseas",
-        enabled: true,
-        api_key: apiKey,
-        ...(proxyUrl ? { proxy_url: proxyUrl } : {}),
-      }),
+      body: JSON.stringify({ ...spec, api_key: apiKey, ...(proxyUrl ? { proxy_url: proxyUrl } : {}) }),
+    });
+    if (!Array.isArray(models) || !models.every(m => m && typeof m.id === "string" && m.id.trim())) {
+      throw new Error("模型列表格式错误");
+    }
+    return models;
+  }
+  saveKeyModels(keyId: number, models: readonly AccountModel[]): Promise<void> {
+    return this.request<void>(`/api/keys/${keyId}/models`, {
+      method: "PUT", body: JSON.stringify({ models }),
     });
   }
   keyGroups(): Promise<Items<{ id: number; name: string }>> {

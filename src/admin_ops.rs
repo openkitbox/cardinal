@@ -246,6 +246,13 @@ pub fn key_view(row: &store::ProviderKeyRow, api_key: String) -> KeyView {
     }
 }
 
+pub(crate) struct KiroImportOptions<'a> {
+    pub create_only: bool,
+    pub group_ids: Option<&'a [i64]>,
+    pub max_concurrency: Option<Option<i32>>,
+    pub proxy_url: Option<Option<&'a str>>,
+}
+
 /// The proxy part of a Kiro import's PATCH decision, kept pure so the three
 /// states are testable without a database: an absent field skips the patch, a
 /// URL replaces the stored proxy, and `null` clears it.
@@ -306,17 +313,44 @@ pub async fn create_key(
     allowed_models: Option<Vec<String>>,
     proxy_url: Option<&str>,
 ) -> anyhow::Result<i64> {
+    create_key_with_extras(
+        pool,
+        provider_id,
+        label,
+        credential,
+        max_concurrency,
+        allowed_models,
+        store::NewKeyExtras {
+            proxy_url,
+            group_ids: None,
+        },
+    )
+    .await
+}
+
+/// Only static keys take initial memberships here; OAuth logins and imports
+/// manage their own group assignments.
+pub(crate) async fn create_key_with_extras(
+    pool: &PgPool,
+    provider_id: i64,
+    label: &str,
+    credential: KeyCredential<'_>,
+    max_concurrency: Option<i32>,
+    allowed_models: Option<Vec<String>>,
+    extras: store::NewKeyExtras<'_>,
+) -> anyhow::Result<i64> {
+    let proxy_url = extras.proxy_url;
     match credential {
         KeyCredential::Static(api_key) => {
             anyhow::ensure!(!api_key.trim().is_empty(), "api_key must not be empty");
-            store::insert_provider_key(
+            store::insert_static_provider_key(
                 pool,
                 provider_id,
                 label,
                 api_key,
                 max_concurrency,
                 allowed_models,
-                proxy_url,
+                extras,
             )
             .await
         }
@@ -1602,6 +1636,33 @@ impl Admin {
         max_concurrency: Option<Option<i32>>,
         proxy_url: Option<Option<&str>>,
     ) -> anyhow::Result<(i64, bool)> {
+        self.import_kiro_key(
+            provider_id,
+            label,
+            oauth,
+            KiroImportOptions {
+                create_only: false,
+                group_ids,
+                max_concurrency,
+                proxy_url,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn import_kiro_key(
+        &self,
+        provider_id: i64,
+        label: &str,
+        oauth: KiroOAuth,
+        options: KiroImportOptions<'_>,
+    ) -> anyhow::Result<(i64, bool)> {
+        let KiroImportOptions {
+            create_only,
+            group_ids,
+            max_concurrency,
+            proxy_url,
+        } = options;
         if label.is_empty() {
             return Err(
                 store::KiroUpsertError::InvalidInput("label must not be empty".to_owned()).into(),
@@ -1657,6 +1718,11 @@ impl Admin {
             return Err(store::KiroUpsertError::InvalidInput("unknown group id".to_owned()).into());
         }
         let expectation = store::kiro_upsert_expectation(&self.pool, provider_id, label).await?;
+        // Reject a stale picker before probing. The store rechecks Missing under
+        // lock if another import takes the label during the probe.
+        if create_only && !matches!(expectation, store::KiroUpsertExpectation::Missing) {
+            return Err(store::KiroUpsertError::Conflict.into());
+        }
         let Some(tokens) = &self.kiro_tokens else {
             // Without the live manager there is no bearer to reuse, and minting
             // a second cache would race dispatch's refresh-token rotation.

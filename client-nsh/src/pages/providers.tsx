@@ -10,7 +10,7 @@ import {
   effect,
 } from "nsh";
 import { Menu, MenuItem, MenuSeparator, Submenu } from "nsh/base";
-import { type Bootstrap, GatewayError, type Gateway, type Provider } from "../api";
+import { type AccountModel, type Bootstrap, GatewayError, type Gateway, type Provider } from "../api";
 import { Button, ConfirmButton, PageBody, Segment } from "../ui";
 import { usePageActions } from "../page_actions";
 import { notify } from "../toast";
@@ -30,21 +30,22 @@ import {
   AccountForm,
   type AccountDraft,
   Chip,
-  customProviderBody,
+  type LoginView,
   Entry,
   Panel,
   Row,
 } from "./account_forms";
 import {
-  loginKindForName,
-  offersDualMode,
+  type CredentialKind,
+  type ProviderChoice,
+  type ProviderSelection,
+  credentialKind,
+  resolveProvider,
+  suggestedLabel,
   providerBodyFromSpec,
-  resolveCatalogTarget,
-  vendorKey,
-  zcodeChoiceForName,
-  kiroEndpoint,
+  zcodeRelogin,
 } from "./catalog";
-import { kiroImportLabels, parseKiroExport } from "./kiro_import";
+import { kiroImportLabels, MIXED_KIRO_REGIONS, parseKiroExport } from "./kiro_import";
 
 interface ProviderDraft {
   id: number | null;
@@ -55,28 +56,26 @@ interface ProviderDraft {
   dns: string;
   enabled: boolean;
 }
-interface LoginState {
-  kind: string;
+interface LoginState extends LoginView {
+  kind: CredentialKind;
   session: string;
-  status: string;
-  /** The HTTPS page that finishes this login, when the vendor's start or
-   *  status answer named one; empty once the login is over. */
-  url: string;
-  /** A terminal state ends the wait: nothing more will arrive for the session. */
-  terminal: boolean;
-  /** Deadline (epoch ms) of the login page, from the start answer's
-   *  `expires_in`; null when the vendor named none. The form counts down to
-   *  it and the page auto-polls until the login ends. */
-  expiresAt: number | null;
-  /** How often to re-check the login while it waits (epoch ms cadence). */
   pollMs: number;
-  /** Short code the browser asks the user to confirm (e.g. `VCWZ-SFTC`);
-   *  empty when the vendor named none. Rendered separately from `status` so
-   *  it can be copied on its own. */
-  code: string;
-  candidates: Array<Record<string, unknown>>;
-  /** A re-login re-authorizes an existing account instead of creating one. */
   relogin: boolean;
+}
+
+type Target = ReturnType<typeof resolveProvider>;
+type Recovery =
+  | { type: "snapshot"; keyId: number; models: AccountModel[] }
+  | { type: "kiro"; providerId: number; pending: { label: string; credentials: unknown }[] }
+  | { type: "unknown" };
+
+// Keep the user's selection until they change it: an empty list means unrestricted.
+const modelIssue = ({ models, validation }: AccountDraft) => validation && models.some(id => !validation.some(m => m.id === id))
+  ? "已选模型已失效，请重新选择模型或点击“恢复全部”" : "";
+
+// A bootstrap refresh may replace a provider while a validation is in flight.
+function targetIdentity(target: Target): string {
+  return JSON.stringify([target.existing?.id, providerBodyFromSpec(target.spec)]);
 }
 /** The page a login answer names: `verification_url` when the vendor prefills a
  *  code, else `login_url` / `authorize_url`. Anything but an absolute HTTPS URL
@@ -103,19 +102,15 @@ const loginPollMs = (r: Record<string, unknown>): number => {
       : null);
   return Math.min(10_000, Math.max(2_000, (seconds ?? 3) * 1000));
 };
-/** States after which the login will not change: the form stops polling and
- *  says why, preferring the gateway's own message when it sent one. */
 const LOGIN_TERMINAL: Record<string, string> = {
   failed: "登录失败",
   expired: "登录已过期，请重新发起",
   cancelled: "登录已取消",
 };
-const loginKind = (p?: Provider) =>
-  p ? loginKindForName(p.name) : "static";
 /** The login flow a saved account's credential kind re-authenticates through.
  *  Exported for the dispatch test: a wrong entry sends the re-login to another
  *  provider's endpoint. */
-const KIND_BY_AUTH: Record<string, string> = {
+const KIND_BY_AUTH: Record<string, CredentialKind> = {
   static: "static",
   kiro_oidc: "kiro",
   opencode_oauth: "opencode",
@@ -127,19 +122,15 @@ const KIND_BY_AUTH: Record<string, string> = {
 };
 export const accountKind = (authKind: string) =>
   KIND_BY_AUTH[authKind] ?? "static";
-const newDraft = (providerId: number, kind = "static"): AccountDraft => ({
+const defaultChoice = (selection: ProviderSelection): ProviderChoice => ({
+  selection, openaiEntry: "openai", credentialMode: "login", region: "domestic", codingPlan: false,
+  zcodeFamily: "zai", zcodePlan: "individual", customProtocol: "openai_chat", customDns: "overseas",
+});
+const newDraft = (selection: ProviderSelection): AccountDraft => ({
   id: null,
-  providerId,
-  catalogName: "",
-  credentialMode: "login",
-  region: "domestic",
-  codingPlan: false,
-  zcodeFamily: "zai",
-  zcodePlan: "individual",
-  kiroApiRegion: "",
-  kiroCount: 0,
-  kiroItems: [],
+  choice: defaultChoice(selection),
   label: "",
+  automatic: true,
   apiKey: "",
   concurrency: "",
   proxy: "",
@@ -148,14 +139,9 @@ const newDraft = (providerId: number, kind = "static"): AccountDraft => ({
   groupIds: [],
   models: [],
   catalog: [],
-  kind,
-  entrance: "",
+  entrance: "personal",
   credential: "",
   authKind: "static",
-  custom: false,
-  customProtocol: "openai_chat",
-  customBaseUrl: "",
-  customDns: "overseas",
 });
 const providerDraft = (p?: Provider): ProviderDraft =>
   p
@@ -214,6 +200,18 @@ export function ProvidersPage(props: {
     error = signal(""),
     busy = signal(false);
   const providers = () => props.bootstrap()?.providers ?? [];
+  // A create receipt bridges the gap before bootstrap reflects this write.
+  // Never override an authoritative row (including a conflicting name).
+  const receipt = signal<Provider | null>(null);
+  const formProviders = computed(() => {
+    const rows = providers(), created = receipt();
+    return !created || rows.some(p => p.id === created.id || p.name === created.name)
+      ? rows : [...rows, created];
+  });
+  effect(() => {
+    const created = receipt();
+    if (created && providers().some(p => p.id === created.id || p.name === created.name)) receipt.set(null);
+  });
   const groups = () => accountGroups(props.bootstrap());
   const clock = signal(Date.now());
   const rows = computed(() => accounts(props.bootstrap(), clock()));
@@ -246,18 +244,6 @@ export function ProvidersPage(props: {
   const filter = () => currentFilter().id;
   const visible = () => rows().filter(row => matchesFilter(row, filter()));
   const width = () => accountWidth(windowSize().width);
-  const change = (patch: Partial<AccountDraft>) => {
-    // Switching a dual-mode vendor to a pasted key abandons a waiting login
-    // (GPUI's set_form_credential_mode), so its session cannot complete into
-    // a credential the form no longer shows.
-    if (patch.credentialMode === "apiKey") {
-      const l = login();
-      if (l?.session && !l.terminal)
-        void props.gateway.cancelLogin(l.kind, l.session).catch(() => {});
-      if (l) login.set(null);
-    }
-    draft.update((d) => (d ? { ...d, ...patch } : d));
-  };
   /** Show the gateway's own validation message when it names the bad field;
    *  keep failures opaque only for transport/unexpected errors. */
   const fail = (cause?: unknown) => {
@@ -283,556 +269,405 @@ export function ProvidersPage(props: {
       busy.set(false);
     }
   };
-  const close = () => {
-    const l = login();
-    // A finished session has nothing left to cancel and its DELETE answers 404.
-    if (l?.session && !l.terminal)
-      void props.gateway.cancelLogin(l.kind, l.session).catch(fail);
-    draft.set(null);
-    login.set(null);
-    preview.set("");
-    error.set("");
+  const working = signal(false), writing = signal(false), recovery = signal<Recovery | null>(null);
+  const waiting = () => !!login() && !login()?.terminal;
+  const frozen = () => writing() || !!recovery();
+  const kind = () => {
+    const d = draft();
+    return d?.id == null ? credentialKind(d?.choice ?? { selection: "openai" }) : accountKind(d.authKind);
   };
-  const add = (kind?: string) => {
+  const resolved = computed(() => {
+    const d = draft();
+    if (!d || d.id !== null) return undefined;
+    try {
+      if (d.kiroIssue) return { target: undefined, issue: d.kiroIssue };
+      const target = resolveProvider(d.choice, formProviders());
+      if (!d.kiro || recovery()) return { target, issue: modelIssue(d) };
+      const providerId = target.existing?.id;
+      const existing = providerId === undefined ? [] : (props.bootstrap()?.keys ?? [])
+        .filter(k => k.provider_id === providerId).map(k => k.label);
+      const labels = kiroImportLabels(d.label, existing, d.kiro.count, d.automatic);
+      return { target, labels, issue: "" };
+    } catch (e) {
+      return { target: undefined, issue: e instanceof Error ? e.message : "供应商配置无效" };
+    }
+  });
+  const identity = computed(() => {
+    const target = resolved()?.target;
+    return target ? targetIdentity(target) : "";
+  });
+  // Generation belongs to the current form, not the provider ID or key text:
+  // switching away and back must invalidate even identical requests.
+  let generation = 0;
+  const cancelSession = (kind: string, session: string) => {
+    void props.gateway.cancelLogin(kind, session).catch(() => {});
+  };
+  const invalidate = () => {
+    generation++;
+    const l = login();
+    if (l && !l.terminal) cancelSession(l.kind, l.session);
+    login.set(null);
+    working.set(false);
+    error.set("");
+    preview.set("");
+  };
+  effect(() => () => invalidate());
+  const close = () => {
+    if (writing()) return;
+    invalidate();
+    draft.set(null);
+    recovery.set(null);
+    receipt.set(null);
+  };
+  const completed = (message = "账号已保存") => {
+    login.set(null);
+    writing.set(false);
     close();
-    const provider =
-      (kind ? providers().find((p) => p.name === kind) : undefined) ??
-      providers().find((p) => p.name === "gemini") ??
-      providers()[0];
-    const catalogName =
-      provider?.name ?? (kind === "opencode" ? "opencode-go" : kind ?? "gemini");
-    const resolvedKind = kind === "opencode" ? "opencode" : loginKind(provider);
-    draft.set({
-      ...newDraft(provider?.id ?? 0, resolvedKind),
-      catalogName,
-      credentialMode: offersDualMode(catalogName)
-        ? "login"
-        : resolvedKind === "static"
-          ? "apiKey"
-          : "login",
-      region: catalogName.includes("-intl") ? "international" : "domestic",
-      codingPlan: catalogName.includes("-code"),
-    });
+    notify(message);
+    props.reload();
+  };
+  const add = () => {
+    if (busy() || writing()) return;
+    close();
+    const d = newDraft("openai");
+    draft.set({ ...d, label: suggestedLabel(d.choice, providers()) });
     menu.set(null);
   };
   const edit = (row: AccountView) => {
+    if (writing()) return;
     close();
     const k = row.key;
-    const providerName =
-      providers().find((p) => p.id === k.provider_id)?.name ?? "";
-    const zc = zcodeChoiceForName(providerName);
+    const zc = k.auth_kind === "zcode_oauth" ? zcodeRelogin(k.plan_type) : undefined;
     draft.set({
       ...newDraft(k.provider_id),
-      catalogName: providerName,
-      credentialMode:
-        k.auth_kind === "static" && offersDualMode(providerName) ? "apiKey" : "login",
-      region: providerName.includes("-intl") ? "international" : "domestic",
-      codingPlan: providerName.includes("-code"),
-      zcodeFamily: zc.family,
-      zcodePlan: zc.plan,
+      choice: {
+        selection: k.provider_id, zcodePlan: zc?.plan,
+        zcodeFamily: zc?.channels.length === 1 ? zc.channels[0]![0] : undefined,
+      },
+      zcodeChannels: zc?.channels,
       id: k.id,
       label: k.label,
+      automatic: false,
       concurrency: k.max_concurrency == null ? "" : String(k.max_concurrency),
       proxyConfigured: Boolean(k.proxy_configured),
-      groupIds: row.groups.map((g) => g.id),
-      models: [...(k.allowed_models ?? [])],
+      groupIds: row.groups.map(g => g.id),
+      models: k.allowed_models ?? [],
       catalog: k.models ?? [],
       authKind: k.auth_kind,
-      kind: accountKind(k.auth_kind),
     });
     menu.set(null);
-    if (k.auth_kind === "static")
-      void props.gateway
-        .revealUpstreamKey(k.provider_id, k.id)
-        .then((r) => {
-          if (draft()?.id === k.id && typeof r.api_key === "string")
-            preview.set(`${r.api_key.slice(0, 5)}...${r.api_key.slice(-4)}`);
-        })
-        .catch(() => {});
   };
   const reveal = () => {
+    const d = draft(), mine = generation;
+    if (d?.id == null || typeof d.choice.selection !== "number" || d.authKind !== "static") return;
+    if (preview()) { preview.set(""); return; }
+    void props.gateway.revealUpstreamKey(d.choice.selection, d.id).then(r => {
+      if (mine === generation && typeof r.api_key === "string") preview.set(r.api_key);
+    }).catch(() => { if (mine === generation) error.set("读取凭据失败"); });
+  };
+  const choose = (patch: Partial<ProviderChoice>) => {
     const d = draft();
-    if (d?.id == null || d.authKind !== "static") return;
-    void props.gateway
-      .revealUpstreamKey(d.providerId, d.id)
-      .then((r) => {
-        if (draft()?.id === d.id && typeof r.api_key === "string")
-          preview.set(r.api_key);
-      })
-      .catch(fail);
-  };
-  const select = (id: number, kind?: string, catalogName?: string) => {
-    const provider = providers().find((p) => p.id === id);
-    const name = provider?.name ?? catalogName ?? "";
-    const resolvedKind = kind ?? loginKindForName(name);
-    const cur = draft();
-    const zc = vendorKey(name) === "zcode" ? zcodeChoiceForName(name) : null;
-    // GPUI parity: an account-login vendor labels the new key after the
-    // vendor when the operator has not typed a label yet.
-    const targetName = resolveCatalogTarget({
-      catalogName: name,
-      region: cur?.region ?? "domestic",
-      codingPlan: cur?.codingPlan ?? false,
-      zcodeFamily: cur?.zcodeFamily ?? "zai",
-      zcodePlan: cur?.zcodePlan ?? "individual",
-    }).name;
-    change({
-      providerId: id,
-      catalogName: catalogName ?? name,
-      credentialMode: offersDualMode(name)
-        ? "login"
-        : resolvedKind === "static"
-          ? "apiKey"
-          : "login",
-      kind: resolvedKind,
-      region: name.includes("-intl") ? "international" : (cur?.region ?? "domestic"),
-      codingPlan: name.includes("-code")
-        ? true
-        : vendorKey(name) === "zcode"
-          ? false
-          : (cur?.codingPlan ?? false),
-      ...(zc ? { zcodeFamily: zc.family, zcodePlan: zc.plan } : {}),
-      credential: "",
-      apiKey: "",
-      catalog: [],
-      models: [],
-      entrance: "",
-      custom: false,
-      kiroApiRegion: "",
-      kiroCount: 0,
-      kiroItems: [],
-      ...(!cur?.label.trim() && loginKindForName(targetName) !== "static"
-        ? { label: targetName }
-        : {}),
+    if (!d || d.id !== null || frozen()) return;
+    if (Object.entries(patch).every(([key, value]) => d.choice[key as keyof ProviderChoice] === value)) return;
+    const choice = patch.selection === undefined ? { ...d.choice, ...patch } : defaultChoice(patch.selection);
+    invalidate();
+    draft.set({
+      ...d, choice, label: d.automatic ? suggestedLabel(choice, formProviders()) : d.label,
+      entrance: "personal", credential: "", kiro: undefined, kiroIssue: undefined, apiKey: "", proxy: "",
+      models: [], catalog: [], validation: undefined,
     });
-    login.set(null);
-    preview.set("");
   };
-  const selectCustom = () => {
-    close();
-    draft.set({ ...newDraft(0, "static"), custom: true });
-    menu.set(null);
+  const change = (patch: Partial<AccountDraft>) => {
+    const d = draft();
+    if (!d || frozen()) return;
+    const next = { ...d, ...patch };
+    if (patch.label !== undefined) next.automatic = false;
+    const validated = d.validation;
+    // Discard stale IDs only on a positive choice. Deselecting the last
+    // available model must not turn the remaining stale IDs into allow-all.
+    if (patch.models && validated && patch.models.length > d.models.length) {
+      next.models = patch.models.filter(id => validated.some(m => m.id === id));
+    }
+    if (patch.entrance === d.entrance) return;
+    if (patch.entrance !== undefined && patch.entrance !== d.entrance) next.credential = "";
+    if (d.id === null && kind() === "kiro" && patch.credential !== undefined) {
+      next.kiroIssue = undefined;
+      try { next.kiro = parseKiroExport(patch.credential); }
+      catch (cause) {
+        next.kiro = undefined;
+        if (patch.credential.trim()) next.kiroIssue = cause instanceof Error && cause.message === MIXED_KIRO_REGIONS
+          ? MIXED_KIRO_REGIONS : "Kiro 凭据无效，请检查 JSON 和必填字段";
+      }
+      next.choice = { ...d.choice, kiroApiRegion: next.kiro?.apiRegion };
+      if (d.automatic) next.label = suggestedLabel(next.choice, providers());
+    }
+    if (d.id === null && (patch.apiKey !== undefined || patch.proxy !== undefined)) {
+      next.models = [];
+      next.catalog = [];
+      next.validation = undefined;
+    }
+    invalidate();
+    draft.set(next);
+  };
+  // Drop a probe if a server-side change replaced its target. Never send a
+  // pasted credential to a changed custom endpoint without a fresh paste.
+  let boundIdentity = "";
+  effect(() => {
+    // A rejected write will thaw this same draft. Keep its original binding
+    // until then; only a verified create receipt may advance it mid-write.
+    if (frozen()) return;
+    const id = identity(), d = draft();
+    const previous = boundIdentity;
+    boundIdentity = id;
+    if (d?.id !== null || !previous || previous === id) return;
+    if (d.apiKey || (kind() === "static" && d.proxy) || working() || login()) {
+      invalidate();
+      draft.set({ ...d, apiKey: "", proxy: "", models: [], catalog: [], validation: undefined });
+      error.set("供应商配置已变更，请重新确认并填写凭据");
+    }
+  });
+  const perform = async (action: (mine: number) => Promise<void>) => {
+    if (working() || busy() || waiting()) return;
+    const mine = ++generation;
+    error.set("");
+    working.set(true);
+    try {
+      await action(mine);
+    } catch (cause) {
+      if (mine !== generation) return;
+      if (writing() && draft()?.id === null && !(cause instanceof GatewayError && cause.status < 500)) {
+        recovery.set({ type: "unknown" });
+        error.set("提交结果未知，请关闭后核对账号列表，避免重复添加");
+        props.reload();
+      } else {
+        if (receipt()) props.reload();
+        error.set("操作失败，请检查凭据、名称和配置后重试");
+      }
+    } finally {
+      if (mine === generation) {
+        working.set(false);
+        writing.set(false);
+      }
+    }
+  };
+  const validate = async (d: AccountDraft, target: Target, mine: number) => {
+    const models = await props.gateway.validateKey(providerBodyFromSpec(target.spec), d.apiKey.trim(), d.proxy.trim() || null);
+    if (generation !== mine || identity() !== targetIdentity(target)) return;
+    draft.set({ ...d, catalog: models, validation: models });
+    return models;
   };
   const probe = () => {
-    const d = draft();
-    if (!d) return;
-    if (d.id === null) {
-      const isStaticCreation =
-        d.kind === "static" || d.credentialMode === "apiKey";
-      if (!isStaticCreation || !d.apiKey.trim()) {
-        error.set("请先填写 API Key，再获取模型（保存时也会自动校验）");
-        return;
-      }
-      void run(async () => {
-        const existingRow = providers().find((p) => p.id === d.providerId);
-        const spec = d.custom
-          ? customProviderBody({
-              name: d.label.trim(),
-              protocol: d.customProtocol,
-              baseUrl: d.customBaseUrl,
-              dns: d.customDns,
-            })
-          : providerBodyFromSpec(
-              resolveCatalogTarget(
-                {
-                  catalogName: d.catalogName || existingRow?.name || "",
-                  region: d.region,
-                  codingPlan: d.codingPlan,
-                  zcodeFamily: d.zcodeFamily,
-                  zcodePlan: d.zcodePlan,
-                },
-                // Chips are the current choice: resolve from them, not a
-                // previously selected row.
-                undefined,
-              ),
-            );
-        const result = await props.gateway.validateKey(
-          {
-            name: String(spec.name),
-            protocol: String(spec.protocol),
-            base_url: String(spec.base_url),
-            auth_scheme: String(spec.auth_scheme ?? "bearer"),
-            dns: String(spec.dns ?? "overseas"),
-          },
-          d.apiKey.trim(),
-          d.proxy.trim() || null,
-        );
-        const models = Array.isArray(result) ? result : result.models;
-        if (Array.isArray(models) && models.length && draft()?.apiKey === d.apiKey)
-          change({ catalog: models });
+    const d = draft(), target = resolved()?.target;
+    if (!d || frozen()) return;
+    if (d.id !== null) {
+      const id = d.id;
+      void perform(async mine => {
+        const catalog = await props.gateway.accountModels(id);
+        if (mine !== generation) return;
+        if (catalog.length) draft.set({ ...d, catalog });
+        props.reload();
       });
+    } else if (target && kind() === "static" && d.apiKey.trim() && identity() === boundIdentity) {
+      void perform(async mine => {
+        if (d.validation) draft.set({ ...d, validation: undefined });
+        await validate(d, target, mine);
+      });
+    }
+  };
+  const startLogin = async (mine: number, providerId: number, body: Record<string, unknown>) => {
+    const d = draft();
+    if (!d || generation !== mine) return;
+    const flow = kind();
+    const { zcodeFamily: family, zcodePlan: plan } = d.choice;
+    if (flow === "zcode" && (!family || !plan)) {
+      error.set("请确认 ZCode 套餐和登录渠道");
       return;
     }
-    void run(async () => {
-      const result = await props.gateway.probeKey(d.id!);
-      const models = Array.isArray(result) ? result : result.models;
-      if (Array.isArray(models) && models.length && draft()?.id === d.id)
-        change({ catalog: models });
+    const r = await props.gateway.loginStart(flow, providerId, {
+      ...body,
+      ...(flow === "zcode" ? { family, plan } : {}),
+    });
+    if (typeof r.session !== "string" || !r.session) throw new Error("登录失败");
+    if (mine !== generation) { cancelSession(flow, r.session); return; }
+    login.set({
+      kind: flow, session: r.session, status: "等待登录", url: loginUrl(r), terminal: false,
+      expiresAt: loginExpiresAt(r), pollMs: loginPollMs(r), relogin: d.id !== null,
+      code: typeof r.user_code === "string" ? r.user_code : "", candidates: [],
     });
   };
-  const startLogin = (
-    d: AccountDraft,
-    body: Record<string, unknown>,
-    relogin: boolean,
-  ) => {
-    busy.set(true);
-    error.set("");
-    void props.gateway
-      .loginStart(d.kind, d.providerId, body)
-      .then((r) => {
-        if (draft() !== d) return;
-        login.set({
-          kind: d.kind,
-          session: String(r.session ?? ""),
-          status:
-            [r.user_code]
-              .filter((v) => typeof v === "string")
-              .join(" · ") || "等待登录",
-          url: loginUrl(r),
-          terminal: false,
-          expiresAt: loginExpiresAt(r),
-          pollMs: loginPollMs(r),
-          code: typeof r.user_code === "string" ? r.user_code : "",
-          candidates: [],
-          relogin,
-        });
-      })
-      .catch(() => error.set("登录失败，请重试"))
-      .finally(() => busy.set(false));
-  };
-  /** Re-authorize an existing account: the server replaces that key's
-   *  credential and leaves its label, groups and concurrency cap alone. */
   const relogin = () => {
-    const d = draft();
-    if (!d || d.id === null || !d.providerId) return;
-    startLogin(
-      d,
-      {
-        key_id: d.id,
-        label: d.label,
-        ...(d.kind === "zcode"
-          ? { family: d.zcodeFamily, plan: d.zcodePlan }
-          : {}),
-      },
-      true,
-    );
+    const d = draft(), id = d?.choice.selection;
+    if (d?.id == null || typeof id !== "number") return;
+    const proxy = d.proxy.trim();
+    void perform(mine => startLogin(mine, id, {
+      key_id: d.id, label: d.label, ...(proxy ? { proxy_url: proxy } : {}),
+    }));
   };
-  /** Find-or-create the catalog provider row a creation lands on (GPUI's
-   *  `target()`): a stored row wins verbatim, a missing one is created with
-   *  exactly the catalog parameters. */
-  const ensureProvider = async (
-    specBody: Record<string, unknown>,
-  ): Promise<{ id: number; created: boolean }> => {
-    const existing = providers().find((p) => p.name === specBody.name);
-    if (existing) return { id: existing.id, created: false };
-    const created = await props.gateway.createProvider(specBody);
-    return { id: created.id, created: true };
+  const snapshot = async (keyId: number, models: AccountModel[]) => {
+    if (models.length) {
+      try {
+        await props.gateway.saveKeyModels(keyId, models);
+      } catch {
+        recovery.set({ type: "snapshot", keyId, models });
+        error.set("账号已添加，模型保存失败。可重试或稍后在编辑中重新获取。");
+        props.reload();
+        return;
+      }
+    }
+    completed();
+  };
+  const importBatch = async (batch: Extract<Recovery, { type: "kiro" }>, d: AccountDraft) => {
+    const pending: typeof batch.pending = [];
+    for (const item of batch.pending) {
+      try {
+        await props.gateway.importKiro(batch.providerId, {
+          ...item, create_only: true, group_ids: d.groupIds,
+          ...(d.concurrency.trim() ? { max_concurrency: Number(d.concurrency) } : {}),
+          ...(d.proxy.trim() ? { proxy_url: d.proxy.trim() } : {}),
+        });
+      } catch (cause) {
+        // Only the gateway's exact Kiro pre-write rejection is safe to retry.
+        if (!(cause instanceof GatewayError)) throw cause;
+        if (cause.status >= 500 && !(cause.status === 502 && cause.message === "upstream probe failed")) throw cause;
+        pending.push(item);
+      }
+    }
+    if (!pending.length) { completed(); return; }
+    // If nothing was written the operator can still correct the JSON.
+    if (pending.length !== d.kiro?.count) recovery.set({ ...batch, pending });
+    error.set(`有 ${pending.length} 个账号导入失败，仅重试失败项`);
+    props.reload();
   };
   const save = () => {
-    const d = draft();
-    if (!d) return;
-    const label = d.label.trim(),
-      concurrency = d.concurrency.trim() ? Number(d.concurrency) : null;
-    if (!label) {
-      error.set("label 不能为空");
+    const d = draft(), retry = recovery();
+    if (!d || working() || waiting() || retry?.type === "unknown") return;
+    if (retry?.type === "kiro" && resolved()?.target?.existing?.id !== retry.providerId) {
+      error.set("供应商已变更，请关闭并核对导入结果");
       return;
     }
-    if (
-      concurrency !== null &&
-      (!Number.isInteger(concurrency) || concurrency <= 0)
-    ) {
-      error.set("并发上限必须为正整数");
-      return;
+    const label = d.label.trim(), limit = d.concurrency.trim();
+    if (!label) { error.set("请填写账号名称"); return; }
+    if (limit && (!/^\d+$/.test(limit) || Number(limit) < 1 || Number(limit) > 2_147_483_647)) {
+      error.set("并发上限必须为正整数"); return;
     }
-    const base = {
-      label,
-      max_concurrency: concurrency,
-      group_ids: d.groupIds,
-      proxy_url: d.proxy.trim() || null,
-    };
-    const completed = () => {
-      draft.set(null);
-      login.set(null);
-      preview.set("");
-      notify("账号已保存");
-    };
-    if (d.id !== null && d.kind === "antigravity") {
-      if (!d.credential.trim()) {
-        error.set("请填写 refresh token");
+    const base = { label, max_concurrency: limit ? Number(limit) : null, group_ids: d.groupIds, proxy_url: d.proxy.trim() || null };
+    const flow = kind();
+    const antigravity = () => ({ ...base, refresh_token: d.credential.trim(), client_kind: d.entrance });
+    if (flow === "antigravity" && !d.credential.trim()) { error.set("请填写刷新令牌"); return; }
+    void perform(async mine => {
+      if (retry) {
+        writing.set(true);
+        if (retry.type === "snapshot") await snapshot(retry.keyId, retry.models);
+        else await importBatch(retry, d);
         return;
       }
-      void run(
-        () =>
-          props.gateway.importAntigravity(d.providerId, {
-            ...base,
-            refresh_token: d.credential.trim(),
-            client_kind: d.entrance || "personal",
-            key_id: d.id,
-          }),
-        completed,
-      );
-      return;
-    }
-    if (d.id !== null) {
-      const body: Record<string, unknown> = {
-        label,
-        max_concurrency: concurrency,
-        allowed_models: d.models.length ? d.models : null,
-        group_ids: d.groupIds,
-      };
-      if (d.proxyClear || d.proxy.trim()) body.proxy_url = base.proxy_url;
-      void run(
-        () => props.gateway.patchUpstreamKey(d.providerId, d.id!, body),
-        completed,
-      );
-      return;
-    }
-    if (!d.custom && !d.providerId && !d.catalogName && d.kind !== "kiro") {
-      error.set("请先选择供应商");
-      return;
-    }
-    let customBody: Record<string, unknown> | null = null;
-    if (d.custom) {
-      try {
-        customBody = customProviderBody({
-          name: label,
-          protocol: d.customProtocol,
-          baseUrl: d.customBaseUrl,
-          dns: d.customDns,
+      if (d.id !== null) {
+        const id = d.choice.selection;
+        if (typeof id !== "number") return;
+        writing.set(true);
+        if (flow === "antigravity") await props.gateway.importAntigravity(id, { ...antigravity(), key_id: d.id });
+        else await props.gateway.patchUpstreamKey(id, d.id, {
+          label, max_concurrency: base.max_concurrency, group_ids: d.groupIds,
+          allowed_models: d.models.length ? d.models : null,
+          ...(d.proxyClear || d.proxy.trim() ? { proxy_url: base.proxy_url } : {}),
         });
-      } catch (e) {
-        error.set(e instanceof Error ? e.message : "自定义 endpoint 无效");
+        completed();
         return;
       }
-    }
-    const isApiKeyCreation =
-      d.kind === "static" || d.credentialMode === "apiKey";
-    if (isApiKeyCreation) {
-      if (!d.apiKey.trim()) {
-        error.set("API Key 不能为空");
-        return;
+      const { target, labels } = resolved() ?? {};
+      if (!target) return;
+      if (flow === "kiro" && (!d.kiro || !labels)) return;
+      let models = d.validation;
+      if (flow === "static") {
+        if (!d.apiKey.trim()) { error.set("请填写 API Key"); return; }
+        if (identity() !== boundIdentity) return;
+        models ??= await validate(d, target, mine);
+        if (!models || generation !== mine || identity() !== targetIdentity(target) || resolved()?.issue) return;
       }
-      void run(async () => {
-        const existingRow = providers().find((p) => p.id === d.providerId);
-        const specBody =
-          customBody ??
-          providerBodyFromSpec(
-            resolveCatalogTarget(
-              {
-                catalogName: d.catalogName || existingRow?.name || "",
-                region: d.region,
-                codingPlan: d.codingPlan,
-                zcodeFamily: d.zcodeFamily,
-                zcodePlan: d.zcodePlan,
-              },
-              undefined,
-            ),
-          );
-        // GPUI parity: validate the key against its target spec before any
-        // write, so a bad key never creates a row or an account.
-        await props.gateway.validateKey(
-          {
-            name: String(specBody.name),
-            protocol: String(specBody.protocol),
-            base_url: String(specBody.base_url),
-            auth_scheme: String(specBody.auth_scheme ?? "bearer"),
-            dns: String(specBody.dns ?? "overseas"),
-          },
-          d.apiKey.trim(),
-          d.proxy.trim() || null,
-        );
-        const target = await ensureProvider(specBody);
-        try {
-          await props.gateway.createUpstreamKey(target.id, {
-            ...base,
-            api_key: d.apiKey.trim(),
-            allowed_models: d.models.length ? d.models : null,
-          });
-        } catch (e) {
-          if (target.created)
-            await props.gateway.deleteProvider(target.id).catch(() => {});
-          throw e;
+      // Only the resolved row, or the ID returned for exactly this spec.
+      // Never delete a provider on partial failure: another key may use it.
+      let providerId = target.existing?.id;
+      if (providerId === undefined) {
+        writing.set(true);
+        const spec = providerBodyFromSpec(target.spec);
+        providerId = (await props.gateway.createProvider(spec)).id;
+        if (!Number.isSafeInteger(providerId) || providerId <= 0) throw new Error("供应商创建结果未知");
+        if (mine !== generation) return;
+        const created = { ...spec, id: providerId };
+        receipt.set(created);
+        if (d.choice.selection === "custom") {
+          draft.set({ ...draft()!, choice: { selection: providerId } });
         }
-      }, completed);
-      return;
-    }
-    if (d.kind === "antigravity") {
-      if (!d.credential.trim()) {
-        error.set("请填写 refresh token");
-        return;
-      }
-      void run(async () => {
-        const existingRow = providers().find((p) => p.id === d.providerId);
-        const target = existingRow
-          ? { id: existingRow.id, created: false }
-          : await ensureProvider(
-              providerBodyFromSpec(
-                resolveCatalogTarget({
-                  catalogName: d.catalogName || "antigravity",
-                  region: d.region,
-                  codingPlan: false,
-                  zcodeFamily: d.zcodeFamily,
-                  zcodePlan: d.zcodePlan,
-                }),
-              ),
-            );
-        await props.gateway.importAntigravity(target.id, {
-          ...base,
-          refresh_token: d.credential.trim(),
-          client_kind: d.entrance || "personal",
-        });
-      }, completed);
-      return;
-    }
-    if (d.kind === "kiro") {
-      let parsed: ReturnType<typeof parseKiroExport>;
-      try {
-        parsed = parseKiroExport(d.credential);
-      } catch (e) {
-        error.set(e instanceof Error ? e.message : "Kiro JSON 无效");
-        return;
-      }
-      let labels: string[];
-      try {
-        labels = kiroImportLabels(
-          label,
-          rows().map((r) => r.key.label),
-          parsed.count,
-        );
-      } catch (e) {
-        error.set(e instanceof Error ? e.message : "label 无效");
-        return;
-      }
-      const providerName = `kiro-${parsed.apiRegion}`;
-      void (async () => {
-        busy.set(true);
-        error.set("");
-        try {
-          let providerId = providers().find((p) => p.name === providerName)?.id;
-          if (!providerId) {
-            const created = await props.gateway.createProvider({
-              name: providerName,
-              protocol: "kiro",
-              base_url: kiroEndpoint(parsed.apiRegion),
-              auth_scheme: "bearer",
-              dns: "overseas",
-              enabled: true,
-            });
-            providerId = created.id;
-          }
-          const failures: string[] = [];
-          for (let i = 0; i < parsed.items.length; i++) {
-            try {
-              await props.gateway.importKiro(providerId, {
-                label: labels[i],
-                credentials: parsed.items[i],
-                group_ids: d.groupIds,
-                ...(concurrency !== null ? { max_concurrency: concurrency } : {}),
-                ...(d.proxy.trim() ? { proxy_url: d.proxy.trim() } : {}),
-              });
-            } catch {
-              failures.push(labels[i]!);
-            }
-          }
-          if (failures.length === 0) {
-            completed();
-            props.reload();
-          } else {
-            error.set(`以下账号导入失败：${failures.join("、")}`);
-            if (failures.length < labels.length) props.reload();
-          }
-        } catch (cause) {
-          fail(cause);
-        } finally {
-          busy.set(false);
-        }
-      })();
-      return;
-    }
-    // Account-login creation: find-or-create the row first (a session needs
-    // a real provider id), then start the vendor flow against it.
-    void run(async () => {
-      const existingRow = providers().find((p) => p.id === d.providerId);
-      const specBody = providerBodyFromSpec(
-        resolveCatalogTarget(
-          {
-            catalogName: d.catalogName || existingRow?.name || "",
-            region: d.region,
-            codingPlan: d.codingPlan,
-            zcodeFamily: d.zcodeFamily,
-            zcodePlan: d.zcodePlan,
-          },
-          undefined,
-        ),
-      );
-      const target = await ensureProvider(specBody);
-      if (target.id !== d.providerId) change({ providerId: target.id });
-      const current = draft();
-      if (!current) return;
-      startLogin(
-        current,
-        {
-          ...base,
-          ...(d.kind === "zcode"
-            ? { family: d.zcodeFamily, plan: d.zcodePlan }
-            : {}),
-        },
-        false,
-      );
-    });
-    return;
-  };
-  const poll = () => {
-    const l = login();
-    if (!l?.session || l.terminal) return;
-    void props.gateway
-      .loginStatus(l.kind, l.session)
-      .then((r) => {
-        if (login()?.session !== l.session) return;
-        if (r.key_id || r.state === "succeeded") {
-          draft.set(null);
-          login.set(null);
-          notify(l.relogin ? "已重新登录" : "账号已保存");
-          props.reload();
+        const expected = targetIdentity({ ...target, existing: created });
+        if (identity() !== expected) {
+          error.set("供应商配置已变更，请重新选择");
           return;
         }
-        const state = typeof r.state === "string" ? r.state : "";
-        const terminalText = LOGIN_TERMINAL[state];
-        const terminal = terminalText !== undefined;
-        const message = typeof r.message === "string" ? r.message.trim() : "";
-        const waitingStatus = [r.user_code]
-          .filter((v) => typeof v === "string")
-          .join(" · ");
-        login.set({
-          ...l,
-          status: terminal
-            ? message || terminalText
-            : waitingStatus || l.status || "等待登录",
-          url: terminal ? "" : loginUrl(r) || l.url,
-          terminal,
-          expiresAt: loginExpiresAt(r) ?? l.expiresAt,
-          pollMs: loginPollMs(r),
-          code:
-            typeof r.user_code === "string" && r.user_code ? r.user_code : l.code,
-          candidates:
-            !terminal && Array.isArray(r.candidates)
-              ? (r.candidates as Array<Record<string, unknown>>)
-              : [],
+        boundIdentity = expected;
+      }
+      if (flow === "static") {
+        writing.set(true);
+        const key = await props.gateway.createUpstreamKey(providerId, {
+          ...base, api_key: d.apiKey.trim(), allowed_models: draft()!.models.length ? draft()!.models : null,
         });
-      })
-      .catch(() => {
-        // A transient gateway hiccup must not kill the wait: the next
-        // auto-poll retries. The manual button surfaces the same path.
-        if (login()?.session === l.session && !login()?.terminal)
-          error.set("登录状态查询失败，正在自动重试…");
-      });
+        if (!Number.isSafeInteger(key.id) || key.id <= 0) throw new Error("账号创建结果未知");
+        await snapshot(key.id, models!);
+      } else if (flow === "antigravity") {
+        writing.set(true);
+        await props.gateway.importAntigravity(providerId, antigravity());
+        completed();
+      } else if (flow === "kiro" && d.kiro && labels) {
+        writing.set(true);
+        const pending = d.kiro.items.map((credentials, i) => ({ label: labels[i]!, credentials }));
+        await importBatch({ type: "kiro", providerId, pending }, d);
+      } else {
+        writing.set(false);
+        if (receipt()) props.reload();
+        await startLogin(mine, providerId, base);
+      }
+    });
   };
-  // Auto-poll a waiting login at the vendor's cadence so finishing it in the
-  // browser closes the form without a manual click.
+  let polling: LoginState | null = null;
+  const poll = async (candidate?: Record<string, unknown>) => {
+    const l = login();
+    if (!l || l.terminal || polling === l) return;
+    polling = l;
+    try {
+      if (candidate) {
+        if (l.kind !== "zcode" || !l.candidates.includes(candidate)) return;
+        await props.gateway.selectZcodeTeam(l.session, {
+          organization_id: candidate.organization_id, project_id: candidate.project_id,
+          product_id: candidate.product_id ?? null,
+        });
+        if (login() !== l) return;
+      }
+      const r = await props.gateway.loginStatus(l.kind, l.session);
+      if (login() !== l) return;
+      error.set("");
+      if (r.key_id || r.state === "succeeded") {
+        completed(l.relogin ? "已重新登录" : "账号已保存");
+        return;
+      }
+      const terminal = typeof r.state === "string" ? LOGIN_TERMINAL[r.state] : undefined;
+      login.set({
+        ...l, terminal: !!terminal, status: terminal || "等待登录",
+        url: terminal ? "" : loginUrl(r) || l.url,
+        code: typeof r.user_code === "string" && r.user_code ? r.user_code : l.code,
+        candidates: !terminal && Array.isArray(r.candidates) ? r.candidates : [],
+      });
+    } catch (cause) {
+      if (login() !== l) return;
+      if (cause instanceof GatewayError && cause.status === 404) {
+        login.set({ ...l, terminal: true, status: "登录已过期，请重新发起", candidates: [] });
+      } else error.set(candidate ? "团队选择失败，请重试" : "登录状态查询失败，正在自动重试…");
+    } finally {
+      if (polling === l) polling = null;
+    }
+  };
   effect(() => {
     const l = login();
-    if (!l?.session || l.terminal) return;
-    const timer = setInterval(poll, l.pollMs);
+    if (!l || l.terminal) return;
+    const timer = setInterval(() => void poll(), l.pollMs);
     return () => clearInterval(timer);
   });
   const move = (keyId: number, delta: number) => {
@@ -939,26 +774,27 @@ export function ProvidersPage(props: {
   const form = (w?: number): JSX.Element => (
     <AccountForm
       draft={draft()!}
-      providers={providers()}
+      providers={formProviders()}
       groups={groups()}
       width={w}
       change={change}
-      select={select}
-      selectCustom={selectCustom}
+      choose={choose}
+      kind={kind()}
+      spec={resolved()?.target?.spec}
+      issue={resolved()?.issue ?? ""}
+      kiroLabel={draft()?.automatic && draft()?.kiro?.count === 1 ? resolved()?.labels?.[0] : undefined}
       cancel={close}
       save={save}
       relogin={relogin}
       probe={probe}
       reveal={reveal}
       credentialPreview={preview()}
-      loginStatus={login()?.status ?? ""}
-      loginCode={login()?.code ?? ""}
-      loginUrl={login()?.url ?? ""}
-      loginExpiresAt={login()?.expiresAt ?? null}
-      loginTerminal={login()?.terminal ?? false}
+      login={login()}
       poll={poll}
       error={error()}
-      busy={busy()}
+      busy={busy() || working()}
+      writing={writing()}
+      recovery={recovery()}
     />
   );
   usePageActions(
@@ -995,7 +831,6 @@ export function ProvidersPage(props: {
           </>}</Each>
           <MenuSeparator class="bg-border" style={{ height: 1, marginVertical: 3 }} />
           <MenuItem class={menuItemClass} style={{ height: 26 }} onSelect={() => manage.set(!manage())}>{menuLabel("⚙", "管理供应商 / 分组")}</MenuItem>
-          <MenuItem class={menuItemClass} style={{ height: 26 }} onSelect={() => add("opencode")}>{menuLabel("+", "开始登录")}</MenuItem>
         </Menu>
         <Button label="刷新" variant="quiet" onPress={props.reload} />
       </View>
@@ -1197,26 +1032,6 @@ export function ProvidersPage(props: {
           {filter() === "archived" ? "没有已归档的账号" : "尚无账号"}
         </Text>
       </If>
-      <Each of={login()?.candidates ?? []}>
-        {(c) => (
-          <Button
-            label={`选择 ${c().organization_name ?? c().organization_id} / ${c().project_name ?? c().project_id}`}
-            variant="quiet"
-            onPress={() => {
-              const l = login();
-              if (l)
-                void props.gateway
-                  .selectZcodeTeam(l.session, {
-                    organization_id: c().organization_id,
-                    project_id: c().project_id,
-                    product_id: c().product_id ?? null,
-                  })
-                  .then(poll)
-                  .catch(fail);
-            }}
-          />
-        )}
-      </Each>
     </PageBody>
   );
 }

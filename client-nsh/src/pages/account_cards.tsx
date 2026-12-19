@@ -7,6 +7,7 @@ import { windowTrend, quotaBand, resetLine, shortDate, type Trend as TrendData }
 import { Meter } from "../design";
 import { AccountDragGrip, type AccountDragHandle } from "./account_drag";
 import { CodexResetButton, CodexResetStatus, type CodexResetActions } from "./codex_reset";
+import { brandForName, type BrandKey, providerTitle, variantTags } from "./catalog";
 import anthropic from "../../assets/providers/anthropic.svg";
 import commandcode from "../../assets/providers/commandcode.svg";
 import cursor from "../../assets/providers/cursor.svg";
@@ -68,43 +69,13 @@ export function accounts(data?: Bootstrap, now = Date.now()): AccountView[] {
       };
     });
 }
-/** Display names from the old GPUI provider catalog. Stored rows keep their
- *  raw names (including region variants), so translate here instead of
- *  showing internal identifiers to administrators. */
-const PROVIDER_TITLES: Record<string, string> = {
-  openai: "OpenAI",
-  anthropic: "Anthropic",
-  gemini: "Gemini",
-  antigravity: "Antigravity",
-  kiro: "Kiro",
-  cursor: "Cursor",
-  opencode: "OpenCode Go",
-  "opencode-go": "OpenCode Go",
-  workbuddy: "WorkBuddy",
-  "workbuddy-intl": "WorkBuddy · 国际",
-  codex: "Codex",
-  "openai-codex": "ChatGPT Codex",
-  glm: "智谱",
-  "glm-intl": "智谱 · 国际",
-  "glm-code": "智谱 Coding",
-  "glm-code-intl": "智谱 Coding · 国际",
-  deepseek: "DeepSeek",
-  kimi: "Kimi",
-  "kimi-intl": "Kimi · 国际",
-  "kimi-code": "Kimi Code",
-  "kimi-code-intl": "Kimi Code · 国际",
-  commandcode: "Command Code",
-  "openai-embed": "OpenAI 向量",
-  "zcode-zai-code": "ZCode · Z.ai",
-  "zcode-bigmodel-code": "ZCode · BigModel",
-  "zcode-start": "ZCode · Start",
-};
-export function providerTitle(name: string): string {
-  return PROVIDER_TITLES[name] ?? name;
-}
-const logos = { anthropic, commandcode, cursor, deepseek, gemini, antigravity: gemini, kimi, kiro, openai, codex: openai, opencode, workbuddy, glm: zhipu, zcode: zhipu };
-function Brand(props: { name: string }): JSX.Element {
-  const logo = () => Object.entries(logos).find(([name]) => props.name === name || props.name.startsWith(`${name}-`))?.[1];
+export { providerTitle };
+const logos = { anthropic, commandcode, cursor, deepseek, gemini, antigravity: gemini, kimi, kiro, openai, opencode, workbuddy, glm: zhipu, zcode: zhipu } satisfies Record<BrandKey, unknown>;
+export function Brand(props: { name: string }): JSX.Element {
+  const logo = computed(() => {
+    const brand = brandForName(props.name);
+    return brand && logos[brand.key];
+  });
   return <If when={logo() !== undefined} else={<Text style={{width:18,height:18,flexShrink:0}} class="text-sm font-semibold">{props.name.slice(0, 1).toUpperCase()}</Text>}>
     <Image src={logo()} style={{ width: 18, height: 18, flexShrink: 0 }} />
   </If>;
@@ -465,25 +436,6 @@ function Quotas(props: { row: AccountView; timezone?: string; resetActions: Code
     </View>
   );
 }
-// Region badges describe the known catalog endpoint, not the DNS setting.
-function variants(provider?: Provider): string[] {
-  if (!provider) return [];
-  const base = provider.base_url.replace(/\/+$/, "");
-  const entries: Record<string, [string, string, boolean?]> = {
-    kimi: ["https://api.moonshot.cn", "国内"],
-    "kimi-intl": ["https://api.moonshot.ai", "国际"],
-    "kimi-code": ["https://api.kimi.com/coding/v1", "国内", true],
-    "kimi-code-intl": ["https://api.kimi.ai/coding/v1", "国际", true],
-    glm: ["https://open.bigmodel.cn/api/paas/v4", "国内"],
-    "glm-intl": ["https://api.z.ai/api/paas/v4", "国际"],
-    "glm-code": ["https://open.bigmodel.cn/api/coding/paas/v4", "国内", true],
-    "glm-code-intl": ["https://api.z.ai/api/coding/paas/v4", "国际", true],
-    workbuddy: ["https://copilot.tencent.com", "国内"],
-    "workbuddy-intl": ["https://www.workbuddy.ai", "国际"],
-  };
-  const entry = entries[provider.name];
-  return entry && entry[0] === base ? [entry[1], ...(entry[2] ? ["Coding Plan"] : [])] : [];
-}
 
 export function AccountCard(props: {
   row: AccountView;
@@ -496,7 +448,7 @@ export function AccountCard(props: {
   drag?: AccountDragHandle;
   reorder?: boolean;
 }): JSX.Element {
-  const tags = () => variants(props.row.provider);
+  const tags = () => variantTags(props.row.provider);
   const models = () => props.row.key.allowed_models ?? [];
   const hovered = signal(false);
   return (

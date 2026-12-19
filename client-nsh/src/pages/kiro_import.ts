@@ -18,6 +18,7 @@ export interface ParsedKiroExport {
   count: number;
 }
 
+export const MIXED_KIRO_REGIONS = "账号的 API region 不一致，请分开导入";
 const DEFAULT_REGION = "us-east-1";
 const MIN_MILLISECOND_EPOCH = 100_000_000_000;
 
@@ -159,7 +160,7 @@ export function parseKiroExport(raw: string): ParsedKiroExport {
   const checked = elements.map((el, i) => checkElement(el, i, fromAccountsArray));
   const apiRegion = checked[0]!.apiRegion;
   if (!checked.every((c) => c.apiRegion === apiRegion))
-    throw new Error("账号的 API region 不一致，请分开导入");
+    throw new Error(MIXED_KIRO_REGIONS);
   return {
     items: elements.map((el) => [el]),
     apiRegion,
@@ -185,20 +186,24 @@ export function nextKiroLabels(
     const n = Number(digits);
     if (Number.isSafeInteger(n) && n > max) max = n;
   }
+  if (!Number.isSafeInteger(max + count)) throw new Error("账号序号过大，请更换名称");
   return Array.from({ length: count }, (_, i) => numberedLabel(prefix, max + 1 + i));
 }
 
-/** The labels to import under: a single-account document uses `label`
- *  verbatim; a multi-account one treats it as a prefix and numbers after
- *  the largest existing `{prefix}-N`. */
+/** One account uses its exact name unless an automatic suggestion collides.
+ *  A batch always treats the name as a prefix. Only this provider's keys count. */
 export function kiroImportLabels(
   label: string,
-  existing: Iterable<string>,
+  existing: readonly string[],
   count: number,
+  automatic: boolean,
 ): string[] {
   const trimmed = label.trim();
-  if (!trimmed) throw new Error("label 不能为空");
-  if (count === 1) return [trimmed];
-  if (trimmed.includes("/")) throw new Error("label 前缀不能包含 /");
+  if (!trimmed) throw new Error("请填写账号名称");
+  if (count === 1) {
+    if (!existing.includes(trimmed)) return [trimmed];
+    if (!automatic) throw new Error("该区域已有同名账号，请更换名称");
+  }
+  if (trimmed.includes("/")) throw new Error("账号名称前缀不能包含 /");
   return nextKiroLabels(trimmed, existing, count);
 }

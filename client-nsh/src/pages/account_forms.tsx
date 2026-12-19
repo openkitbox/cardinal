@@ -1,33 +1,22 @@
-import { type JSX, View, Text, signal, effect, openUrl, Clipboard } from "nsh";
+import { type JSX, View, Text, Scroll, Overlay, windowSize, signal, effect, openUrl, Clipboard } from "nsh";
 import { Input } from "nsh/base";
-import { Button } from "../ui";
+import { Button, Segment } from "../ui";
 import { notify } from "../toast";
-import { type AccountGroup, providerTitle } from "./account_cards";
-import type { Provider } from "../api";
+import type { AccountGroup } from "./account_cards";
+import type { AccountModel, Provider } from "../api";
 import {
-  CATALOG_VENDORS,
-  hasCodingPlan,
-  hasRegionVariants,
-  loginKindForName,
-  offersDualMode,
-  resolveCatalogTarget,
-  vendorKey,
+  CUSTOM_PROTOCOLS, OPENAI_ENTRIES, ZCODE_FAMILIES, ZCODE_PLANS,
+  hasCodingPlan, hasRegionVariants, offersDualMode, providerTitle,
+  type CredentialKind, type ProviderChoice, type CatalogSpec,
 } from "./catalog";
-import { parseKiroExport } from "./kiro_import";
+import type { ParsedKiroExport } from "./kiro_import";
+import { ProviderPicker } from "./provider_picker";
 
 export interface AccountDraft {
   id: number | null;
-  providerId: number;
-  catalogName: string;
-  credentialMode: "login" | "apiKey";
-  region: string;
-  codingPlan: boolean;
-  zcodeFamily: string;
-  zcodePlan: string;
-  kiroApiRegion: string;
-  kiroCount: number;
-  kiroItems: unknown[];
+  choice: ProviderChoice;
   label: string;
+  automatic: boolean;
   apiKey: string;
   concurrency: string;
   proxy: string;
@@ -36,117 +25,24 @@ export interface AccountDraft {
   groupIds: number[];
   models: string[];
   catalog: unknown[];
-  kind: string;
-  entrance: string;
+  validation?: AccountModel[];
+  entrance: "personal" | "business";
   credential: string;
+  kiro?: ParsedKiroExport;
+  kiroIssue?: string;
+  zcodeChannels?: ReadonlyArray<typeof ZCODE_FAMILIES[number]>;
   authKind: string;
-  custom: boolean;
-  customProtocol: string;
-  customBaseUrl: string;
-  customDns: string;
 }
 
-/** The protocols a hand-typed endpoint can speak. Matches the old GPUI custom
- *  provider form: Kiro and Gemini have their own import/vendor flows. */
-export const CUSTOM_PROTOCOLS = [
-  { protocol: "openai_chat", label: "OpenAI Chat", placeholder: "https://host/v1" },
-  { protocol: "openai_responses", label: "OpenAI Responses", placeholder: "https://host/v1" },
-  { protocol: "anthropic_messages", label: "Anthropic Messages", placeholder: "https://host" },
-  { protocol: "openai_embeddings", label: "OpenAI Embeddings", placeholder: "https://host/v1" },
-];
-
-/** Provider row a custom-endpoint account creates. The label doubles as the
- *  provider name, exactly as in the GPUI form. */
-export function customProviderBody(draft: {
-  name: string;
-  protocol: string;
-  baseUrl: string;
-  dns: string;
-}): Record<string, unknown> {
-  const name = draft.name.trim();
-  if (!name) throw new Error("label 不能为空（同时作为自定义 provider 名）");
-  if (name.includes("/")) throw new Error("label 不能包含 /");
-  const baseUrl = draft.baseUrl.trim();
-  if (!baseUrl) throw new Error("endpoint 不能为空");
-  const scheme =
-    draft.protocol === "anthropic_messages"
-      ? "x_api_key"
-      : draft.protocol === "gemini"
-        ? "x_goog_api_key"
-        : "bearer";
-  return {
-    name,
-    protocol: draft.protocol,
-    base_url: baseUrl,
-    auth_scheme: scheme,
-    dns: draft.dns === "domestic" ? "domestic" : "overseas",
-    enabled: true,
-  };
+export interface LoginView {
+  status: string;
+  terminal: boolean;
+  url: string;
+  code: string;
+  expiresAt: number | null;
+  candidates: Array<Record<string, unknown>>;
 }
 
-/** One picker entry per vendor, not one per stored provider row. The old GPUI
- *  catalog selected the vendor first and then folded region/plan variants into
- *  chips; NSH previously exposed every row and every login flow separately. */
-export interface ProviderChoice {
-  key: string;
-  label: string;
-  providers: Provider[];
-}
-const PROVIDER_GROUPS: Record<string, string> = {
-  kimi: "kimi",
-  "kimi-intl": "kimi",
-  "kimi-code": "kimi",
-  "kimi-code-intl": "kimi",
-  glm: "glm",
-  "glm-intl": "glm",
-  "glm-code": "glm",
-  "glm-code-intl": "glm",
-  kiro: "kiro",
-  "kiro-eu-central-1": "kiro",
-  "kiro-us-east-1": "kiro",
-  zcode: "zcode",
-  "zcode-zai-code": "zcode",
-  "zcode-bigmodel-code": "zcode",
-  "zcode-start": "zcode",
-  opencode: "opencode",
-  "opencode-go": "opencode",
-  workbuddy: "workbuddy",
-  "workbuddy-intl": "workbuddy",
-};
-export function providerChoices(providers: Provider[]): ProviderChoice[] {
-  const choices: ProviderChoice[] = [];
-  const index = new Map<string, ProviderChoice>();
-  for (const provider of providers) {
-    const key = PROVIDER_GROUPS[provider.name] ?? provider.name;
-    let choice = index.get(key);
-    if (!choice) {
-      choice = { key, label: providerTitle(key), providers: [] };
-      index.set(key, choice);
-      choices.push(choice);
-    }
-    choice.providers.push(provider);
-  }
-  // Vendors with no stored row yet still appear (GPUI parity): saving finds
-  // or creates the row on demand, so the picker is the full catalog.
-  for (const vendor of CATALOG_VENDORS) {
-    if (index.has(vendor.key)) continue;
-    const choice: ProviderChoice = { key: vendor.key, label: vendor.label, providers: [] };
-    index.set(vendor.key, choice);
-    choices.push(choice);
-  }
-  return choices;
-}
-/** A login shortcut is only needed when no stored provider row can offer the
- *  same flow; otherwise selecting the vendor row already does it. */
-const LOGIN_SHORTCUTS = [
-  { kind: "opencode", providers: ["opencode", "opencode-go"] },
-  { kind: "workbuddy", providers: ["workbuddy", "workbuddy-intl"] },
-  { kind: "cursor", providers: ["cursor"] },
-  { kind: "openai", providers: ["openai-codex", "codex"] },
-  { kind: "zcode", providers: ["zcode", "zcode-zai-code", "zcode-bigmodel-code", "zcode-start"] },
-  { kind: "kiro", providers: ["kiro", "kiro-eu-central-1", "kiro-us-east-1"] },
-  { kind: "antigravity", providers: ["antigravity"] },
-];
 export function Row(props: {
   label: string;
   children?: JSX.Element;
@@ -171,9 +67,7 @@ export function Entry(props: {
   placeholder?: string;
   width?: number;
   masked?: boolean;
-  multiline?: boolean;
   id?: string;
-  compact?: boolean;
 }): JSX.Element {
   return (
     <Input
@@ -182,14 +76,13 @@ export function Entry(props: {
       style={{
         width: props.width ?? "100%",
         maxWidth: "100%",
-        height: props.multiline ? 100 : props.compact ? 20 : 26,
+        height: 26,
         paddingHorizontal: 8,
         fontSize: 12,
       }}
       value={props.value}
       placeholder={props.placeholder}
       masked={props.masked}
-      multiline={props.multiline}
       onChange={(e) => props.onChange(e.value)}
     />
   );
@@ -238,675 +131,275 @@ function modelLabel(m: unknown): string {
     .filter(Boolean)
     .join(" · ");
 }
-export function AccountForm(props: {
+interface FormProps {
   draft: AccountDraft;
+  kind: CredentialKind;
   providers: Provider[];
+  spec?: CatalogSpec;
+  issue: string;
+  kiroLabel?: string;
   groups: AccountGroup[];
   width?: number;
   change: (patch: Partial<AccountDraft>) => void;
-  select: (id: number, kind?: string, catalogName?: string) => void;
-  selectCustom: () => void;
+  choose: (patch: Partial<ProviderChoice>) => void;
   cancel: () => void;
   save: () => void;
   relogin: () => void;
   probe: () => void;
   reveal: () => void;
   credentialPreview: string;
-  loginStatus: string;
-  /** Short confirmation code (e.g. `VCWZ-SFTC`); empty when the vendor
-   *  named none. Shown as its own copyable chip, not buried in `loginStatus`. */
-  loginCode: string;
-  /** HTTPS page a started login named; empty when there is none or it ended. */
-  loginUrl: string;
-  /** Deadline (epoch ms) of the login page, from the start answer's
-   *  `expires_in`; null when the vendor named none. Shown as a countdown. */
-  loginExpiresAt: number | null;
-  /** The login reached a terminal state, so polling it again is pointless. */
-  loginTerminal: boolean;
-  poll: () => void;
+  login: LoginView | null;
+  poll: (candidate?: Record<string, unknown>) => void;
   error: string;
   busy: boolean;
-}): JSX.Element {
-  const open = signal(false),
-    query = signal(""),
-    now = signal(Date.now());
-  // Tick once a second while a login page is counting down so the remaining
-  // validity stays live without any manual refresh.
+  writing: boolean;
+  recovery: { type: "kiro"; pending: unknown[] } | { type: "unknown" | "snapshot" } | null;
+}
+
+function Entrances(props: FormProps): JSX.Element {
+  const choice = () => props.draft.choice;
+  const brand = () => String(choice().selection);
+  return <>
+    <If when={brand() === "openai"}>
+      <Row label="接入方式"><Segment idPrefix="openai-entry" options={OPENAI_ENTRIES} value={choice().openaiEntry ?? "openai"}
+        onChange={openaiEntry => props.choose({ openaiEntry })} /></Row>
+    </If>
+    <If when={hasRegionVariants(brand())}>
+      <Row label="区域"><Segment idPrefix="region" options={[["domestic", "国内"], ["international", "国际"]]} value={choice().region ?? "domestic"}
+        onChange={region => props.choose({ region })} /></Row>
+    </If>
+    <If when={hasCodingPlan(brand())}>
+      <Row label="套餐"><Segment idPrefix="plan" options={[["standard", "普通"], ["coding", "Coding Plan"]]} value={choice().codingPlan ? "coding" : "standard"}
+        onChange={value => props.choose({ codingPlan: value === "coding" })} /></Row>
+    </If>
+    <If when={offersDualMode(brand())}>
+      <Row label="认证方式"><Segment idPrefix="mode" options={[["login", "账号登录"], ["apiKey", "API Key"]] as const} value={choice().credentialMode ?? "login"}
+        onChange={credentialMode => props.choose({ credentialMode })} /></Row>
+    </If>
+    <If when={brand() === "zcode"}>
+      <Row label="渠道"><Segment options={ZCODE_FAMILIES} value={choice().zcodeFamily ?? "zai"} onChange={zcodeFamily => props.choose({ zcodeFamily })} /></Row>
+      <Row label="套餐"><Segment options={ZCODE_PLANS} value={choice().zcodePlan ?? "individual"} onChange={zcodePlan => props.choose({ zcodePlan })} /></Row>
+    </If>
+    <If when={brand() === "custom"}>
+      <Row label="供应商名称"><Entry id="custom-name" value={choice().customName ?? ""} placeholder="唯一名称" onChange={customName => props.choose({ customName })} /></Row>
+      <Row label="协议">
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+          <Each of={CUSTOM_PROTOCOLS}>{p => <Chip label={p().label} selected={choice().customProtocol === p().protocol}
+            onPress={() => props.choose({ customProtocol: p().protocol })} />}</Each>
+        </View>
+      </Row>
+      <Row label="服务地址"><Entry id="custom-url" value={choice().customBaseUrl ?? ""}
+        placeholder={CUSTOM_PROTOCOLS.find(c => c.protocol === choice().customProtocol)?.placeholder}
+        onChange={customBaseUrl => props.choose({ customBaseUrl })} /></Row>
+      <Row label="DNS"><Segment options={[["overseas", "国际"], ["domestic", "国内"]]} value={choice().customDns ?? "overseas"}
+        onChange={customDns => props.choose({ customDns })} /></Row>
+    </If>
+  </>;
+}
+
+function LoginPanel(props: FormProps): JSX.Element {
+  const now = signal(Date.now());
+  const session = () => props.login;
   effect(() => {
-    if (props.loginExpiresAt === null || props.loginTerminal) return;
+    if (!session()?.expiresAt || session()?.terminal) return;
     now.set(Date.now());
     const timer = setInterval(() => now.set(Date.now()), 1000);
     return () => clearInterval(timer);
   });
-  const loginCountdown = (): string => {
-    const at = props.loginExpiresAt;
-    if (at === null) return "";
-    const left = Math.max(0, Math.ceil((at - now()) / 1000));
-    if (left === 0) return "已过期";
-    const minutes = Math.floor(left / 60),
-      seconds = left % 60;
-    return minutes > 0
-      ? `${minutes}分${String(seconds).padStart(2, "0")}秒`
-      : `${seconds}秒`;
+  const countdown = () => {
+    const seconds = Math.max(0, Math.ceil(((session()?.expiresAt ?? 0) - now()) / 1000));
+    return seconds ? `剩余 ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}` : "已到期";
   };
-  const creation = () => props.draft.id === null;
-  const staticKey = () =>
-    props.draft.kind === "static" ||
-    (creation() && props.draft.credentialMode === "apiKey");
-  const ag = () => props.draft.kind === "antigravity";
-  const kiro = () => props.draft.kind === "kiro";
-  /** Kinds this client can re-authorize through a login flow. Kiro and
-   *  Antigravity re-authenticate by re-importing a credential instead. */
-  const canRelogin = () =>
-    !creation() &&
-    ["openai", "opencode", "cursor", "workbuddy", "zcode"].includes(props.draft.kind);
-  const choices = () =>
-    props.draft.catalog.filter((m) =>
-      modelId(m).toLowerCase().includes(query().toLowerCase()),
-    );
-  const providerOptions = () => providerChoices(props.providers);
-  const loginShortcuts = () =>
-    LOGIN_SHORTCUTS.filter(
-      (shortcut) =>
-        !props.providers.some((p) => shortcut.providers.includes(p.name)),
-    );
-  const variants = () =>
-    providerOptions().find((choice) =>
-      choice.providers.some((p) => p.id === props.draft.providerId),
-    )?.providers ?? [];
-  const toggleGroup = (id: number) =>
-    props.change({
-      groupIds: props.draft.groupIds.includes(id)
-        ? props.draft.groupIds.filter((g) => g !== id)
-        : [...props.draft.groupIds, id],
-    });
-  const toggleModel = (id: string) =>
-    props.change({
-      models: props.draft.models.includes(id)
-        ? props.draft.models.filter((m) => m !== id)
-        : [...props.draft.models, id],
-    });
-  /** A browser or platform can refuse to open the page (no registered handler,
-   *  a sandboxed web target): say so instead of leaving the press silent. */
-  const openLoginPage = () => {
-    void openUrl(props.loginUrl)
-      .then((result) => {
-        if (!result.opened) notify("无法打开登录页，请复制链接手动打开", "error");
-      })
-      .catch(() => notify("无法打开登录页，请复制链接手动打开", "error"));
+  const copy = (value: string) => {
+    void Clipboard.writeText(value).then(result => {
+      if (result === "failed") notify("复制失败，请重试", "error");
+      else notify("已复制");
+    }).catch(() => notify("复制失败，请重试", "error"));
   };
-  const copyLoginLink = () => {
-    void Clipboard.writeText(props.loginUrl)
-      .then((write) =>
-        write === "failed"
-          ? notify("复制失败，请重试", "error")
-          : notify("登录链接已复制"),
-      )
-      .catch(() => notify("复制失败，请重试", "error"));
+  const openPage = () => {
+    void openUrl(session()?.url ?? "").then(r => {
+      if (!r.opened) notify("无法打开登录页，请复制链接手动打开", "error");
+    }).catch(() => notify("无法打开登录页，请复制链接手动打开", "error"));
   };
-  const copyLoginCode = () => {
-    void Clipboard.writeText(props.loginCode)
-      .then((write) =>
-        write === "failed"
-          ? notify("复制失败，请重试", "error")
-          : notify("验证码已复制"),
-      )
-      .catch(() => notify("复制失败，请重试", "error"));
-  };
-  return (
-    <Panel
-      title={creation() ? "添加账号" : "编辑账号"}
-      width={props.width}
-      id="account-form"
-    >
-      <If when={creation()}>
-        <Row label="Provider">
-          <View style={{ width: 240, maxWidth: "100%", gap: 3 }}>
-            <View
-              testID="provider-choice"
-              onPress={() => open.set(!open())}
-              class="bg-input border border-border rounded"
-              style={{
-                height: 26,
-                paddingHorizontal: 8,
-                justifyContent: "center",
-              }}
-            >
-              <Text class="text-xs text-foreground">
-                {props.draft.custom
-                  ? "自定义 endpoint"
-                  : providerTitle(
-                      props.providers.find((p) => p.id === props.draft.providerId)
-                        ?.name ?? (props.draft.catalogName || "选择 Provider"),
-                    )}
-                　⌄
-              </Text>
-            </View>
-            <If when={open()}>
-              <View
-                class="border border-border bg-popover rounded"
-                style={{ gap: 3, padding: 5 }}
-              >
-                <Each of={providerOptions()}>
-                  {(choice) => (
-                    <Chip
-                      label={choice().label}
-                      onPress={() => {
-                        props.select(
-                          choice().providers[0]?.id ?? 0,
-                          undefined,
-                          choice().providers[0]?.name ??
-                            CATALOG_VENDORS.find((v) => v.key === choice().key)
-                              ?.catalogName ??
-                            choice().key,
-                        );
-                        open.set(false);
-                      }}
-                    />
-                  )}
-                </Each>
-                <Chip
-                  label="自定义 endpoint"
-                  onPress={() => {
-                    props.selectCustom();
-                    open.set(false);
-                  }}
-                />
-                <If when={loginShortcuts().length > 0}>
-                  <Text class="text-[11px] text-muted-foreground">快捷登录</Text>
-                  <Each of={loginShortcuts()}>
-                    {(shortcut) => (
-                      <Chip
-                        label={`${providerTitle(shortcut().kind)} 登录`}
-                        onPress={() => {
-                          const target = props.providers.find((p) =>
-                            shortcut().providers.includes(p.name),
-                          );
-                          props.select(
-                            target?.id ?? props.draft.providerId,
-                            shortcut().kind,
-                            target?.name ??
-                              CATALOG_VENDORS.find(
-                                (v) =>
-                                  loginKindForName(v.catalogName) ===
-                                  shortcut().kind,
-                              )?.catalogName,
-                          );
-                          open.set(false);
-                        }}
-                      />
-                    )}
-                  </Each>
-                </If>
-              </View>
-            </If>
-          </View>
-        </Row>
-      </If>
-      <If
-        when={
-          creation() &&
-          !props.draft.custom &&
-          (hasRegionVariants(props.draft.catalogName || props.draft.kind) ||
-            hasCodingPlan(props.draft.catalogName || props.draft.kind))
-        }
-      >
-        <If when={hasRegionVariants(props.draft.catalogName || props.draft.kind)}>
-          <Row label="区域">
-            <View style={{ flexDirection: "row", gap: 6 }}>
-              <Chip
-                label="国内"
-                selected={props.draft.region !== "international"}
-                onPress={() => props.change({ region: "domestic" })}
-              />
-              <Chip
-                label="国际"
-                selected={props.draft.region === "international"}
-                onPress={() => props.change({ region: "international" })}
-              />
-            </View>
-          </Row>
-        </If>
-        <If when={hasCodingPlan(props.draft.catalogName || props.draft.kind)}>
-          <Row label="Coding Plan">
-            <View style={{ flexDirection: "row", gap: 6 }}>
-              <Chip
-                label="普通"
-                selected={!props.draft.codingPlan}
-                onPress={() => props.change({ codingPlan: false })}
-              />
-              <Chip
-                label="Coding Plan"
-                selected={props.draft.codingPlan}
-                onPress={() => props.change({ codingPlan: true })}
-              />
-            </View>
-          </Row>
-        </If>
-      </If>
-      <If
-        when={
-          creation() &&
-          !props.draft.custom &&
-          vendorKey(props.draft.catalogName || props.draft.kind) === "zcode"
-        }
-      >
-        <Row label="渠道">
-          <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
-            <Chip
-              label="Z.ai"
-              selected={props.draft.zcodeFamily === "zai"}
-              onPress={() => props.change({ zcodeFamily: "zai" })}
-            />
-            <Chip
-              label="BigModel"
-              selected={props.draft.zcodeFamily === "bigmodel"}
-              onPress={() => props.change({ zcodeFamily: "bigmodel" })}
-            />
-            <Chip
-              label="中国区"
-              selected={props.draft.zcodeFamily === "zai_cn"}
-              onPress={() => props.change({ zcodeFamily: "zai_cn" })}
-            />
-          </View>
-        </Row>
-        <Row label="套餐">
-          <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
-            <Chip
-              label="个人"
-              selected={props.draft.zcodePlan === "individual"}
-              onPress={() => props.change({ zcodePlan: "individual" })}
-            />
-            <Chip
-              label="团队"
-              selected={props.draft.zcodePlan === "team"}
-              onPress={() => props.change({ zcodePlan: "team" })}
-            />
-            <Chip
-              label="Start"
-              selected={props.draft.zcodePlan === "start"}
-              onPress={() => props.change({ zcodePlan: "start" })}
-            />
-          </View>
-        </Row>
-      </If>
-      <If
-        when={
-          creation() &&
-          !props.draft.custom &&
-          offersDualMode(props.draft.catalogName || props.draft.kind)
-        }
-      >
-        <Row label="凭据方式">
-          <View style={{ flexDirection: "row", gap: 6 }}>
-            <Chip
-              label="账号登录"
-              selected={props.draft.credentialMode === "login"}
-              onPress={() => props.change({ credentialMode: "login" })}
-            />
-            <Chip
-              label="API Key"
-              selected={props.draft.credentialMode === "apiKey"}
-              onPress={() => props.change({ credentialMode: "apiKey" })}
-            />
-          </View>
-        </Row>
-      </If>
-      <If when={creation() && props.draft.custom}>
-        <Row label="协议">
-          <View style={{ flexDirection: "row", gap: 4, flexWrap: "wrap" }}>
-            <Each of={CUSTOM_PROTOCOLS}>
-              {(choice) => (
-                <Chip
-                  label={choice().label}
-                  selected={props.draft.customProtocol === choice().protocol}
-                  onPress={() =>
-                    props.change({ customProtocol: choice().protocol })
-                  }
-                />
-              )}
-            </Each>
-          </View>
-        </Row>
-        <Row label="endpoint">
-          <Entry
-            value={props.draft.customBaseUrl}
-            placeholder={
-              CUSTOM_PROTOCOLS.find((c) => c.protocol === props.draft.customProtocol)
-                ?.placeholder ?? "https://host/v1"
-            }
-            onChange={(customBaseUrl) => props.change({ customBaseUrl })}
-          />
-        </Row>
-        <Row label="DNS">
-          <View style={{ flexDirection: "row", gap: 6 }}>
-            <Chip
-              label="国际"
-              selected={props.draft.customDns !== "domestic"}
-              onPress={() => props.change({ customDns: "overseas" })}
-            />
-            <Chip
-              label="国内"
-              selected={props.draft.customDns === "domestic"}
-              onPress={() => props.change({ customDns: "domestic" })}
-            />
-          </View>
-        </Row>
-        <Text class="text-[11px] text-muted-foreground">
-          label 同时作为 provider 名；endpoint 填版本根（如 https://host/v1），不要带 /chat/completions 等叶子路径
-        </Text>
-      </If>
-      <If when={!creation() && props.draft.authKind === "static"}>
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-          }}
-        >
-          <Text class="text-xs text-muted-foreground">
-            {props.credentialPreview || "••••••"}
-          </Text>
-          <Button label="显示凭据" variant="quiet" onPress={props.reveal} />
-        </View>
-      </If>
-      <If when={canRelogin()}>
-        <Row label="登录">
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 6,
-              flexWrap: "wrap",
-            }}
-          >
-            <Button
-              label="重新登录"
-              variant="quiet"
-              disabled={props.busy}
-              onPress={props.relogin}
-            />
-            <Text class="text-[11px] text-muted-foreground">
-              只替换凭据，label、分组与并发上限保持不变
-            </Text>
-          </View>
-        </Row>
-      </If>
-      <Row label="Label">
-        <Entry
-          id="account-label"
-          width={240}
-          value={props.draft.label}
-          placeholder="label (如 主用)"
-          onChange={(label) => props.change({ label })}
-        />
-      </Row>
-      <If when={ag()}>
-        <Row label="客户端">
-          <View style={{ flexDirection: "row", gap: 6 }}>
-            <Chip
-              label="个人"
-              selected={props.draft.entrance !== "enterprise"}
-              onPress={() => props.change({ entrance: "personal" })}
-            />
-            <Chip
-              label="企业"
-              selected={props.draft.entrance === "enterprise"}
-              onPress={() => props.change({ entrance: "enterprise" })}
-            />
-          </View>
-        </Row>
-      </If>
-      <If when={creation() && staticKey()}>
-        <Row label="API Key">
-          <Entry
-            value={props.draft.apiKey}
-            masked
-            placeholder="sk-..."
-            onChange={(apiKey) => props.change({ apiKey })}
-          />
-        </Row>
-      </If>
-      <Row label="并发上限">
-        <Entry
-          width={96}
-          value={props.draft.concurrency}
-          placeholder="并发上限 (空 = 不限)"
-          onChange={(concurrency) => props.change({ concurrency })}
-        />
-      </Row>
-      <If when={!creation()}>
-        <Row label="代理">
-          <Text
-            class="text-[11px] text-muted-foreground"
-            style={{ numberOfLines: 1 }}
-          >
-            {props.draft.proxyConfigured && !props.draft.proxyClear
-              ? "已配置（URL 与密码不回显）"
-              : "未配置"}
-          </Text>
-        </Row>
-        <If when={props.draft.proxyConfigured}>
-          <Button
-            label={props.draft.proxyClear ? "保留代理" : "清除代理"}
-            variant="quiet"
-            onPress={() =>
-              props.change({ proxyClear: !props.draft.proxyClear, proxy: "" })
-            }
-          />
-        </If>
-      </If>
-      <If when={(creation() && (ag() || kiro())) || (!creation() && ag())}>
-        <View style={{ flexDirection: "row", gap: 4, flexWrap: "wrap" }}>
-          <Each of={props.groups}>
-            {(g) => (
-              <Chip
-                label={g().name}
-                selected={props.draft.groupIds.includes(g().id)}
-                onPress={() => toggleGroup(g().id)}
-              />
-            )}
-          </Each>
-        </View>
-        <Row label={ag() ? "Refresh Token" : "Kiro 凭证 JSON"}>
-          <Entry
-            value={props.draft.credential}
-            placeholder={ag() ? "粘贴 refresh token (1//...)" : "粘贴凭证 JSON"}
-            masked
-            multiline
-            onChange={(credential) => props.change({ credential })}
-          />
-        </Row>
-        <Text class="text-xs text-muted-foreground">
-          仅保存到服务端，界面不会显示 access token、project 或代理内容
-        </Text>
-        <If when={creation() && kiro() && props.draft.credential.trim() !== ""}>
-          <Text class="text-[11px] text-muted-foreground">
-            {(() => {
-              try {
-                const parsed = parseKiroExport(props.draft.credential);
-                return `已解析：${parsed.count} 个账号 · 区域 ${parsed.apiRegion} · 行名 kiro-${parsed.apiRegion}`;
-              } catch (e) {
-                return e instanceof Error ? e.message : "JSON 无效";
-              }
-            })()}
-          </Text>
-        </If>
-      </If>
-      <Row label={creation() ? "代理" : "新代理"}>
-        <Entry
-          value={props.draft.proxy}
-          placeholder="代理 (https:// 或 socks5://，可选)"
-          masked
-          onChange={(proxy) => props.change({ proxy, proxyClear: false })}
-        />
-      </Row>
-      <If when={!creation() ? !ag() : !ag() && !kiro() && props.groups.length > 0}>
-        <Row label="分组">
-          <Text class="text-xs text-muted-foreground">
-            不选 = 不属于任何分组
-          </Text>
-        </Row>
-        <View style={{ flexDirection: "row", gap: 4, flexWrap: "wrap" }}>
-          <Each of={props.groups}>
-            {(g) => (
-              <Chip
-                label={g().name}
-                selected={props.draft.groupIds.includes(g().id)}
-                onPress={() => toggleGroup(g().id)}
-              />
-            )}
-          </Each>
-        </View>
-      </If>
-      <If when={!creation() || staticKey()}>
-        <Row label="模型">
-          <View
-            style={{
-              flexDirection: "row",
-              gap: 5,
-              alignItems: "center",
-              flexWrap: "wrap",
-            }}
-          >
-            <Button
-              label={creation() ? "获取模型" : "重新获取"}
-              variant="quiet"
-              onPress={props.probe}
-            />
-            <Text class="text-[11px] text-muted-foreground">
-              不选 = 全部模型
-            </Text>
-          </View>
-        </Row>
-        <If when={props.draft.catalog.length > 0}>
-          <Entry
-            compact
-            value={query()}
-            placeholder="搜索模型"
-            onChange={(v) => query.set(v)}
-          />
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
-            <Each of={choices()}>
-              {(m) => (
-                <Chip
-                  label={modelLabel(m())}
-                  selected={props.draft.models.includes(modelId(m()))}
-                  onPress={() => toggleModel(modelId(m()))}
-                />
-              )}
-            </Each>
-          </View>
-        </If>
-        <If
-          when={
-            props.draft.catalog.length === 0 && props.draft.models.length > 0
-          }
-        >
-          <Each of={props.draft.models}>
-            {(m) => (
-              <Chip label={m()} selected onPress={() => toggleModel(m())} />
-            )}
-          </Each>
-        </If>
-      </If>
-      <If when={props.loginStatus !== ""}>
-        <View style={{ flexDirection: "column", gap: 6 }}>
-          <View
-            testID="login-row"
-            style={{
-              flexDirection: "row",
-              gap: 8,
-              alignItems: "center",
-              flexWrap: "wrap",
-            }}
-          >
-            <If when={props.loginCode !== "" && !props.loginTerminal}>
-              <View
-                onPress={copyLoginCode}
-                testID="login-code"
-                accessibilityLabel="复制验证码"
-                class="bg-secondary border border-border"
-                style={{
-                  height: 26,
-                  paddingHorizontal: 8,
-                  borderRadius: 6,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  flexShrink: 0,
-                }}
-              >
-                <Text
-                  class="text-xs font-medium text-foreground"
-                  style={{ fontFamily: "Menlo", numberOfLines: 1 }}
-                >
-                  {props.loginCode}
-                </Text>
-              </View>
-            </If>
-            <If when={props.loginCode === "" || props.loginTerminal}>
-              <Text class="text-xs text-muted-foreground">{props.loginStatus}</Text>
-            </If>
-            <If when={props.loginUrl !== ""}>
-              <View
-                onPress={openLoginPage}
-                testID="login-url"
-                style={{
-                  flexShrink: 1,
-                  minWidth: 0,
-                  height: 26,
-                  justifyContent: "center",
-                  paddingHorizontal: 4,
-                  borderRadius: 4,
-                }}
-              >
-                <Text
-                  class="text-xs text-primary underline"
-                  style={{ numberOfLines: 1 }}
-                >
-                  {props.loginUrl}
-                </Text>
-              </View>
-              <Button label="复制链接" variant="quiet" onPress={copyLoginLink} />
-            </If>
-            <If when={props.loginExpiresAt !== null && !props.loginTerminal}>
-              <Text class="text-xs text-muted-foreground" style={{ numberOfLines: 1 }}>
-                {`有效期剩余 ${loginCountdown()}`}
-              </Text>
-            </If>
-          </View>
-          <If when={!props.loginTerminal}>
-            <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
-              <Button label="查询状态" variant="quiet" onPress={props.poll} />
-            </View>
-          </If>
-        </View>
-      </If>
-      <If when={props.error !== ""}>
-        <Text class="text-xs text-destructive">{props.error}</Text>
-      </If>
-      <View
-        style={{ flexDirection: "row", justifyContent: "flex-end", gap: 6 }}
-      >
-        <Button variant="quiet" label="取消" onPress={props.cancel} />
-        <Button
-          label={
-            props.busy
-              ? "处理中…"
-              : creation()
-                ? ag() || kiro()
-                  ? "导入账号"
-                  : staticKey()
-                    ? "保存"
-                    : "发起"
-                : !creation() && ag()
-                  ? "重新导入"
-                  : "保存"
-          }
-          onPress={props.save}
-          disabled={props.busy}
-        />
+  return <View testID="login-row" class="rounded-md bg-secondary" style={{ padding: 10, gap: 6 }}>
+    <If when={session()?.terminal} else={<>
+      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+        <Text class="text-xs text-foreground">等待登录 · 自动检测中</Text>
+        <If when={!!session()?.expiresAt}><Text class="text-xs text-muted-foreground">{countdown()}</Text></If>
+        <Button label="查询状态" variant="quiet" onPress={() => props.poll()} />
       </View>
-    </Panel>
-  );
+      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+        <If when={!!session()?.code}>
+          <Text testID="login-code" class="text-sm font-semibold text-foreground" style={{ fontFamily: "Menlo" }}>{session()?.code}</Text>
+          <Button label="复制验证码" variant="quiet" onPress={() => copy(session()?.code ?? "")} />
+        </If>
+        <If when={!!session()?.url}>
+          <Button testID="login-url" label="打开登录页" variant="quiet" onPress={openPage} />
+          <Button label="复制链接" variant="quiet" onPress={() => copy(session()?.url ?? "")} />
+        </If>
+      </View>
+      <Each of={session()?.candidates ?? []}>{c => <Button
+        label={`选择 ${c().organization_name ?? c().organization_id} / ${c().project_name ?? c().project_id}`}
+        variant="quiet" onPress={() => props.poll(c())} />}</Each>
+    </>}><Text class="text-xs text-destructive">{session()?.status}</Text></If>
+  </View>;
+}
+
+function ModelChoices(props: FormProps): JSX.Element {
+  const query = signal("");
+  const choices = () => props.draft.catalog.filter(m => modelId(m).toLowerCase().includes(query().trim().toLowerCase()));
+  const toggle = (id: string) => {
+    const models = props.draft.models;
+    props.change({ models: models.includes(id) ? models.filter(m => m !== id) : [...models, id] });
+  };
+  effect(() => { if (!props.draft.catalog.length) query.set(""); });
+  return <>
+    <Row label="模型">
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+        <Button label={props.draft.id === null ? "获取模型" : "重新获取"} variant="quiet" onPress={props.probe}
+          disabled={props.busy || (props.draft.id === null && (!props.spec || !props.draft.apiKey.trim()))} />
+        <Text class="text-xs text-muted-foreground">{props.draft.models.length ? `已选 ${props.draft.models.length} 个` : "默认全部模型"}</Text>
+        <If when={props.draft.models.length > 0}><Button label="恢复全部" variant="ghost" onPress={() => props.change({ models: [] })} /></If>
+      </View>
+    </Row>
+    <If when={props.draft.catalog.length > 0}>
+      <Entry id="model-search" value={query()} placeholder="搜索模型" onChange={v => query.set(v)} />
+      <Scroll testID="model-scroll" style={{ maxHeight: 86, flexShrink: 0 }}>
+        <View style={{ width: "100%", flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+          <Each of={choices()}>{m => <Chip label={modelLabel(m())} selected={props.draft.models.includes(modelId(m()))} onPress={() => toggle(modelId(m()))} />}</Each>
+          <If when={!choices().length}><Text class="text-xs text-muted-foreground">未找到模型</Text></If>
+        </View>
+      </Scroll>
+    </If>
+    <If when={!props.draft.catalog.length}>
+      <If when={!!props.draft.validation}><Text class="text-xs text-muted-foreground">校验通过，未返回可选模型</Text></If>
+      <Each of={props.draft.models}>{m => <Chip label={m()} selected onPress={() => toggle(m())} />}</Each>
+    </If>
+  </>;
+}
+
+function Fields(props: FormProps): JSX.Element {
+  const more = signal(false);
+  const creating = () => props.draft.id === null;
+  const ag = () => props.kind === "antigravity";
+  const kiro = () => creating() && props.kind === "kiro";
+  const toggleGroup = (id: number) => {
+    const groups = props.draft.groupIds;
+    props.change({ groupIds: groups.includes(id) ? groups.filter(g => g !== id) : [...groups, id] });
+  };
+  return <>
+    <If when={creating()}>{Entrances(props)}</If>
+    <If when={ag()}>
+      <Row label="客户端"><Segment options={[["personal", "个人"], ["business", "企业"]] as const} value={props.draft.entrance}
+        onChange={entrance => props.change({ entrance })} /></Row>
+    </If>
+    <Row label="账号名称"><Entry id="account-label" value={props.kiroLabel ?? props.draft.label} placeholder="请输入账号名称" onChange={label => props.change({ label })} /></Row>
+    <If when={creating() && props.kind === "static"}>
+      <Row label="API Key"><Entry id="account-key" value={props.draft.apiKey} masked placeholder="粘贴 API Key" onChange={apiKey => props.change({ apiKey })} /></Row>
+    </If>
+    <If when={!creating() && props.kind === "static"}>
+      <Text class="text-xs text-muted-foreground">{props.credentialPreview || "••••••"}</Text>
+      <Button label={props.credentialPreview ? "隐藏凭据" : "显示凭据"} variant="quiet" onPress={props.reveal} />
+    </If>
+    <If when={ag() || kiro()}>
+      <Row label={ag() ? "刷新令牌" : "凭据 JSON"}>
+        <Entry id="account-credential" value={props.draft.credential} masked placeholder={ag() ? "粘贴 Refresh Token" : "粘贴 Kiro 账号 JSON，支持批量导入"}
+          onChange={credential => props.change({ credential })} />
+      </Row>
+      <If when={kiro() && !!props.draft.kiro}>
+        <Row label="导入预览"><Text class="text-xs text-foreground">{`${props.draft.kiro?.count} 个账号 · 区域 ${props.draft.kiro?.apiRegion}`}</Text></Row>
+      </If>
+    </If>
+    <Row label="分组">
+      <View style={{ flexDirection: "row", gap: 4, flexWrap: "wrap" }}>
+        <If when={!props.groups.length}><Text class="text-xs text-muted-foreground">暂无分组</Text></If>
+        <Each of={props.groups}>{g => <Chip label={g().name} selected={props.draft.groupIds.includes(g().id)} onPress={() => toggleGroup(g().id)} />}</Each>
+      </View>
+    </Row>
+    <Row label="并发上限"><Entry id="account-limit" width={130} value={props.draft.concurrency} placeholder="留空不限" onChange={concurrency => props.change({ concurrency })} /></Row>
+    <If when={creating()} else={<>
+      <If when={props.kind === "zcode"}>
+        <Row label="套餐"><Text class="text-xs text-foreground">{ZCODE_PLANS.find(([id]) => id === props.draft.choice.zcodePlan)?.[1] ?? "套餐未知，无法重新登录"}</Text></Row>
+        <If when={!!props.draft.choice.zcodePlan && (props.draft.zcodeChannels?.length ?? 0) > 1}>
+          <Text class="text-xs text-muted-foreground">重新登录前请选择原登录渠道</Text>
+          <Segment options={props.draft.zcodeChannels ?? []} value={props.draft.choice.zcodeFamily ?? null}
+            onChange={zcodeFamily => props.change({ choice: { ...props.draft.choice, zcodeFamily } })} />
+        </If>
+      </If>
+      <If when={props.kind !== "static" && props.kind !== "kiro" && !ag()}>
+        <Row label="登录"><Button label="重新登录" variant="quiet" onPress={props.relogin}
+          disabled={props.busy || (!!props.login && !props.login.terminal) || (props.kind === "zcode" && (!props.draft.choice.zcodePlan || !props.draft.choice.zcodeFamily))} /></Row>
+      </If>
+      <Row label="代理"><Text class="text-xs text-muted-foreground">{props.draft.proxyConfigured && !props.draft.proxyClear ? "已配置（不回显）" : "未配置"}</Text></Row>
+      <If when={props.draft.proxyConfigured}>
+        <Button label={props.draft.proxyClear ? "保留代理" : "清除代理"} variant="quiet" onPress={() => props.change({ proxyClear: !props.draft.proxyClear, proxy: "" })} />
+      </If>
+    </>}>
+      <Button label="更多设置" glyph={more() ? "⌄" : "›"} variant="ghost" onPress={() => more.set(!more())} />
+    </If>
+    <If when={!creating() || more()}>
+      <Row label={creating() ? "代理" : "新代理"}>
+        <Entry id="account-proxy" masked value={props.draft.proxy} placeholder="https:// 或 socks5://（可选）" onChange={proxy => props.change({ proxy, proxyClear: false })} />
+      </Row>
+      <If when={creating() && props.draft.choice.selection !== "custom" && !!props.spec}>
+        <Row label="服务地址"><Text class="text-xs text-muted-foreground">{props.spec?.baseUrl}</Text></Row>
+        <Row label="DNS"><Text class="text-xs text-muted-foreground">{props.spec?.dns === "domestic" ? "国内" : "国际"}</Text></Row>
+      </If>
+    </If>
+    <If when={!!props.login}>{LoginPanel(props)}</If>
+    <If when={!creating() || props.kind === "static"}>{ModelChoices(props)}</If>
+  </>;
+}
+
+export function AccountForm(props: FormProps): JSX.Element {
+  const title = () => {
+    const key = props.draft.choice.selection;
+    if (key === "custom") return "新建自定义供应商";
+    if (typeof key === "number") return props.spec?.display ?? "自定义供应商";
+    return providerTitle(key);
+  };
+  const waiting = () => !!props.login && !props.login.terminal;
+  const action = () => {
+    if (props.busy) return "处理中…";
+    if (props.recovery?.type === "snapshot") return "重试保存模型";
+    if (props.recovery?.type === "kiro") return `重试导入 ${props.recovery.pending.length} 个账号`;
+    if (waiting()) return "等待登录";
+    if (props.draft.id !== null) return props.kind === "antigravity" ? "重新导入" : "保存";
+    if (props.kind === "kiro") return props.draft.kiro ? `导入 ${props.draft.kiro.count} 个账号` : "导入账号";
+    if (props.kind === "antigravity") return "导入 1 个账号";
+    return props.kind === "static" ? "添加账号" : "开始登录";
+  };
+  const footer = () => <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+    <View style={{ flex: 1, minWidth: 0 }}>
+      <If when={!!props.error || !!props.issue}><Text class="text-xs text-destructive">{props.error || props.issue}</Text></If>
+    </View>
+    <Button variant="quiet" label={props.recovery ? "关闭" : "取消"} disabled={props.writing} onPress={props.cancel} />
+    <If when={props.recovery?.type !== "unknown"}>
+      <Button testID="account-submit" label={action()} onPress={props.save}
+        disabled={props.busy || waiting() || (!props.recovery && !!props.issue)} />
+    </If>
+  </View>;
+  return <If when={props.draft.id === null} else={
+    <Panel title="编辑账号" width={props.width} id="account-form">{Fields(props)}{footer()}</Panel>
+  }>
+    <Overlay onCancel={props.cancel} class="bg-black/30" style={{ top: 0, bottom: 0, left: 0, right: 0, alignItems: "center", justifyContent: "center" }}>
+      <View style={{ position: "absolute", top: 0, bottom: 0, left: 0, right: 0 }} onPress={props.cancel} />
+      <View testID="account-form" class="bg-popover border border-border rounded-(--radius-card) shadow-lg"
+        style={{ width: Math.min(740, windowSize().width - 32), height: Math.min(520, windowSize().height - 32), overflow: "hidden" }}>
+        <View class="border-b border-border" style={{ paddingHorizontal: 16, height: 44, justifyContent: "center", flexShrink: 0 }}>
+          <Text class="text-sm font-semibold text-foreground">添加账号</Text>
+        </View>
+        <View disabled={props.writing || !!props.recovery} style={{ flex: 1, minHeight: 0, flexDirection: "row" }}>
+          <ProviderPicker providers={props.providers} selection={props.draft.choice.selection} onSelect={selection => props.choose({ selection })} />
+          <Scroll testID="account-scroll" style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
+            <View style={{ width: "100%", paddingHorizontal: 20, paddingVertical: 12, gap: 6 }}>
+              <Text class="text-sm font-semibold text-foreground">{title()}</Text>
+              {Fields(props)}
+            </View>
+          </Scroll>
+        </View>
+        <View class="border-t border-border" style={{ paddingHorizontal: 16, paddingVertical: 12, flexShrink: 0 }}>{footer()}</View>
+      </View>
+    </Overlay>
+  </If>;
 }

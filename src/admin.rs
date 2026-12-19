@@ -6,10 +6,12 @@
 //! - `DELETE /api/providers/:id/if-empty` — atomically delete a provider only when it has no keys
 //! - `GET/POST /api/providers/:id/keys`, `PATCH/DELETE /api/providers/:id/keys/:key_id` — every credential is a named key
 //!   (a Kiro key carries `auth_kind: "kiro_oidc"` + `oauth` instead of `api_key`; PATCH replaces that bundle only on an existing Kiro key)
-//!   the key PATCH's `archived` (absent = untouched, true = archive keeping the first archive time, false = unarchive)
+//!   Static key POST accepts `group_ids` in the same transaction; an unknown id returns 400 without creating a key.
+//!   The key PATCH's `archived` (absent = untouched, true = archive keeping the first archive time, false = unarchive)
 //!   is independent of `enabled` and of group membership
 //! - `POST /api/providers/:id/kiro-key` `{label, oauth, group_ids?}` — probe then find-or-create a Kiro OIDC key by label
-//! - `POST /api/providers/:id/kiro-import` `{label, account?, credentials, group_ids?}` — allow-listed import of a raw `kiro.rs` object or account array
+//! - `POST /api/providers/:id/kiro-import` `{label, account?, credentials, group_ids?, create_only?}` — allow-listed import of a raw `kiro.rs` object or account array
+//!   (`create_only: true` rejects an existing label with 409 instead of replacing its credentials)
 //!   (`group_ids` on both = groups to ADD the key to in the same transaction; existing memberships are kept, an unknown id → 400)
 //! - `POST /api/providers/:id/opencode-login` `{label, key_id?, group_ids?, max_concurrency?}` → 201 `{session, user_code,
 //!   verification_url, expires_in, interval}` — start an OpenCode Console device login (`key_id` re-authenticates that account;
@@ -99,6 +101,7 @@ use crate::account_auth::AuthState;
 use crate::admin_ops::AntigravityImportError;
 use crate::admin_ops::AntigravityImportRequest;
 use crate::admin_ops::CursorLoginError;
+use crate::admin_ops::KiroImportOptions;
 use crate::admin_ops::OpenaiLoginError;
 use crate::admin_ops::OpenaiLoginRequest;
 use crate::admin_ops::OpenaiResetError;
@@ -2497,6 +2500,9 @@ struct KeyBody {
     /// Model whitelist; absent or null = unrestricted.
     #[serde(default)]
     allowed_models: Option<Vec<String>>,
+    /// Initial group memberships for a static key; absent/null = no groups.
+    #[serde(default)]
+    group_ids: Option<Vec<i64>>,
     /// Per-account egress proxy for a newly created key. Absent/null = direct
     /// egress; a URL is validated by the shared parser before any write. The
     /// value is a secret and is never echoed back to this or any other API.
@@ -2526,6 +2532,8 @@ struct KiroKeyBody {
 #[derive(Deserialize)]
 struct KiroImportBody {
     label: String,
+    #[serde(default)]
+    create_only: bool,
     #[serde(default)]
     account: usize,
     credentials: serde_json::Value,
@@ -2692,14 +2700,17 @@ async fn create_key(request: &mut Request, depot: &mut Depot, response: &mut Res
         | KeyCredential::AntigravityOauth(_)
         | KeyCredential::ZcodeOauth(_) => None,
     };
-    match crate::admin_ops::create_key(
+    match crate::admin_ops::create_key_with_extras(
         pool,
         provider_id,
         &body.label,
         credential,
         body.max_concurrency,
         body.allowed_models,
-        body.proxy_url.as_deref(),
+        store::NewKeyExtras {
+            proxy_url: body.proxy_url.as_deref(),
+            group_ids: body.group_ids.as_deref(),
+        },
     )
     .await
     {
@@ -2841,13 +2852,16 @@ async fn import_kiro_key(request: &mut Request, depot: &mut Depot, response: &mu
         }
     };
     match admin(depot)
-        .upsert_kiro_key(
+        .import_kiro_key(
             provider_id,
             &body.label,
             oauth,
-            body.group_ids.as_deref(),
-            body.max_concurrency,
-            body.proxy_url.as_ref().map(|inner| inner.as_deref()),
+            KiroImportOptions {
+                create_only: body.create_only,
+                group_ids: body.group_ids.as_deref(),
+                max_concurrency: body.max_concurrency,
+                proxy_url: body.proxy_url.as_ref().map(|inner| inner.as_deref()),
+            },
         )
         .await
     {
