@@ -55,6 +55,7 @@ pub use trace::{CandidateTrace, DispatchTrace, SkipReason, TraceRing};
 pub use crate::protocol::ProtocolId;
 
 pub use dispatch::{DispatchDeps, DispatchOutcome, RelayRequest, dispatch};
+pub(crate) use dispatch::{ExplicitSession, dispatch_http};
 pub use policy::extract_effort;
 pub(crate) use policy::missing_tier_price;
 pub use run::dispatch_at;

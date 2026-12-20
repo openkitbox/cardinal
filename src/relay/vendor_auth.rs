@@ -1,5 +1,8 @@
 //! Resolve, inject, refresh and redact the credential presented on one attempt.
 
+#[cfg(test)]
+mod tests;
+
 use std::sync::Arc;
 
 use super::ProtocolId;
@@ -16,6 +19,14 @@ use crate::upstream::cursor_tokens::CursorBearer;
 use crate::upstream::kiro_tokens::{self, KiroCallContext};
 use crate::upstream::zcode_tokens::ZcodeBearer;
 use crate::workbuddy::WorkbuddyOAuth;
+
+/// Independent inputs for native identity and client header forwarding.
+#[derive(Clone, Copy)]
+pub(super) struct ModelSession<'a> {
+    pub(super) body_seed: Option<&'a str>,
+    pub(super) explicit_key: Option<&'a str>,
+    pub(super) forwarded: Option<&'a str>,
+}
 
 /// Only the credential actually presented on this attempt can be refreshed
 /// or used to scrub an error. Token managers check that same token under the
@@ -109,14 +120,20 @@ impl<'a> Auth<'a> {
         }
     }
 
-    pub(super) fn headers(&self, ctx: &AttemptContext<'_>) -> Vec<(&'static str, String)> {
-        let seed = ctx.session_seed;
+    pub(super) fn headers(
+        &self,
+        endpoint: &str,
+        session: ModelSession<'_>,
+    ) -> Vec<(&'static str, String)> {
+        let seed = session.body_seed;
         let mut headers = match self {
             Self::Static(key) => key.headers(),
             Self::Kiro(call) => vec![("authorization", format!("Bearer {}", call.bearer()))],
-            Self::Codex(bundle, version) => {
-                capabilities::codex::headers(bundle, seed, version.as_ref())
-            }
+            Self::Codex(bundle, version) => capabilities::codex::headers(
+                bundle,
+                session.explicit_key.or(seed),
+                version.as_ref(),
+            ),
             Self::Opencode(bundle) => opencode_auth_headers(bundle),
             Self::Workbuddy(build, bundle) => capabilities::workbuddy_headers(
                 *build,
@@ -131,14 +148,16 @@ impl<'a> Auth<'a> {
                 capabilities::workbuddy_headers(*build, WorkbuddyCredential::Key(key), seed)
             }
             Self::Zcode(_, bearer) => zcode_auth_headers(bearer),
-            Self::Cursor(_, bearer) => cursor_auth_headers(bearer),
+            Self::Cursor(_, bearer) => {
+                return cursor_headers(bearer.access_token(), bearer.team_id(), session.forwarded);
+            }
         };
         if let Some(seed) = seed
-            && dialects::is_opencode_upstream(&ctx.capability.endpoint)
+            && dialects::is_opencode_upstream(endpoint)
         {
             headers.extend(dialects::opencode_headers(seed));
         }
-        headers
+        with_session_header(headers, session.forwarded)
     }
 
     pub(super) fn redact(&self, body: &[u8]) -> Option<Vec<u8>> {
@@ -244,14 +263,27 @@ impl<'a> Auth<'a> {
     }
 }
 
-/// The Cursor Run's auth headers: the resolved bearer plus, for a team
-/// account, the team the console bound the login to.
-pub(super) fn cursor_auth_headers(bearer: &CursorBearer) -> Vec<(&'static str, String)> {
-    let mut headers = vec![("authorization", format!("Bearer {}", bearer.access_token()))];
-    if let Some(team_id) = bearer.team_id() {
-        headers.push(("x-cursor-team-id", team_id.to_owned()));
+fn with_session_header(
+    mut headers: Vec<(&'static str, String)>,
+    session: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    if let Some(id) = session {
+        headers.push(("x-session-id", id.to_owned()));
     }
     headers
+}
+
+/// One collection for all legs of a Cursor Run, built again after bearer refresh.
+pub(super) fn cursor_headers(
+    token: &str,
+    team_id: Option<&str>,
+    session: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    let mut headers = vec![("authorization", format!("Bearer {token}"))];
+    if let Some(team_id) = team_id {
+        headers.push(("x-cursor-team-id", team_id.to_owned()));
+    }
+    with_session_header(headers, session)
 }
 
 /// The ZCode model request's auth headers: a PAT for paid plans or the ZCode

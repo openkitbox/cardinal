@@ -6,14 +6,17 @@
 //! the identity inputs and the authoritative quota state, and nothing
 //! here performs I/O or holds a lock across a yield point.
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use jiff::Timestamp;
 use serde_json::Value;
 
 use super::candidates::Candidate;
-use super::ordering::VerdictReasons;
 use crate::openai_tier::OpenAiServiceTier;
 
 /// Longest accepted explicit session id. Longer values are treated as absent.
@@ -23,92 +26,130 @@ const IDLE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 /// Upper bound on live pins; the least recently seen entry is evicted once full.
 const MAX_PINS: usize = 10_000;
 
-/// The caller's authoritative view of a pinned key, supplied to [`promote`].
-/// Passing a value (rather than reading a cache inside `promote`) keeps the
-/// promotion decision pure and lock-free.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PinState {
-    /// Pinned key is ready and still has quota — safe to promote.
-    Ready,
-    /// Pinned key's quota is exhausted; a retry would fail the same way.
-    Spent,
+/// The resolved route alias or the full direct model name.
+#[derive(Clone, Copy)]
+pub(super) enum SessionScope<'a> {
+    Alias(&'a str),
+    Direct(&'a str),
 }
 
-/// Derive the affinity key from `(scope, caller, session)`.
-///
-/// A printable, bounded explicit session id takes priority; otherwise the
-/// first 1024 characters of the conversation seed are hashed. The result is
-/// always an opaque digest — neither a prompt nor a raw session id is stored —
-/// and including `scope` and `caller` prevents cross-route / cross-user pins.
-#[must_use]
-pub fn session_key(
-    scope: &str,
-    caller: &str,
-    explicit_session: Option<&str>,
-    body: &Value,
-) -> String {
-    let identity = explicit_session
-        .filter(|id| session_id_valid(id))
-        .map_or_else(
-            || {
-                let seed = super::dialects::conversation_seed(body);
-                let prefix: String = seed.chars().take(1024).collect();
-                crate::db::sha256_hex(&prefix)
-            },
-            str::to_owned,
-        );
-    crate::db::sha256_hex(&format!("{scope}\0{caller}\0{identity}"))
+/// The dispatch's scoped explicit identity (also used by Codex), and the
+/// account pin key when pinning is enabled. Only a pin needs a body-derived key.
+pub(super) struct SessionKeys {
+    explicit: Option<String>,
+    body_pin: Option<String>,
+    pinning: bool,
 }
 
-/// Whether an explicit header value is a usable session id. Shared with the
-/// HTTP layer so the header is rejected once, by the same rule used here.
+impl SessionKeys {
+    pub(super) fn derive(
+        scope: SessionScope<'_>,
+        caller_key_id: Option<i64>,
+        explicit_id: Option<&str>,
+        body: &Value,
+        pinning: bool,
+    ) -> Self {
+        // Only explicit identities need distinct alias/direct domains. The tag
+        // follows the validated ID, which cannot contain NUL.
+        let (name, explicit_suffix) = match scope {
+            SessionScope::Alias(name) => (name, "\0alias"),
+            SessionScope::Direct(name) => (name, "\0direct"),
+        };
+        let scoped = |identity: &str, suffix: &str| {
+            let caller = caller_key_id.map(|id| id.to_string());
+            let caller = caller.as_deref().unwrap_or("local");
+            crate::db::sha256_hex_segments(&[name, "\0", caller, "\0", identity, suffix])
+        };
+        let explicit = explicit_id.map(|id| scoped(id, explicit_suffix));
+        let body_pin = (pinning && explicit.is_none()).then(|| {
+            let seed = super::dialects::conversation_seed(body);
+            let prefix: String = seed.chars().take(1024).collect();
+            scoped(&crate::db::sha256_hex(&prefix), "")
+        });
+        Self {
+            explicit,
+            body_pin,
+            pinning,
+        }
+    }
+
+    pub(super) fn explicit(&self) -> Option<&str> {
+        self.explicit.as_deref()
+    }
+
+    pub(super) fn pin(&self) -> Option<&str> {
+        if self.pinning {
+            self.explicit().or(self.body_pin.as_deref())
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether an explicit value is a usable session id. The dispatch boundaries
+/// validate once, before deriving any keys or forwarding an HTTP header.
 #[must_use]
 pub fn session_id_valid(id: &str) -> bool {
     !id.trim().is_empty() && id.len() <= MAX_EXPLICIT_SESSION && id.chars().all(|c| !c.is_control())
 }
 
-/// Move the pinned candidate to the front of `ready`, carrying its verdict
-/// reason along so reasons stay position-aligned. Returns the new order, the
-/// realigned reasons and a diagnostic `sticky_why` token
-/// (`hit` / `miss` / `gone` / `spent`).
-///
-/// `state` is the caller's verdict on the pinned key; no lock, database or
-/// network access happens here. A candidate that is no longer ready, or is
-/// spent, is never promoted. Resting candidates never reach this function:
-/// the caller partitions them behind the ready list first.
+/// Hoist a pinned primary, keeping reasons and quota deadlines position-aligned.
+/// The quota flags and deadlines come from ordering's existing snapshot pass;
+/// fallbacks and exhausted candidates keep their place. Returns the diagnostic
+/// token for the promotion decision.
 #[must_use]
-pub fn promote(
-    mut ready: Vec<Candidate>,
-    mut reasons: VerdictReasons,
+pub(super) fn promote(
+    candidates: &mut [Candidate],
+    reasons: &mut [String],
+    blocked_until: &mut [Option<Timestamp>],
+    exhausted: &[bool],
     pin: Option<&Pin>,
-    state: PinState,
-) -> (Vec<Candidate>, VerdictReasons, &'static str) {
+    sticky_enabled: bool,
+) -> &'static str {
+    debug_assert!(
+        reasons.is_empty() || reasons.len() == candidates.len(),
+        "verdict reasons must be position-aligned with the candidate list: {} reasons for {} candidates",
+        reasons.len(),
+        candidates.len()
+    );
+    debug_assert_eq!(
+        blocked_until.len(),
+        candidates.len(),
+        "blocked deadlines must be position-aligned with the candidate list"
+    );
+    debug_assert_eq!(
+        exhausted.len(),
+        candidates.len(),
+        "pin exhaustion flags must be position-aligned with the candidate list"
+    );
+    if !sticky_enabled {
+        return "off";
+    }
     let Some(pin) = pin else {
-        return (ready, reasons, "miss");
+        return "miss";
     };
-    let position = ready.iter().position(|candidate| {
+    let Some(position) = candidates.iter().position(|candidate| {
         candidate.key.id == pin.key_id
             && candidate.upstream_model == pin.upstream_model
             && candidate.service_tier == pin.service_tier
-    });
-    let Some(position) = position else {
-        return (ready, reasons, "gone");
+    }) else {
+        return "gone";
     };
-    match state {
-        PinState::Spent => return (ready, reasons, "spent"),
-        PinState::Ready => {}
+    if candidates[position].fallback {
+        return "fallback";
+    }
+    if exhausted[position] {
+        return "spent";
     }
     if position > 0 {
-        let candidate = ready.remove(position);
-        ready.insert(0, candidate);
-        // Reasons can be empty before the first quota probe. Move a reason
-        // only when the pinned position actually exists in that vector.
+        candidates[..=position].rotate_right(1);
+        // Reasons can be empty before the first quota probe.
         if position < reasons.len() {
-            let reason = reasons.remove(position);
-            reasons.insert(0, reason);
+            reasons[..=position].rotate_right(1);
         }
+        blocked_until[..=position].rotate_right(1);
     }
-    (ready, reasons, "hit")
+    "hit"
 }
 
 /// One remembered upstream from a successful dispatch.

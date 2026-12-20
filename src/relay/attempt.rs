@@ -9,7 +9,7 @@ use super::dialects::{
 use super::dispatch::{DispatchDeps, RelayRequest};
 use super::payload::{PAYLOAD_TARGET, truncate_payload};
 use super::policy::{service_tier_allowed, service_tier_forced};
-use super::vendor_auth::{Auth, cursor_auth_headers, cursor_requires_max_mode};
+use super::vendor_auth::{Auth, ModelSession, cursor_headers, cursor_requires_max_mode};
 use crate::store::ModelPrice;
 use crate::upstream::cursor_tokens::CursorBearer;
 
@@ -86,12 +86,13 @@ pub(super) struct AttemptContext<'a> {
     pub(super) capability: capabilities::Capability,
     pub(super) proxy: Option<ProxySpec>,
     pub(super) exchange: Option<KeyCredential<'a>>,
-    pub(super) session_seed: Option<&'a str>,
+    pub(super) model_session: ModelSession<'a>,
     pub(super) workbuddy_build: Option<capabilities::Build>,
     vendor_skip: &'static [&'static str],
     fixups: ChatFixups,
     route_efforts: Option<&'a [Effort]>,
     public_api: bool,
+    codex: bool,
 }
 impl<'a> AttemptContext<'a> {
     pub(super) fn select(
@@ -100,6 +101,8 @@ impl<'a> AttemptContext<'a> {
         request: &RelayRequest,
         route_efforts: Option<&'a [Effort]>,
         session_seed: &'a mut Option<String>,
+        explicit_key: Option<&'a str>,
+        forwarded: Option<&'a str>,
     ) -> Result<Self, Skip> {
         let protocol = request.protocol;
         let provider = &candidate.provider;
@@ -212,7 +215,9 @@ impl<'a> AttemptContext<'a> {
             return Err(Skip::Unserved);
         }
         if session_seed.is_none()
-            && (codex || is_opencode_upstream(&capability.endpoint) || workbuddy_build.is_some())
+            && (codex && explicit_key.is_none()
+                || is_opencode_upstream(&capability.endpoint)
+                || workbuddy_build.is_some())
         {
             *session_seed = Some(conversation_seed(&request.body));
         }
@@ -278,17 +283,22 @@ impl<'a> AttemptContext<'a> {
             capability,
             proxy,
             exchange,
-            session_seed: session_seed.as_deref(),
+            model_session: ModelSession {
+                body_seed: session_seed.as_deref(),
+                explicit_key,
+                forwarded,
+            },
             workbuddy_build,
             vendor_skip,
             fixups,
             route_efforts,
             public_api,
+            codex,
         })
     }
 
     pub(super) fn codex(&self) -> bool {
-        self.candidate.key.auth_kind == "openai_oauth"
+        self.codex
     }
 
     pub(super) async fn classify_failure(
@@ -632,7 +642,7 @@ async fn send_attempt(
         )
         .await;
     }
-    let mut headers = auth.headers(ctx);
+    let mut headers = auth.headers(&ctx.capability.endpoint, ctx.model_session);
     let query_pairs = auth.query_pairs();
     let mut rounds = 0u32;
     let mut refreshed = false;
@@ -671,7 +681,7 @@ async fn send_attempt(
                     && auth.refresh(ctx, None, &[], prepared.body.len()).await?
                 {
                     refreshed = true;
-                    headers = auth.headers(ctx);
+                    headers = auth.headers(&ctx.capability.endpoint, ctx.model_session);
                     continue;
                 }
                 return Err(failover::AttemptError::Transport(error));
@@ -706,7 +716,7 @@ async fn send_attempt(
                 .await?
         {
             refreshed = true;
-            headers = auth.headers(ctx);
+            headers = auth.headers(&ctx.capability.endpoint, ctx.model_session);
             if protocol == ProtocolId::Kiro {
                 // Refresh may change the profile ARN, never the logical KAS call.
                 prepared = prepare(&skip, auth.profile_arn(), None, false)
@@ -795,7 +805,11 @@ async fn send_cursor(
     let key_id = ctx.candidate.key.id;
     let dns = ctx.candidate.provider.dns;
     let proxy = ctx.proxy.as_ref();
-    let mut headers = cursor_auth_headers(&bearer);
+    let mut headers = cursor_headers(
+        bearer.access_token(),
+        bearer.team_id(),
+        ctx.model_session.forwarded,
+    );
     let mut refreshed = false;
     let mut max_mode = false;
     loop {
@@ -840,7 +854,11 @@ async fn send_cursor(
                 )
                 .await
                 .map_err(failover::AttemptError::CursorTokenError)?;
-            headers = cursor_auth_headers(&bearer);
+            headers = cursor_headers(
+                bearer.access_token(),
+                bearer.team_id(),
+                ctx.model_session.forwarded,
+            );
             tracing::warn!(
                 key_id,
                 "Cursor rejected the bearer; refreshed once, opening the Run again"

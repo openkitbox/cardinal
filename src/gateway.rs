@@ -30,6 +30,9 @@ use crate::relay::dispatcher;
 use crate::upstream::transport;
 use crate::{admin, admin_ops, api, config, store};
 
+#[cfg(test)]
+mod session_header_tests;
+
 /// Maximum wait for in-flight requests during graceful shutdown; streams still
 /// open after it are cut. Production p99 request duration is about 60s, so a
 /// restart lets nearly every in-flight stream finish (and be charged). The
@@ -239,6 +242,27 @@ impl Core {
             prober_join: std::sync::Mutex::new(None),
         })
     }
+
+    // Start process workers only after the listener is owned and the core has
+    // migrated the database. The price keeper lives until process exit; the
+    // quota prober keeps its cancellation and join handles on the core.
+    fn start_background_workers(&self) -> anyhow::Result<()> {
+        let mut prober_join = match self.prober_join.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                tracing::warn!("quota prober join lock poisoned; refusing to start gateway");
+                anyhow::bail!("quota prober state is unavailable")
+            }
+        };
+        crate::prices::start(
+            self.state.pool.clone(),
+            self.state.dispatch.price_cache.clone(),
+        );
+        let prober_handle =
+            tokio::spawn(quota_prober(self.state.clone(), self.prober_cancel.clone()));
+        *prober_join = Some(prober_handle);
+        Ok(())
+    }
 }
 
 /// Background vendor-quota prober: every [`QUOTA_PROBE_INTERVAL`], run the
@@ -311,6 +335,13 @@ impl Gateway {
     /// bind race surfaces AddrInUse and never touches the schema — adopting a
     /// still-running old binary would DROP the column under its feet.
     pub async fn start(config: config::Config) -> anyhow::Result<Self> {
+        Self::start_with_workers(config, Core::start_background_workers).await
+    }
+
+    async fn start_with_workers(
+        config: config::Config,
+        start_workers: fn(&Core) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Self> {
         // try_bind, not bind: bind() panics on failure, and a port conflict must
         // surface as AddrInUse, not a panic. salvo's Error has an empty source()
         // chain, so unwrap Error::Io here: callers must see the real io::ErrorKind,
@@ -364,36 +395,7 @@ impl Gateway {
             other => anyhow::bail!("unexpected bound address kind: {other:?}"),
         };
         let core = Core::build(&config).await?;
-        // Process-level background daemons are spawned here, beside the price
-        // keeper: both poll an external system for the lifetime of the process and
-        // need only the pool. `Core::build` hosts wiring (store, transport,
-        // registries), not daemons. Spawning here — past the bind and the config/
-        // migration startup — means the standalone `cardinal-gateway` binary
-        // (bin/main.rs → standalone::run → Gateway::start) and any embedding test
-        // host that calls Gateway::start both inherit them. The GUI does not run a
-        // Core at all (it is a separate process talking to the gateway over HTTP).
-        // The prober honors `prober_cancel` (see `Gateway::shutdown`); the price
-        // keeper has no shutdown signal — process exit aborts it.
-        {
-            let mut prober_join = match core.prober_join.lock() {
-                Ok(guard) => guard,
-                Err(_) => {
-                    tracing::warn!("quota prober join lock poisoned; refusing to start gateway");
-                    anyhow::bail!("quota prober state is unavailable")
-                }
-            };
-            // Price catalog keeper (models.dev): only the process that owns the port
-            // syncs prices; tests build routers directly and never fetch.
-            crate::prices::start(
-                core.state.pool.clone(),
-                core.state.dispatch.price_cache.clone(),
-            );
-            // Vendor-quota prober: keeps the snapshots the Smart route strategy ranks
-            // by fresh (relay dispatch reads them from SmartCache per request).
-            let prober_handle =
-                tokio::spawn(quota_prober(core.state.clone(), core.prober_cancel.clone()));
-            *prober_join = Some(prober_handle);
-        }
+        start_workers(&core)?;
         let state = Arc::clone(&core.state);
         let admin_key = Arc::new(admin::AdminKey(config.gateway_key.clone()));
         let admin_remote = Arc::new(admin::AdminRemote(config.admin_remote));

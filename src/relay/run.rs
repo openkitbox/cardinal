@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use super::dispatch::{
-    DispatchDeps, DispatchOutcome, DispatcherGone, RelayRequest, acquire_remaining_candidate_slot,
-    no_active_entry_detail,
+    DispatchDeps, DispatchOutcome, DispatcherGone, ExplicitSession, RelayRequest,
+    acquire_remaining_candidate_slot, no_active_entry_detail,
 };
 
 use super::payload::{
@@ -21,12 +21,11 @@ use super::streaming::{
     AttemptSuccess, HoldSignal, OnClientGone, PumpSide, RelayOutcome, StreamFrames, StreamUsage,
 };
 
-use super::candidates;
 use super::ordering::order_ready;
 use super::prepare::ClientIr;
 use super::resolution::{Resolution, resolve};
 
-use super::sticky::{Pin, PinState, promote, session_key};
+use super::sticky::{SessionKeys, SessionScope, promote, session_id_valid};
 use super::trace_build::{TraceInputs, build_trace};
 use super::{CandidateCaps, LedgerWriter, ProtocolId, SlotKey};
 use super::{dispatcher, failover, trace};
@@ -115,64 +114,6 @@ impl Drop for AbandonGuard<'_> {
     }
 }
 
-/// Sticky state for a pin: an exhausted window (including one with no usable
-/// reset) keeps the pin from being hoisted; a renewed past reset stays Ready.
-fn pin_state(exhausted: bool) -> PinState {
-    if exhausted {
-        PinState::Spent
-    } else {
-        PinState::Ready
-    }
-}
-
-/// The pinned candidate's index in the ordered ready list, matched on the same
-/// identity triple as `sticky::promote`.
-fn pin_position(candidates: &[candidates::Candidate], pin: &Pin) -> Option<usize> {
-    candidates.iter().position(|candidate| {
-        candidate.key.id == pin.key_id
-            && candidate.upstream_model == pin.upstream_model
-            && candidate.service_tier == pin.service_tier
-    })
-}
-
-/// Apply session affinity without ever crossing the primaries/fallbacks
-/// boundary: a pin on a fallback entry leaves the ordered list untouched. The
-/// quota-blocked deadline travels with its candidate when a primary is hoisted.
-fn apply_sticky(
-    candidates: Vec<candidates::Candidate>,
-    reasons: Vec<String>,
-    mut blocked_until: Vec<Option<jiff::Timestamp>>,
-    pin: Option<&Pin>,
-    pin_index: Option<usize>,
-    state: PinState,
-    sticky_enabled: bool,
-) -> (
-    Vec<candidates::Candidate>,
-    Vec<String>,
-    Vec<Option<jiff::Timestamp>>,
-    &'static str,
-) {
-    if !sticky_enabled {
-        // This route switched affinity off: no pin was read for this request.
-        return (candidates, reasons, blocked_until, "off");
-    }
-    let Some(pin) = pin else {
-        return (candidates, reasons, blocked_until, "miss");
-    };
-    let Some(position) = pin_index else {
-        return (candidates, reasons, blocked_until, "gone");
-    };
-    if candidates[position].fallback {
-        return (candidates, reasons, blocked_until, "fallback");
-    }
-    let (candidates, reasons, why) = promote(candidates, reasons, Some(pin), state);
-    if why == "hit" && position > 0 {
-        let deadline = blocked_until.remove(position);
-        blocked_until.insert(0, deadline);
-    }
-    (candidates, reasons, blocked_until, why)
-}
-
 /// Candidate indices not yet attempted, in dispatch order. Reacquire requests
 /// send the full arrays with only this order so an earlier primary skipped for
 /// capacity stays eligible, while attempted candidates are never retried.
@@ -201,6 +142,22 @@ pub async fn dispatch_at(
     deps: &DispatchDeps,
     request: RelayRequest,
     now: jiff::ZonedDateTime,
+) -> DispatchOutcome {
+    let session = request.session.as_deref().filter(|id| session_id_valid(id));
+    dispatch_with_session(
+        deps,
+        &request,
+        now,
+        session.map(ExplicitSession::RoutingOnly),
+    )
+    .await
+}
+
+pub(super) async fn dispatch_with_session(
+    deps: &DispatchDeps,
+    request: &RelayRequest,
+    now: jiff::ZonedDateTime,
+    session: Option<ExplicitSession<'_>>,
 ) -> DispatchOutcome {
     let DispatchDeps {
         transport,
@@ -377,21 +334,25 @@ pub async fn dispatch_at(
             };
         }
     };
-    // Session affinity is a preference, never a routing authority: the key is
-    // looked up once here and only reorders candidates already judged ready.
-    // A route with affinity switched off derives no key at all, so this
-    // request neither reads a pin nor writes one back.
-    let pin_key = sticky_enabled.then(|| {
-        let sticky_caller = principal.map_or_else(|| "local".to_owned(), |p| p.key_id.to_string());
-        let sticky_scope = alias.as_deref().unwrap_or(model.as_str());
-        session_key(
-            sticky_scope,
-            &sticky_caller,
-            request.session.as_deref(),
-            &request.body,
-        )
-    });
-    let pin = pin_key.as_deref().and_then(|key| sticky.get(key));
+    let (explicit_id, forwarded_session) = match session {
+        Some(ExplicitSession::Forwarded(id)) => (Some(id), Some(id)),
+        Some(ExplicitSession::RoutingOnly(id)) => (Some(id), None),
+        None => (None, None),
+    };
+    let scope = match alias.as_deref() {
+        Some(alias) => SessionScope::Alias(alias),
+        None => SessionScope::Direct(&model),
+    };
+    // Turning off account pinning does not disable native Codex identity.
+    let session_keys = SessionKeys::derive(
+        scope,
+        principal.map(|p| p.key_id),
+        explicit_id,
+        &request.body,
+        sticky_enabled,
+    );
+    let pin_key = session_keys.pin();
+    let pin = pin_key.and_then(|key| sticky.get(key));
     if secret_skipped > 0 {
         tracing::warn!(
             model = model.as_str(),
@@ -479,7 +440,7 @@ pub async fn dispatch_at(
     // stored order for this request — `order_ready` logs the empty cache at
     // debug, and the cache warns on a poisoned lock.
     let quota_now = jiff::Timestamp::now();
-    let (candidates, reasons, blocked_until, exhausted) = order_ready(
+    let (mut candidates, mut reasons, mut blocked_until, exhausted) = order_ready(
         smart_cache,
         rotate_cursors,
         strategy,
@@ -488,41 +449,17 @@ pub async fn dispatch_at(
         expanded,
         quota_now,
     );
-    debug_assert!(
-        reasons.is_empty() || reasons.len() == candidates.len(),
-        "verdict reasons must be position-aligned with the candidate list: {} reasons for {} candidates",
-        reasons.len(),
-        candidates.len()
-    );
-    debug_assert_eq!(
-        blocked_until.len(),
-        candidates.len(),
-        "blocked deadlines must be position-aligned with the candidate list"
-    );
-    debug_assert_eq!(
-        exhausted.len(),
-        candidates.len(),
-        "pin exhaustion flags must be position-aligned with the candidate list"
-    );
-    // Ordering returned the quota-blocked deadlines and pin exhaustion flags
-    // from its single borrowed snapshot pass; no second cache read is needed
-    // here. A pinned fallback is never hoisted above the primary pool, and the
-    // blocked deadline follows a hoisted primary.
-    let pin_index = pin.as_ref().and_then(|pin| pin_position(&candidates, pin));
-    let pinned_exhausted = pin_index.is_some_and(|index| exhausted[index]);
-    let state = pin_state(pinned_exhausted);
-    let (candidates, reasons, blocked_until, sticky_why) = apply_sticky(
-        candidates,
-        reasons,
-        blocked_until,
+    let sticky_why = promote(
+        &mut candidates,
+        &mut reasons,
+        &mut blocked_until,
+        &exhausted,
         pin.as_ref(),
-        pin_index,
-        state,
         sticky_enabled,
     );
     tracing::debug!(
         route = alias.as_deref().unwrap_or(""),
-        session_source = if request.session.is_some() {
+        session_source = if explicit_id.is_some() {
             "header"
         } else {
             "seed"
@@ -682,9 +619,11 @@ pub async fn dispatch_at(
         let context = match AttemptContext::select(
             deps,
             candidate,
-            &request,
+            request,
             efforts.as_deref(),
             &mut session_seed,
+            session_keys.explicit(),
+            forwarded_session,
         ) {
             Ok(context) => context,
             Err(reason) => {
@@ -928,7 +867,7 @@ pub async fn dispatch_at(
                     // not erase a newer 429's backoff level, and it never clears a
                     // rest (cooldowns end by expiry, admin clear, or pruning).
                     settle_success_streaks(failover, key_id, failure_generation, true);
-                    if let Some(pin_key) = pin_key.as_deref() {
+                    if let Some(pin_key) = pin_key {
                         sticky.record(pin_key, key_id, target_model, candidate.service_tier);
                     }
                     // Queue the attempt rows for the batched ledger write — the
@@ -953,7 +892,7 @@ pub async fn dispatch_at(
                 }) => {
                     // The stream commit point: the upstream accepted and the client
                     // will receive frames, so this attempt is the session's winner.
-                    if let Some(pin_key) = pin_key.as_deref() {
+                    if let Some(pin_key) = pin_key {
                         sticky.record(pin_key, key_id, target_model, candidate.service_tier);
                     }
                     let (finalize_tx, finalize_rx) = tokio::sync::oneshot::channel();
@@ -1353,7 +1292,7 @@ pub async fn dispatch_at(
     // concurrency cap or an unserved/unpriced route says nothing about the
     // remembered upstream, so keep the hint for the next request.
     if !attempts.is_empty()
-        && let Some(pin_key) = pin_key.as_deref()
+        && let Some(pin_key) = pin_key
     {
         sticky.clear(pin_key);
     }

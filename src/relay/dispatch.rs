@@ -1,6 +1,6 @@
 //! Dispatch facade: public request/response types, shared dependencies, one clock read.
 
-use super::run::{dispatch_at, next_dispatch_event_id};
+use super::run::{dispatch_at, dispatch_with_session, next_dispatch_event_id};
 use super::streaming::StreamFrames;
 use super::{
     Assignment, CandidateCaps, DispatchEvent, DispatchRequest, Failover, LedgerWriter, PromptCache,
@@ -32,8 +32,8 @@ pub struct RelayRequest {
     /// Which client the request's User-Agent names; None
     /// when the header is absent or the call is in-process.
     pub agent: Option<String>,
-    /// Optional client-claimed session id; routing metadata only, never
-    /// forwarded upstream, logged or echoed.
+    /// Optional session identity for in-process callers; never forwarded as
+    /// `x-session-id`, logged or echoed.
     pub session: Option<String>,
 }
 /// Final result of dispatch. The HTTP handler renders it into a response.
@@ -191,6 +191,21 @@ pub struct DispatchDeps {
 }
 pub async fn dispatch(deps: &DispatchDeps, request: RelayRequest) -> DispatchOutcome {
     dispatch_at(deps, request, jiff::ZonedDateTime::now()).await
+}
+
+/// A validated explicit session, with forwarding reserved for the HTTP header.
+#[derive(Clone, Copy)]
+pub(crate) enum ExplicitSession<'a> {
+    RoutingOnly(&'a str),
+    Forwarded(&'a str),
+}
+
+pub(crate) async fn dispatch_http(
+    deps: &DispatchDeps,
+    request: RelayRequest,
+    session: Option<ExplicitSession<'_>>,
+) -> DispatchOutcome {
+    dispatch_with_session(deps, &request, jiff::ZonedDateTime::now(), session).await
 }
 
 /// Detail fragment for the "no active entry" 503, from the expansion's skip

@@ -77,8 +77,16 @@ impl Db {
 /// checks) and to derive stable opaque ids; gateway keys themselves are stored
 /// in plaintext so they stay viewable and copyable.
 pub fn sha256_hex(input: &str) -> String {
+    sha256_hex_segments(&[input])
+}
+
+/// Hash borrowed UTF-8 segments in order without concatenating them.
+#[must_use]
+pub(crate) fn sha256_hex_segments(segments: &[&str]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
-    hasher.update(input.as_bytes());
+    for segment in segments {
+        hasher.update(segment.as_bytes());
+    }
     hex::encode(hasher.finalize())
 }

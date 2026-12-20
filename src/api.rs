@@ -145,19 +145,27 @@ async fn relay_endpoint(
     .await;
 }
 
-/// Which session the client claims; None when no usable header is present.
-/// This is routing metadata only: never forwarded upstream, logged or returned.
-fn caller_session(request: &Request) -> Option<String> {
-    let pick = |name: &str| {
-        request
-            .headers()
-            .get(name)
-            .and_then(|value| value.to_str().ok())
+/// Borrow the validated identity, retaining whether the client used the wire header.
+fn caller_session(request: &Request) -> Option<relay::ExplicitSession<'_>> {
+    fn usable(value: &header::HeaderValue) -> Option<&str> {
+        value
+            .to_str()
+            .ok()
             .map(str::trim)
             .filter(|id| relay::session_id_valid(id))
-            .map(str::to_owned)
-    };
-    pick("x-session-id").or_else(|| pick("x-conversation-id"))
+    }
+    let mut values = request.headers().get_all("x-session-id").iter();
+    let session = values.next().filter(|_| values.next().is_none());
+    session
+        .and_then(usable)
+        .map(relay::ExplicitSession::Forwarded)
+        .or_else(|| {
+            request
+                .headers()
+                .get("x-conversation-id")
+                .and_then(usable)
+                .map(relay::ExplicitSession::RoutingOnly)
+        })
 }
 
 /// Which client the request's User-Agent names; None
@@ -180,7 +188,7 @@ async fn relay_dispatch(
     protocol: ProtocolId,
     body: Value,
     agent: Option<String>,
-    session: Option<String>,
+    session: Option<relay::ExplicitSession<'_>>,
 ) {
     // The principal the gateway_auth hoop verified, moved out of the depot
     // (nothing after this handler reads it). Always present on the /v1 and
@@ -194,10 +202,10 @@ async fn relay_dispatch(
         payload_log: state.payload_log,
         principal,
         agent,
-        session,
+        session: None,
     };
 
-    match relay::dispatch(&state.dispatch, request).await {
+    match relay::dispatch_http(&state.dispatch, request, session).await {
         relay::DispatchOutcome::Json { status, body } => {
             response.status_code(
                 StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
