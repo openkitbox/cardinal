@@ -78,10 +78,14 @@ export function windowTrend(
     reading > now
   ) return undefined;
 
-  // Vendor calendar months are represented by a 30-day approximation. Only
-  // admit an observed early renewal as far back as a real 31-day month could
-  // start. Other periods keep their exact arithmetic boundary.
-  const earliest = period === 30 * 1440 ? end - 31 * DAY : boundary;
+  // Vendor calendar months are represented by a 30-day approximation, so only
+  // that approximation needs an observed renewal (admitted as far back as a
+  // real 31-day month could start). Every other window has an exact arithmetic
+  // boundary; a sample-to-sample dip inside it is measurement noise (for
+  // example Command Code derives its share from two vendor reads), not a
+  // renewal, and must not discard the series or move the chart's start.
+  const approximateMonth = period === 30 * 1440;
+  const earliest = approximateMonth ? end - 31 * DAY : boundary;
   if (reading < earliest) return undefined;
   const points: TrendPoint[] = [];
   let previousTime = -Infinity;
@@ -92,7 +96,7 @@ export function windowTrend(
     const ts = Date.parse(sample.probed_at);
     // Ignore out-of-order rows defensively, keeping the time axis monotonic.
     if (!validTime(ts) || ts >= reading || ts <= previousTime) continue;
-    if (previousPct !== undefined && sample.used_pct < previousPct) {
+    if (approximateMonth && previousPct !== undefined && sample.used_pct < previousPct) {
       points.length = 0;
       renewed = ts >= earliest;
     }
@@ -100,7 +104,7 @@ export function windowTrend(
     previousTime = ts;
     previousPct = sample.used_pct;
   }
-  if (previousPct !== undefined && window.used_pct < previousPct) points.length = 0;
+  if (approximateMonth && previousPct !== undefined && window.used_pct < previousPct) points.length = 0;
   points.push({ ts: reading, pct: window.used_pct });
   const start = points[0]?.ts ?? reading;
 
