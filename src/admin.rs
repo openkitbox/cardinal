@@ -51,6 +51,7 @@
 //!   `fallback` default false; a fallback entry is only dispatched after every primary entry is unavailable;
 //!   `strategy` = `ordered`|`smart`|`rotate`, absent = `ordered`;
 //!   `sticky` = session affinity for this route, absent = `true`;
+//!   non-standard tiers require a matching priced model id before saving;
 //!   400 when the body is malformed, a referenced key does not exist, or a (key, model) pair repeats). PUT is a full
 //!   replace: a strategy-preserving client MUST send it back, or the save resets to `ordered`
 //! - `GET /api/rests`, `DELETE /api/rests/keys/:key_id`, `DELETE /api/rests/providers/:provider_id` — cooldowns, identity = key
@@ -576,13 +577,34 @@ async fn get_route(request: &mut Request, depot: &mut Depot, response: &mut Resp
 
 #[handler]
 async fn put_route(request: &mut Request, depot: &mut Depot, response: &mut Response) {
-    let pool = state_pool(depot);
+    let state = state(depot);
+    let pool = &state.pool;
     let alias = request.param::<String>("alias").unwrap_or_default();
     let Ok(body) = request.parse_json::<RouteBody>().await else {
         response.status_code(StatusCode::BAD_REQUEST);
         let _ = response.body(INVALID_ROUTE_BODY);
         return;
     };
+    let key_ids: Vec<i64> = body.entries.iter().map(|entry| entry.key_id).collect();
+    let keys = match store::list_keys_by_ids(pool, &key_ids).await {
+        Ok(keys) => keys,
+        Err(error) => {
+            internal(response, error);
+            return;
+        }
+    };
+    if let Some(message) = crate::relay::missing_tier_price(
+        &body.entries,
+        |key_id| {
+            keys.iter()
+                .find(|key| key.id == key_id)
+                .map(|key| key.provider_id)
+        },
+        &state.dispatch.price_cache,
+    ) {
+        bad_request(response, anyhow::anyhow!(message));
+        return;
+    }
     let efforts = match body.efforts {
         None => store::EffortsUpdate::Preserve,
         Some(None) => store::EffortsUpdate::Set(None),

@@ -6,6 +6,9 @@ import { activityRows, activityState, clientName, clientHue as hue } from "../ac
 import { Button, ConfirmButton } from "../ui";
 import { asRows } from "../format";
 
+export function serviceTierLabel(tier:string):string {
+  return ({standard:"标准",fast:"快速",priority:"快速",ultrafast:"极速"} as Record<string,string>)[tier] ?? tier;
+}
 export function accountName(data: Bootstrap | undefined, id: number): string {
   const key = data?.keys.find(k => k.id === id);
   const provider = data?.providers.find(p => p.id === key?.provider_id);
@@ -174,7 +177,7 @@ function RouteGroup(props:GroupProps): JSX.Element {
       const cool=stopped ? 0 : Math.max(0,...asRows(props.data?.rests).filter(r=>r.key_id===id && (!r.model || r.model===model)).map(r=>Date.parse(String(r.rest_until))).filter(t=>t>props.now));
       const success=Math.max(0,...asRows(props.data?.model_success).filter(r=>r.key_id===id && r.served_model===model).map(r=>Date.parse(String(r.last_ok))).filter(Number.isFinite));
       const latency=props.recent.find(r=>r.provider_key_id===id && (r.served_model ?? r.model)===model && r.total_ms!=null)?.total_ms;
-      const extras=[entry.max_concurrency ? `并发 ${entry.max_concurrency}` : "", ...asRows(entry.rules).map(r=>{const w=(r.window ?? {}) as Record<string,unknown>;return `${r.effect==="deny"?"关闭":"允许"} ${w.start}~${w.end}`;})].filter(Boolean).join(" · ");
+      const extras=[entry.service_tier&&entry.service_tier!=="standard"?serviceTierLabel(entry.service_tier):"",entry.max_concurrency ? `并发 ${entry.max_concurrency}` : "", ...asRows(entry.rules).map(r=>{const w=(r.window ?? {}) as Record<string,unknown>;return `${r.effect==="deny"?"关闭":"允许"} ${w.start}~${w.end}`;})].filter(Boolean).join(" · ");
       return {entry,id,model,name,stopped,call,cool,success,latency,extras,fallback,rank,share:Math.round(shareInfo.percents[index] ?? 0)};
     });
   });

@@ -56,4 +56,5 @@ pub use crate::protocol::ProtocolId;
 
 pub use dispatch::{DispatchDeps, DispatchOutcome, RelayRequest, dispatch};
 pub use policy::extract_effort;
+pub(crate) use policy::missing_tier_price;
 pub use run::dispatch_at;

@@ -126,7 +126,7 @@ function TabBar(): JSX.Element {
 }
 
 function Content(): JSX.Element {
-  const common = { gateway: gatewaySignal(), bootstrap, reload: async () => { await reload(); } };
+  const common = { gateway: gatewaySignal(), bootstrap, reload: () => reload() };
   const settings = (
     <SettingsPage
       {...{ connection: (): "connecting" | "connected" | "unavailable" => loading() ? "connecting" : error() ? "unavailable" : "connected" }}

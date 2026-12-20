@@ -7,7 +7,7 @@ import { notify } from "../toast";
 import { Field, OptionField } from "../forms";
 import { Button, PageBody, StateView } from "../ui";
 import { usePageActions } from "../page_actions";
-import { RouteStage, accountName, stoppedReason, useEntryDrag, DragGrip, InsertionLine, nonFallbackShares } from "./route_stage";
+import { RouteStage, accountName, serviceTierLabel, stoppedReason, useEntryDrag, DragGrip, InsertionLine, nonFallbackShares } from "./route_stage";
 
 interface RuleDraft { start:string; end:string; days:string; effect:"allow"|"deny" }
 interface EntryDraft { keyId:string; model:string; weight:string; label:string; concurrency:string; paused:boolean; tier:string; rules:RuleDraft[]; fallback:boolean; manual:boolean; }
@@ -53,8 +53,10 @@ function EditInput(props:{value:string;onChange:(v:string)=>void;placeholder?:st
 }
 const presets = [["128000","128k"],["200000","200k"],["262144","256k"],["320000","320k"],["480000","480k"],["600000","600k"],["1048576","1M"]] as const;
 const strategies = [["ordered","顺序"],["smart","智能"],["rotate","交替"],["weighted","加权"]] as const;
-export function RoutesPage(props:{gateway:Gateway;bootstrap:()=>Bootstrap|undefined;reload:()=>Promise<void>}):JSX.Element {
+export function RoutesPage(props:{gateway:Gateway;bootstrap:()=>Bootstrap|undefined;reload:()=>Promise<Bootstrap|undefined>}):JSX.Element {
   const draft=signal<RouteDraft|null>(null), error=signal(""), busy=signal(false), manage=signal(false);
+  const stale=signal<Bootstrap|undefined>(undefined);
+  const staleSnapshot=()=>{const current=props.bootstrap();return current!==undefined&&current===stale();};
   const pickers=signal<Picker[]>([]);
   let nextPicker=0, nextModelRequest=0;
   const locked=()=>busy()||draft()!==null;
@@ -80,9 +82,21 @@ export function RoutesPage(props:{gateway:Gateway;bootstrap:()=>Bootstrap|undefi
   };
   refreshRecent();
   cleanup(()=>{generation++;});
-  const refresh=()=>{props.reload();refreshRecent();};
-  const begin=(row?:RouteRow)=>{if(locked())return;error.set("");pickers.set([]);draft.set(routeDraft(row));};
-  usePageActions("路由",()=> <><Button label={manage()?"完成":"管理"} variant="quiet" disabled={locked()} onPress={()=>{if(!locked())manage.set(!manage());}}/><Button label="添加路由" variant="quiet" disabled={locked()} onPress={()=>begin()}/><Button label="刷新" variant="quiet" disabled={locked()} onPress={()=>{if(!locked())refresh();}}/></>);
+  const sync=async():Promise<Bootstrap|undefined>=>{
+    const known=props.bootstrap();
+    const refreshed=await props.reload();
+    if(!refreshed){stale.set(known);return undefined;}
+    stale.set(undefined);
+    error.set("");
+    return refreshed;
+  };
+  const refresh=async()=>{if(await sync())refreshRecent();};
+  const begin=(row?:RouteRow)=>{
+    if(locked())return;
+    if(staleSnapshot()){error.set("路由数据刷新失败，请先刷新后再编辑");return;}
+    error.set("");pickers.set([]);draft.set(routeDraft(row));
+  };
+  usePageActions("路由",()=> <><Button label={manage()?"完成":"管理"} variant="quiet" disabled={locked()||staleSnapshot()} onPress={()=>{if(!locked()&&!staleSnapshot())manage.set(!manage());}}/><Button label="添加路由" variant="quiet" disabled={locked()||staleSnapshot()} onPress={()=>begin()}/><Button label="刷新" variant="quiet" disabled={locked()} onPress={()=>{if(!locked())void refresh();}}/></>);
   const patch=(key:keyof Pick<RouteDraft,"alias"|"strategy"|"context"|"note"|"efforts">,value:string)=>draft.update(d=>d&&!busy()?{...d,[key]:value}:d);
   const patchEntry=(index:number,key:keyof EntryDraft,value:string|boolean|RuleDraft[])=>draft.update(d=>d&&!busy()?{...d,entries:d.entries.map((e,i)=>i===index?{...e,[key]:value}:e)}:d);
   const patchRule=(index:number,ruleIndex:number,key:keyof RuleDraft,value:string)=>draft.update(d=>d&&!busy()?{...d,entries:d.entries.map((e,i)=>i===index?{...e,rules:e.rules.map((r,j)=>j===ruleIndex?{...r,[key]:value}:r)}:e)}:d);
@@ -101,14 +115,19 @@ export function RoutesPage(props:{gateway:Gateway;bootstrap:()=>Bootstrap|undefi
   });};
   const write=async(action:()=>Promise<void>,saved=false)=>{
     if(busy()||(!saved&&draft()))return;
+    if(staleSnapshot()){error.set("路由数据刷新失败，请先刷新后再操作");return;}
     busy.set(true);
     error.set("");
     try {
       await action();
+      // Subsequent writes replace the whole route. Keep the editor locked to
+      // the stale snapshot until refresh succeeds, so a later save cannot
+      // overwrite newer server state.
+      if (!await sync()) {
+        error.set(saved ? "路由已保存，但刷新失败；请先刷新后再编辑" : "操作已生效，但刷新失败，请先刷新后再操作");
+        return;
+      }
       if(saved){draft.set(null);pickers.set([]);notify("路由已保存");}
-      // Subsequent writes replace the whole route. Keep them locked until
-      // App publishes the refreshed snapshot, not just until PUT completes.
-      await props.reload();
     }catch(cause){error.set(errorText(cause));}finally{busy.set(false);}
   };
   const save=()=>{
@@ -154,7 +173,7 @@ export function RoutesPage(props:{gateway:Gateway;bootstrap:()=>Bootstrap|undefi
     if(!tiers.includes(entry.tier))tiers.push(entry.tier);
     return tiers;
   };
-  const tierLabel=(tier:string)=>({standard:"标准",fast:"快速",priority:"快速",ultrafast:"极速"}[tier]??tier);
+  const tierLabel=(tier:string)=>serviceTierLabel(tier);
   const share=(index:number)=>{
     const entries=draft()?.entries??[], entry=entries[index];
     if(entry?.fallback)return "兜底：不参与权重分配";
@@ -198,10 +217,10 @@ export function RoutesPage(props:{gateway:Gateway;bootstrap:()=>Bootstrap|undefi
         </View>}</Each>
         <Button label="＋ 添加模型" variant="quiet" disabled={busy()} onPress={addPicker}/>
         <If when={error()!==""}><Text class="text-xs text-destructive">{error()}</Text></If>
-        <View style={{flexDirection:"row",gap:8,justifyContent:"flex-end"}}><Button label="取消" variant="quiet" disabled={busy()} onPress={()=>{draft.set(null);error.set("");}}/><Button label={busy()?"保存中…":"保存"} disabled={busy()} onPress={save}/></View>
+        <View style={{flexDirection:"row",gap:8,justifyContent:"flex-end"}}><Button label="取消" variant="quiet" disabled={busy()} onPress={()=>{draft.set(null);if(!staleSnapshot())error.set("");}}/><Button label={busy()?"保存中…":"保存"} disabled={busy()||staleSnapshot()} onPress={save}/></View>
       </View>
     </If>
     <If when={error()!==""&&!draft()}><Text class="text-xs text-destructive">{error()}</Text></If>
-    <StateView loading={!props.bootstrap()} error="" empty={!props.bootstrap()?.routes.length} emptyText="还没有路由"><RouteStage data={props.bootstrap()} recent={recent()} gatewayAddress={props.gateway.baseUrl} manage={manage()} busy={locked()} edit={begin} remove={row=>void write(()=>props.gateway.deleteRoute(row.alias))} changeEntries={(row,entries)=>void write(()=>props.gateway.putRoute(row.alias,routeBody(row,entries)))}/></StateView>
+    <StateView loading={!props.bootstrap()} error="" empty={!props.bootstrap()?.routes.length} emptyText="还没有路由"><RouteStage data={props.bootstrap()} recent={recent()} gatewayAddress={props.gateway.baseUrl} manage={manage()} busy={locked()||staleSnapshot()} edit={begin} remove={row=>void write(()=>props.gateway.deleteRoute(row.alias))} changeEntries={(row,entries)=>void write(()=>props.gateway.putRoute(row.alias,routeBody(row,entries)))}/></StateView>
   </PageBody>;
 }

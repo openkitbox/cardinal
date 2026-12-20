@@ -5,6 +5,7 @@ use super::failover;
 use crate::capabilities;
 use crate::openai_tier::OpenAiServiceTier;
 use crate::protocol;
+use crate::store::RouteEntry;
 use crate::translation::ir::Effort;
 use crate::upstream::transport;
 use serde_json::Value;
@@ -18,6 +19,33 @@ pub(crate) fn service_tier_price_key(
     upstream_model: &str,
 ) -> Cow<'_, str> {
     tier.price_model(upstream_model)
+}
+
+/// First non-standard route entry whose tier price is absent from the live
+/// price cache. Unknown keys are left to the store's validation.
+#[must_use]
+pub(crate) fn missing_tier_price(
+    entries: &[RouteEntry],
+    provider_of: impl Fn(i64) -> Option<i64>,
+    price_cache: &super::PriceCache,
+) -> Option<String> {
+    for entry in entries {
+        let tier = entry.service_tier.unwrap_or_default();
+        if tier == OpenAiServiceTier::Standard {
+            continue;
+        }
+        let Some(provider_id) = provider_of(entry.key_id) else {
+            continue;
+        };
+        let price_model = service_tier_price_key(tier, &entry.model);
+        if !price_cache.contains(provider_id, &price_model) {
+            return Some(format!(
+                "route entry (key {}, model {}) requires a price row for {price_model} before its service tier can be saved",
+                entry.key_id, entry.model
+            ));
+        }
+    }
+    None
 }
 
 /// Whether a configured tier may be sent to this exit. Only the public OpenAI
