@@ -352,58 +352,7 @@ pub(crate) async fn validate_destination(
     })
 }
 
-/// Global-unicast allowlist. Explicitly excludes the ranges that matter for
-/// SSRF, including RFC6598 (cloud metadata) and every IPv6 form that embeds an
-/// IPv4 address (B §3.3 item 4).
-pub(crate) fn is_global_unicast(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            !(v4.is_private()
-        || octets[0] == 0
-        || v4.is_loopback()
-        || v4.is_link_local()
-        || v4.is_broadcast()
-        || v4.is_documentation()
-        || v4.is_unspecified()
-        || v4.is_multicast()
-        // RFC6598 carrier-grade NAT, includes 100.100.100.200 metadata
-        || octets[0] == 100 && (64..128).contains(&octets[1])
-        // 192.0.0.0/24, 192.0.2.0/24, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 240.0.0.0/4
-        || octets[0] == 192 && octets[1] == 0 && octets[2] == 0
-        || octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)
-        || octets[0] == 192 && octets[1] == 88 && octets[2] == 99
-        || octets[0] >= 240)
-        }
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_global_unicast(IpAddr::V4(mapped));
-            }
-            // IPv4-compatible ::x/96 is deprecated and must not be used as a target.
-            if v6.segments()[..6].iter().all(|segment| *segment == 0) {
-                return false;
-            }
-            let segments = v6.segments();
-            !(v6.is_loopback()
-        || v6.is_unspecified()
-        || v6.is_multicast()
-        // unique local fc00::/7
-        || segments[0] & 0xfe00 == 0xfc00
-        // link-local fe80::/10
-        || segments[0] & 0xffc0 == 0xfe80
-        // NAT64 64:ff9b::/96 and 64:ff9b:1::/48
-        || (segments[0] == 0x64 && segments[1] == 0xff9b)
-        // 6to4 2002::/16, Teredo 2001::/32
-        || segments[0] == 0x2002
-        // 2001:db8::/32 documentation
-        || (segments[0] == 0x2001 && segments[1] == 0x0db8)
-        // 2001:2::/48 benchmarking and 3fff::/20 documentation
-        || (segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0)
-        || (segments[0] == 0x3fff && segments[1] & 0xf000 == 0)
-        || (segments[0] == 0x2001 && segments[1] == 0))
-        }
-    }
-}
+pub(crate) use crate::network::is_global_unicast;
 
 /// Validate a proxy endpoint's resolved addresses against the global-unicast
 /// allowlist. Every egress client that configures a proxy must call this before

@@ -375,7 +375,7 @@ fn usage_from(value: &Value) -> Option<UsageCounts> {
     value.get("usage").and_then(usage_counts)
 }
 
-fn usage_counts(usage: &Value) -> Option<UsageCounts> {
+pub(crate) fn usage_counts(usage: &Value) -> Option<UsageCounts> {
     let input = usage.get("prompt_tokens").and_then(Value::as_u64)?;
     let output = usage.get("completion_tokens").and_then(Value::as_u64)?;
     Some(UsageCounts {
@@ -384,17 +384,19 @@ fn usage_counts(usage: &Value) -> Option<UsageCounts> {
         calls: 0,
         cached_input_tokens: usage
             .get("prompt_cache_hit_tokens")
+            .and_then(Value::as_u64)
             .or_else(|| {
                 usage
-                    .get("prompt_tokens_details")
-                    .and_then(|details| details.get("cached_tokens"))
-            })
-            .and_then(Value::as_u64),
+                    .pointer("/prompt_tokens_details/cached_tokens")
+                    .and_then(Value::as_u64)
+            }),
         reasoning_output_tokens: usage
-            .get("completion_tokens_details")
-            .and_then(|details| details.get("reasoning_tokens"))
-            .or_else(|| usage.get("reasoning_tokens"))
-            .and_then(Value::as_u64),
+            .pointer("/completion_tokens_details/reasoning_tokens")
+            .and_then(Value::as_u64)
+            .or_else(|| usage.get("reasoning_tokens").and_then(Value::as_u64)),
+        reasoning_tokens_included: usage
+            .pointer("/completion_tokens_details/reasoning_tokens_included")
+            .and_then(Value::as_bool),
         ..Default::default()
     })
 }

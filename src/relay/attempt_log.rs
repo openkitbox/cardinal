@@ -8,10 +8,8 @@ use crate::metering::UsageCertainty;
 use crate::protocol;
 use crate::store::{self, AttemptLog};
 impl AttemptLog {
-    /// Record of a non-streaming success. `model` is the client-supplied string; `served_model` is
-    /// the upstream model (self-reported when the response says so, otherwise the requested target).
-    pub(super) fn from_observed(
-        (protocol, alias, provider_id, provider_key_id, model, target_model): (
+    pub(super) fn from_success(
+        (protocol, alias, provider_id, provider_key_id, model, served_model): (
             ProtocolId,
             Option<&str>,
             i64,
@@ -20,26 +18,7 @@ impl AttemptLog {
             &str,
         ),
         status: u16,
-        observed: &protocol::ObservedResponse,
-        price: Option<&crate::store::ModelPrice>,
-        started: std::time::Instant,
     ) -> Self {
-        let usage = observed.usage.clone();
-        let cost_usd = price.map(|price| {
-            let (input, output, cached, written, written_1h) = usage
-                .as_ref()
-                .map(|u| {
-                    (
-                        u.input_tokens as i64,
-                        u.output_tokens as i64,
-                        u.cached_input_tokens.unwrap_or(0) as i64,
-                        u.cache_creation_input_tokens.unwrap_or(0) as i64,
-                        u.cache_creation_1h_input_tokens.unwrap_or(0) as i64,
-                    )
-                })
-                .unwrap_or_default();
-            price.cost_split(input, output, cached, written, written_1h)
-        });
         Self {
             protocol,
             client_protocol: None,
@@ -48,24 +27,15 @@ impl AttemptLog {
             provider_id,
             provider_key_id,
             model: model.to_owned(),
-            served_model: observed
-                .upstream_model
-                .clone()
-                .or_else(|| Some(target_model.to_owned())),
+            served_model: Some(served_model.to_owned()),
             status,
-            input_tokens: usage.as_ref().map(|u| u.input_tokens as i64),
-            output_tokens: usage.as_ref().map(|u| u.output_tokens as i64),
-            cached_input_tokens: usage
-                .as_ref()
-                .and_then(|u| u.cached_input_tokens)
-                .map(|v| v as i64),
-            cache_creation_input_tokens: usage
-                .as_ref()
-                .and_then(|u| u.cache_creation_input_tokens)
-                .map(|v| v as i64),
-            total_ms: started.elapsed().as_millis().min(i32::MAX as u128) as i32,
+            input_tokens: None,
+            output_tokens: None,
+            cached_input_tokens: None,
+            cache_creation_input_tokens: None,
+            total_ms: 0,
             ttft_ms: None,
-            cost_usd,
+            cost_usd: None,
             error: None,
             caller_key: None,
             user_id: None,
@@ -75,6 +45,36 @@ impl AttemptLog {
             charged_microus: None,
             rate_bp: None,
         }
+    }
+
+    pub(super) fn metered(
+        mut self,
+        usage: Option<&protocol::usage::UsageCounts>,
+        price: Option<&store::ModelPrice>,
+        started: std::time::Instant,
+    ) -> Self {
+        self.input_tokens = usage.map(|counts| counts.input_tokens as i64);
+        self.output_tokens = usage.map(|counts| counts.output_tokens as i64);
+        self.cached_input_tokens = usage
+            .and_then(|counts| counts.cached_input_tokens)
+            .map(|value| value as i64);
+        self.cache_creation_input_tokens = usage
+            .and_then(|counts| counts.cache_creation_input_tokens)
+            .map(|value| value as i64);
+        self.cost_usd = price.map(|price| {
+            price.cost_split(
+                self.input_tokens.unwrap_or_default(),
+                self.output_tokens.unwrap_or_default(),
+                self.cached_input_tokens.unwrap_or_default(),
+                self.cache_creation_input_tokens.unwrap_or_default(),
+                usage
+                    .and_then(|counts| counts.cache_creation_1h_input_tokens)
+                    .unwrap_or_default() as i64,
+            )
+        });
+        self.total_ms = started.elapsed().as_millis().min(i32::MAX as u128) as i32;
+        let certainty = billing::certainty(usage.is_some(), self.protocol);
+        self.with_charge(certainty)
     }
 
     /// Record of a failed attempt.
@@ -197,5 +197,45 @@ impl AttemptLog {
             cached_input_tokens: self.cached_input_tokens,
             http_status: Some(self.status),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metering_splits_cache_ttls_and_keeps_missing_usage_unknown() {
+        let price = store::ModelPrice {
+            input_usd: 2.0,
+            output_usd: 10.0,
+            cache_read_usd: 1.0,
+            cache_write_usd: 3.0,
+            cache_write_1h_usd: Some(6.0),
+            tiers: vec![],
+        };
+        let meter = |usage: Option<&protocol::usage::UsageCounts>| {
+            let mut row = AttemptLog::from_success(
+                (ProtocolId::AnthropicMessages, None, 1, 2, "alias", "model"),
+                200,
+            );
+            row.rate_bp = Some(10_000);
+            row.metered(usage, Some(&price), std::time::Instant::now())
+        };
+        let missing = meter(None);
+        assert_eq!(missing.input_tokens, None);
+        assert_eq!(missing.charged_microus, None);
+        assert_eq!(meter(Some(&Default::default())).charged_microus, Some(0));
+        let row = meter(Some(&protocol::usage::UsageCounts {
+            input_tokens: 20,
+            output_tokens: 3,
+            cached_input_tokens: Some(4),
+            cache_creation_input_tokens: Some(6),
+            cache_creation_1h_input_tokens: Some(2),
+            ..Default::default()
+        }));
+        assert_eq!(row.charged_microus, Some(78));
+        assert_eq!(row.cached_input_tokens, Some(4));
+        assert_eq!(row.cache_creation_input_tokens, Some(6));
     }
 }

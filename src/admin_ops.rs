@@ -505,7 +505,63 @@ fn codex_probe_setup_warning_fields(
     }
 }
 
+pub(crate) enum PortalWriteError {
+    Invalid(&'static str),
+    Store(&'static str, sqlx::Error),
+    Reload(anyhow::Error),
+}
+
 impl Admin {
+    pub(crate) async fn put_portal_settings(
+        &self,
+        auth: &crate::account_auth::AuthState,
+        input: &store::PortalSettingsInput<'_>,
+    ) -> Result<store::PortalSettingsView, PortalWriteError> {
+        if !["http", "smtp"].contains(&input.mail_transport) {
+            return Err(PortalWriteError::Invalid("unknown mail_transport"));
+        }
+        if !["none", "starttls", "tls"].contains(&input.smtp_tls) {
+            return Err(PortalWriteError::Invalid("unknown smtp_tls"));
+        }
+        if !(1..=65535).contains(&input.smtp_port) {
+            return Err(PortalWriteError::Invalid("smtp_port out of range"));
+        }
+        let row = store::put_portal_settings(&self.pool, input)
+            .await
+            .map_err(|error| PortalWriteError::Store("portal settings write failed", error))?;
+        auth.reload().await.map_err(PortalWriteError::Reload)?;
+        Ok(row.masked())
+    }
+
+    pub(crate) async fn upsert_auth_provider(
+        &self,
+        auth: &crate::account_auth::AuthState,
+        input: &store::AuthProviderInput<'_>,
+    ) -> Result<store::AuthProviderView, PortalWriteError> {
+        if !input.extra.is_object() {
+            return Err(PortalWriteError::Invalid("extra must be a JSON object"));
+        }
+        let row = store::upsert_auth_provider(&self.pool, input)
+            .await
+            .map_err(|error| PortalWriteError::Store("auth provider write failed", error))?;
+        auth.reload().await.map_err(PortalWriteError::Reload)?;
+        Ok(row.masked())
+    }
+
+    pub(crate) async fn delete_auth_provider(
+        &self,
+        auth: &crate::account_auth::AuthState,
+        provider: &str,
+    ) -> Result<bool, PortalWriteError> {
+        let deleted = store::delete_auth_provider(&self.pool, provider)
+            .await
+            .map_err(|error| PortalWriteError::Store("auth provider delete failed", error))?;
+        if deleted {
+            auth.reload().await.map_err(PortalWriteError::Reload)?;
+        }
+        Ok(deleted)
+    }
+
     /// Construct the admin facade directly over a pool. The failover registry
     /// must be the live relay's own (the AppState one): with a fresh registry,
     /// clearing a rest cannot forgive the consecutive-failure streak held by
@@ -668,14 +724,15 @@ impl Admin {
     /// connect or manual refresh rebuilds it from PostgreSQL instead of serving
     /// the pre-write document.
     pub(crate) async fn refresh_route_cache(&self) -> anyhow::Result<()> {
-        self.invalidate_snapshot();
-        let Some(dispatcher) = &self.dispatcher else {
-            self.route_cache.refresh(&self.pool).await?;
-            return Ok(());
+        let result = if let Some(dispatcher) = &self.dispatcher {
+            self.route_cache
+                .refresh_and_sync(&self.pool, dispatcher)
+                .await
+        } else {
+            self.route_cache.refresh(&self.pool).await
         };
-        self.route_cache
-            .refresh_and_sync(&self.pool, dispatcher)
-            .await
+        self.invalidate_snapshot();
+        result
     }
 
     /// Assemble the admin UI's bootstrap document (see [`Bootstrap`]): every
@@ -1133,6 +1190,67 @@ impl Admin {
     fn validate_endpoint(&self, name: &str, base_url: &str) -> anyhow::Result<()> {
         crate::upstream::transport::validate_saved_endpoint(base_url, self.allow_private)?;
         crate::capabilities::validate_base_url(name, base_url)
+    }
+
+    async fn provider_changed(&self) {
+        if let Err(error) = self.refresh_route_cache().await {
+            tracing::warn!(%error, "route cache refresh after provider write failed");
+        }
+    }
+
+    pub(crate) async fn create_provider(&self, input: &ProviderInput<'_>) -> anyhow::Result<i64> {
+        self.validate_endpoint(input.name, input.base_url)?;
+        let id = store::insert_provider(&self.pool, input).await?;
+        self.provider_changed().await;
+        Ok(id)
+    }
+
+    pub(crate) async fn find_or_create_kiro_provider(
+        &self,
+        name: &str,
+        base_url: &str,
+    ) -> anyhow::Result<(i64, bool)> {
+        self.validate_endpoint(name, base_url)?;
+        let result = store::find_or_create_kiro_provider(&self.pool, name, base_url).await?;
+        self.provider_changed().await;
+        Ok(result)
+    }
+
+    pub(crate) async fn update_provider(
+        &self,
+        id: i64,
+        input: &ProviderInput<'_>,
+    ) -> anyhow::Result<bool> {
+        self.validate_endpoint(input.name, input.base_url)?;
+        let updated = store::update_provider(&self.pool, id, input).await?;
+        if updated {
+            self.provider_changed().await;
+        }
+        Ok(updated)
+    }
+
+    pub(crate) async fn delete_provider(&self, id: i64) -> anyhow::Result<bool> {
+        let store::ProviderDeleteOutcome::Deleted { kiro_key_ids } =
+            store::delete_provider(&self.pool, id).await?
+        else {
+            return Ok(false);
+        };
+        if let Some(tokens) = &self.kiro_tokens {
+            tokens.remove_provider(&kiro_key_ids);
+        }
+        self.provider_changed().await;
+        Ok(true)
+    }
+
+    pub(crate) async fn delete_provider_if_empty(
+        &self,
+        id: i64,
+    ) -> anyhow::Result<store::EmptyProviderDeleteOutcome> {
+        let outcome = store::delete_provider_if_empty(&self.pool, id).await?;
+        if matches!(outcome, store::EmptyProviderDeleteOutcome::Deleted) {
+            self.provider_changed().await;
+        }
+        Ok(outcome)
     }
 
     /// Validate a not-yet-saved key against its provider's model list: the

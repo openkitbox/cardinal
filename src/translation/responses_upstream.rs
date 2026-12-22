@@ -25,7 +25,6 @@ use super::ir::{
     IrToolChoice, NO_DECLARED_LIMIT, SYSTEM_JOIN,
 };
 use crate::protocol::ProtocolError;
-use crate::protocol::usage::UsageCounts;
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 use std::borrow::Cow;
@@ -583,26 +582,8 @@ pub fn response_to_ir(
             .to_owned(),
         content: parts,
         stop,
-        usage: body.get("usage").and_then(usage_counts),
-    })
-}
-
-/// Same reading as the protocol kernel's observer: totals are billable, the
-/// cached/reasoning sub-items are evidence only.
-fn usage_counts(usage: &Value) -> Option<UsageCounts> {
-    Some(UsageCounts {
-        input_tokens: usage.get("input_tokens").and_then(Value::as_u64)?,
-        output_tokens: usage.get("output_tokens").and_then(Value::as_u64)?,
-        cached_input_tokens: usage
-            .pointer("/input_tokens_details/cached_tokens")
-            .and_then(Value::as_u64),
-        reasoning_output_tokens: usage
-            .pointer("/output_tokens_details/reasoning_tokens")
-            .and_then(Value::as_u64),
-        reasoning_tokens_included: usage
-            .pointer("/output_tokens_details/reasoning_tokens")
-            .and_then(Value::as_u64)
-            .map(|_| true),
-        ..Default::default()
+        usage: body
+            .get("usage")
+            .and_then(crate::protocol::openai_responses::usage_counts),
     })
 }

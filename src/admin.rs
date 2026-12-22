@@ -266,49 +266,27 @@ fn portal_auth_state(depot: &Depot) -> &AuthState {
         .expect("portal auth state injected")
 }
 
-/// A write must not answer 2xx until the runtime has picked it up. The DB row
-/// is already committed at this point: if reload fails we report an error (and
-/// leave the old snapshot live) rather than claiming a partially applied
-/// configuration.
-async fn reload_portal(depot: &Depot, response: &mut Response) -> bool {
-    match portal_auth_state(depot).reload().await {
-        Ok(()) => true,
-        Err(error) => {
-            tracing::error!(error = %format!("{error:#}"), "portal settings saved but runtime reload failed; previous snapshot retained");
-            json_error(
-                response,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "portal settings saved but runtime reload failed; previous snapshot retained",
-            );
-            false
+fn portal_write_error(response: &mut Response, error: crate::admin_ops::PortalWriteError) {
+    use crate::admin_ops::PortalWriteError;
+    match error {
+        PortalWriteError::Invalid(message) => {
+            json_error(response, StatusCode::BAD_REQUEST, message)
+        }
+        PortalWriteError::Store(message, error) => {
+            tracing::warn!(%error, "{message}");
+            json_error(response, StatusCode::INTERNAL_SERVER_ERROR, message);
+        }
+        PortalWriteError::Reload(error) => {
+            let message =
+                "portal settings saved but runtime reload failed; previous snapshot retained";
+            tracing::error!(error = %format!("{error:#}"), "{message}");
+            json_error(response, StatusCode::INTERNAL_SERVER_ERROR, message);
         }
     }
 }
 
 fn admin(depot: &Depot) -> &crate::admin_ops::Admin {
     &state(depot).admin
-}
-
-/// Save-time endpoint validation: same source as the send-time policy (`Transport`'s limits);
-/// obviously invalid or internal base_urls are rejected before persistence.
-/// Hardcoded-capability vendors additionally keep their base_url contract
-/// (version root, never a protocol leaf — see `crate::capabilities`).
-fn validate_base_url(depot: &Depot, name: &str, base_url: &str, response: &mut Response) -> bool {
-    // TODO: same as state_pool; change the hot-path expect to returning 500 later.
-    let state = depot
-        .get_typed::<Arc<crate::api::AppState>>()
-        .expect("app state injected");
-    let allow_private = state.dispatch.transport.limits().allow_private_destinations;
-    let result = crate::upstream::transport::validate_saved_endpoint(base_url, allow_private)
-        .and_then(|()| crate::capabilities::validate_base_url(name, base_url));
-    match result {
-        Ok(()) => true,
-        Err(error) => {
-            response.status_code(StatusCode::BAD_REQUEST);
-            let _ = response.body(format!("{error:#}"));
-            false
-        }
-    }
 }
 
 fn json_response<T: serde::Serialize>(response: &mut Response, value: &T) {
@@ -377,19 +355,13 @@ async fn list_providers(depot: &mut Depot, response: &mut Response) {
 
 #[handler]
 async fn create_provider(request: &mut Request, depot: &mut Depot, response: &mut Response) {
-    let pool = state_pool(depot);
     let Ok(body) = request.parse_json::<ProviderBody>().await else {
         response.status_code(StatusCode::BAD_REQUEST);
         let _ = response.body("invalid provider body");
         return;
     };
-    if !validate_base_url(depot, &body.spec.name, &body.spec.base_url, response) {
-        return;
-    }
-    match store::insert_provider(pool, &body.spec.input()).await {
+    match admin(depot).create_provider(&body.spec.input()).await {
         Ok(id) => {
-            let _ = admin(depot).refresh_route_cache().await;
-            admin(depot).invalidate_snapshot();
             response.status_code(StatusCode::CREATED);
             json_response(response, &json!({"id": id}));
         }
@@ -408,16 +380,11 @@ async fn find_or_create_kiro_provider(
         let _ = response.body("invalid Kiro provider body");
         return;
     };
-    if !validate_base_url(depot, &body.name, &body.base_url, response) {
-        return;
-    }
-    let pool = state_pool(depot);
-    match store::find_or_create_kiro_provider(pool, &body.name, &body.base_url).await {
+    match admin(depot)
+        .find_or_create_kiro_provider(&body.name, &body.base_url)
+        .await
+    {
         Ok((id, created)) => {
-            if let Err(error) = admin(depot).refresh_route_cache().await {
-                tracing::warn!(%error, "route cache refresh after Kiro provider find-or-create failed");
-            }
-            admin(depot).invalidate_snapshot();
             response.status_code(if created {
                 StatusCode::CREATED
             } else {
@@ -446,7 +413,6 @@ async fn get_provider(request: &mut Request, depot: &mut Depot, response: &mut R
 
 #[handler]
 async fn update_provider(request: &mut Request, depot: &mut Depot, response: &mut Response) {
-    let pool = state_pool(depot);
     let Some(id) = request.param::<i64>("id") else {
         response.status_code(StatusCode::BAD_REQUEST);
         let _ = response.body("bad id");
@@ -457,15 +423,8 @@ async fn update_provider(request: &mut Request, depot: &mut Depot, response: &mu
         let _ = response.body("invalid provider body");
         return;
     };
-    if !validate_base_url(depot, &body.spec.name, &body.spec.base_url, response) {
-        return;
-    }
-    match store::update_provider(pool, id, &body.spec.input()).await {
-        Ok(true) => {
-            let _ = admin(depot).refresh_route_cache().await;
-            admin(depot).invalidate_snapshot();
-            json_response(response, &json!({"ok": true}))
-        }
+    match admin(depot).update_provider(id, &body.spec.input()).await {
+        Ok(true) => json_response(response, &json!({"ok": true})),
         Ok(false) => not_found(response, "provider"),
         Err(error) => bad_request(response, error),
     }
@@ -473,23 +432,14 @@ async fn update_provider(request: &mut Request, depot: &mut Depot, response: &mu
 
 #[handler]
 async fn delete_provider(request: &mut Request, depot: &mut Depot, response: &mut Response) {
-    let pool = state_pool(depot);
     let Some(id) = request.param::<i64>("id") else {
         response.status_code(StatusCode::BAD_REQUEST);
         let _ = response.body("bad id");
         return;
     };
-    match store::delete_provider(pool, id).await {
-        Ok(store::ProviderDeleteOutcome::Deleted { kiro_key_ids }) => {
-            state(depot)
-                .dispatch
-                .kiro_tokens
-                .remove_provider(&kiro_key_ids);
-            let _ = admin(depot).refresh_route_cache().await;
-            admin(depot).invalidate_snapshot();
-            json_response(response, &json!({"ok": true}))
-        }
-        Ok(store::ProviderDeleteOutcome::Missing) => not_found(response, "provider"),
+    match admin(depot).delete_provider(id).await {
+        Ok(true) => json_response(response, &json!({"ok": true})),
+        Ok(false) => not_found(response, "provider"),
         Err(error) => internal(response, error),
     }
 }
@@ -505,11 +455,8 @@ async fn delete_provider_if_empty(
         let _ = response.body("bad id");
         return;
     };
-    let pool = state_pool(depot);
-    match store::delete_provider_if_empty(pool, id).await {
+    match admin(depot).delete_provider_if_empty(id).await {
         Ok(store::EmptyProviderDeleteOutcome::Deleted) => {
-            let _ = admin(depot).refresh_route_cache().await;
-            admin(depot).invalidate_snapshot();
             json_response(response, &json!({"ok": true}))
         }
         Ok(store::EmptyProviderDeleteOutcome::HasKeys) => {
@@ -2077,18 +2024,6 @@ async fn portal_put_settings(request: &mut Request, depot: &mut Depot, response:
         );
         return;
     };
-    if !["http", "smtp"].contains(&body.mail_transport.as_str()) {
-        json_error(response, StatusCode::BAD_REQUEST, "unknown mail_transport");
-        return;
-    }
-    if !["none", "starttls", "tls"].contains(&body.smtp_tls.as_str()) {
-        json_error(response, StatusCode::BAD_REQUEST, "unknown smtp_tls");
-        return;
-    }
-    if !(1..=65535).contains(&body.smtp_port) {
-        json_error(response, StatusCode::BAD_REQUEST, "smtp_port out of range");
-        return;
-    }
     let input = PortalSettingsInput {
         mail_transport: &body.mail_transport,
         mail_url: &body.mail_url,
@@ -2102,22 +2037,13 @@ async fn portal_put_settings(request: &mut Request, depot: &mut Depot, response:
         smtp_tls: &body.smtp_tls,
         smtp_from: &body.smtp_from,
     };
-    let row = match store::put_portal_settings(state_pool(depot), &input).await {
-        Ok(row) => row,
-        Err(error) => {
-            tracing::warn!(error = %error, "portal settings write failed");
-            json_error(
-                response,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "portal settings write failed",
-            );
-            return;
-        }
-    };
-    if !reload_portal(depot, response).await {
-        return;
+    match admin(depot)
+        .put_portal_settings(portal_auth_state(depot), &input)
+        .await
+    {
+        Ok(view) => json_response(response, &view),
+        Err(error) => portal_write_error(response, error),
     }
-    json_response(response, &row.masked());
 }
 
 #[handler]
@@ -2154,14 +2080,6 @@ async fn portal_put_provider(request: &mut Request, depot: &mut Depot, response:
         return;
     };
     let extra = body.extra.unwrap_or_else(|| json!({}));
-    if !extra.is_object() {
-        json_error(
-            response,
-            StatusCode::BAD_REQUEST,
-            "extra must be a JSON object",
-        );
-        return;
-    }
     let input = AuthProviderInput {
         provider: &provider,
         client_id: &body.client_id,
@@ -2170,22 +2088,13 @@ async fn portal_put_provider(request: &mut Request, depot: &mut Depot, response:
         enabled: body.enabled,
         extra: &extra,
     };
-    let row = match store::upsert_auth_provider(state_pool(depot), &input).await {
-        Ok(row) => row,
-        Err(error) => {
-            tracing::warn!(error = %error, "auth provider write failed");
-            json_error(
-                response,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "auth provider write failed",
-            );
-            return;
-        }
-    };
-    if !reload_portal(depot, response).await {
-        return;
+    match admin(depot)
+        .upsert_auth_provider(portal_auth_state(depot), &input)
+        .await
+    {
+        Ok(view) => json_response(response, &view),
+        Err(error) => portal_write_error(response, error),
     }
-    json_response(response, &row.masked());
 }
 
 #[handler]
@@ -2195,26 +2104,16 @@ async fn portal_delete_provider(request: &mut Request, depot: &mut Depot, respon
         json_error(response, StatusCode::BAD_REQUEST, "invalid provider name");
         return;
     }
-    match store::delete_auth_provider(state_pool(depot), &provider).await {
-        Ok(true) => {}
-        Ok(false) => {
-            not_found(response, "auth provider");
-            return;
+    match admin(depot)
+        .delete_auth_provider(portal_auth_state(depot), &provider)
+        .await
+    {
+        Ok(true) => {
+            response.status_code(StatusCode::NO_CONTENT);
         }
-        Err(error) => {
-            tracing::warn!(error = %error, "auth provider delete failed");
-            json_error(
-                response,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "auth provider delete failed",
-            );
-            return;
-        }
+        Ok(false) => not_found(response, "auth provider"),
+        Err(error) => portal_write_error(response, error),
     }
-    if !reload_portal(depot, response).await {
-        return;
-    }
-    response.status_code(StatusCode::NO_CONTENT);
 }
 
 /// `/api/*` sub-router (loopback-only + admin auth). Mounted on the main router.

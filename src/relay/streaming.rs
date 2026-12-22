@@ -424,33 +424,12 @@ async fn commit_hold(
     }
 }
 
-/// Observed summary of one stream (for writing the requests row).
-#[derive(Clone, Copy, Debug)]
-pub(super) struct StreamUsage {
-    pub(super) input_tokens: i64,
-    pub(super) output_tokens: i64,
-    pub(super) cached_input_tokens: Option<i64>,
-    pub(super) cache_creation_input_tokens: Option<i64>,
-    pub(super) cache_creation_1h_input_tokens: Option<i64>,
-}
-
-impl From<crate::protocol::usage::UsageCounts> for StreamUsage {
-    fn from(counts: crate::protocol::usage::UsageCounts) -> Self {
-        Self {
-            input_tokens: counts.input_tokens as i64,
-            output_tokens: counts.output_tokens as i64,
-            cached_input_tokens: counts.cached_input_tokens.map(|v| v as i64),
-            cache_creation_input_tokens: counts.cache_creation_input_tokens.map(|v| v as i64),
-            cache_creation_1h_input_tokens: counts.cache_creation_1h_input_tokens.map(|v| v as i64),
-        }
-    }
-}
-
 /// What the pump hands back when the stream ends: the observed usage plus the
 /// captured response body (`Some` only when payload capture is on). An
 /// aborted attempt's outcome is dropped unread with its receiver.
+#[derive(Default)]
 pub(super) struct StreamOutcome {
-    pub(super) usage: Option<StreamUsage>,
+    pub(super) usage: Option<crate::protocol::usage::UsageCounts>,
     /// Attempt start → first content frame (text/reasoning/tool-call), from
     /// the attempt's own clock. None until the first content arrives; stays
     /// None for a stream that died contentless.
@@ -578,6 +557,39 @@ pub(super) fn spawn_stream_pump(
     rx
 }
 
+enum PassthroughFrame {
+    Forward,
+    UpstreamError(String),
+    Invalid(String),
+}
+
+fn observe_passthrough(
+    decoder: &mut protocol::Decoder,
+    frame: &RawFrame,
+    started: std::time::Instant,
+    ttft_ms: &mut Option<i64>,
+    usage: &mut Option<crate::protocol::usage::UsageCounts>,
+) -> PassthroughFrame {
+    if let Err(error) = decoder.observe_raw_for_relay(frame) {
+        return if decoder.upstream_error_event() {
+            PassthroughFrame::UpstreamError(format!("upstream Responses error event: {error}"))
+        } else {
+            PassthroughFrame::Invalid(error.to_string())
+        };
+    }
+    if ttft_ms.is_none() && decoder.content_seen() {
+        *ttft_ms = Some(started.elapsed().as_millis() as i64);
+    }
+    if let Some(counts) = decoder.usage_if_changed(usage.as_ref()) {
+        *usage = Some(counts);
+    }
+    if decoder.upstream_error_event() {
+        PassthroughFrame::UpstreamError("upstream Responses error event observed".to_owned())
+    } else {
+        PassthroughFrame::Forward
+    }
+}
+
 /// Pump main loop: process frame by frame until upstream EOF or client
 /// disconnect. Returns the observed usage.
 ///
@@ -592,7 +604,7 @@ async fn drive_stream(
     commit_tx: tokio::sync::oneshot::Sender<HoldSignal>,
     side: PumpSide,
 ) -> (
-    Option<StreamUsage>,
+    Option<crate::protocol::usage::UsageCounts>,
     Option<i64>,
     Option<CapturedBody>,
     Option<String>,
@@ -633,22 +645,68 @@ async fn drive_stream(
     // the allocation is reused (held frames re-render from their own `RawFrame`
     // clones — `split()` is what makes that safe).
     let mut wire = bytes::BytesMut::new();
-    match pump {
-        StreamPump::PassThrough { mut decoder } => {
-            // Responses diagnostics are enabled at the relay boundary for both
-            // passthrough and translated streams; other decoders ignore it.
-            decoder.set_payload_log(payload_log);
-            loop {
-                // A client that left mid-hold never commits: stop, don't fail over.
-                if hold.is_some() && tx.is_closed() {
+    let (mut upstream, mut translation) = match pump {
+        StreamPump::PassThrough { decoder } => (decoder, None),
+        StreamPump::Translated {
+            upstream,
+            translator,
+            context_window,
+            cache_read,
+        } => (
+            protocol::Decoder::new(upstream, context_window),
+            Some((upstream, translator, cache_read)),
+        ),
+    };
+    upstream.set_payload_log(payload_log);
+    let tail_before_finish = translation.is_some() && upstream.usage_follows_terminal();
+    let mut cache_hit = None;
+    let mut done = false;
+    while !done {
+        // A client that left mid-hold never commits: stop, don't fail over.
+        if hold.is_some() && tx.is_closed() {
+            signal_hold(&mut commit_tx, HoldSignal::ClientGone);
+            return (None, ttft_ms, captured, None, false);
+        }
+        let mut read = tokio::select! {
+            biased;
+            () = server_stopped.cancelled() => PumpRead::ServerStopped,
+            read = read_frame(reader.next_wire_frame(), hold.as_ref()) => read,
+        };
+        match read {
+            PumpRead::WindowExpired => {
+                // The wait cap commits the hold with whatever was buffered.
+                commit_hold(
+                    tx,
+                    &mut hold,
+                    &mut commit_tx,
+                    &mut activity,
+                    &mut wire,
+                    &mut client_gone,
+                )
+                .await;
+                continue;
+            }
+            PumpRead::ServerStopped => {
+                // The HTTP surface stopped and cut this stream: settle
+                // now with the usage observed so far instead of
+                // draining past the accounting window. A client that
+                // left is not an upstream truncation.
+                if hold.is_some() {
                     signal_hold(&mut commit_tx, HoldSignal::ClientGone);
                     return (None, ttft_ms, captured, None, false);
                 }
-                let mut read = tokio::select! {
-                    biased;
-                    () = server_stopped.cancelled() => PumpRead::ServerStopped,
-                    read = read_frame(reader.next_wire_frame(), hold.as_ref()) => read,
-                };
+                tracing::info!(
+                    request_id = %request_id,
+                    "server shutdown cut the stream; settling with the last observed usage"
+                );
+                client_gone = true;
+                break;
+            }
+            _ => {}
+        }
+        match &mut translation {
+            None => {
+                let decoder = &mut upstream;
                 // Passthrough only ever serves SSE protocols (Kiro and Cursor
                 // have no client endpoint), so a non-SSE frame here is a wire
                 // mismatch. It is a terminal framing failure, not a frame to
@@ -664,34 +722,7 @@ async fn drive_stream(
                     read = PumpRead::Transport(transport::TransportError::InvalidBody);
                 }
                 match read {
-                    PumpRead::WindowExpired => {
-                        // The wait cap commits the hold with whatever was buffered.
-                        commit_hold(
-                            tx,
-                            &mut hold,
-                            &mut commit_tx,
-                            &mut activity,
-                            &mut wire,
-                            &mut client_gone,
-                        )
-                        .await;
-                    }
-                    PumpRead::ServerStopped => {
-                        // The HTTP surface stopped and cut this stream: settle
-                        // now with the usage observed so far instead of
-                        // draining past the accounting window. A client that
-                        // left is not an upstream truncation.
-                        if hold.is_some() {
-                            signal_hold(&mut commit_tx, HoldSignal::ClientGone);
-                            return (None, ttft_ms, captured, None, false);
-                        }
-                        tracing::info!(
-                            request_id = %request_id,
-                            "server shutdown cut the stream; settling with the last observed usage"
-                        );
-                        client_gone = true;
-                        break;
-                    }
+                    PumpRead::WindowExpired | PumpRead::ServerStopped => continue,
                     PumpRead::Frame(frame) => {
                         let frame = match frame {
                             WireFrame::Sse(frame) => frame,
@@ -714,13 +745,43 @@ async fn drive_stream(
                         if let Some(captured) = &mut captured {
                             captured.push(&frame.data);
                         }
-                        let observation = decoder.observe_raw_for_relay(&frame);
-                        if let Err(error) = observation {
-                            if decoder.upstream_error_event() {
+                        match observe_passthrough(
+                            decoder,
+                            &frame,
+                            started,
+                            &mut ttft_ms,
+                            &mut usage,
+                        ) {
+                            PassthroughFrame::Forward => {}
+                            PassthroughFrame::Invalid(error) => {
+                                if hold.is_some() {
+                                    signal_hold(&mut commit_tx, HoldSignal::Aborted);
+                                    return (None, ttft_ms, captured, None, false);
+                                }
+                                let message = "upstream stream contained an invalid frame";
+                                for error_frame in decoder.stream_error_frames(message) {
+                                    if deliver(
+                                        tx,
+                                        &error_frame,
+                                        &mut wire,
+                                        &mut activity,
+                                        &mut client_gone,
+                                        on_client_gone,
+                                    )
+                                    .await
+                                    .is_break()
+                                    {
+                                        break;
+                                    }
+                                }
+                                interrupted = Some(format!("{message}: {error}"));
+                                break;
+                            }
+                            PassthroughFrame::UpstreamError(note) => {
                                 if hold.is_some() {
                                     signal_hold(
                                         &mut commit_tx,
-                                        HoldSignal::upstream_terminal(Terminal::Failed, &decoder),
+                                        HoldSignal::upstream_terminal(Terminal::Failed, decoder),
                                     );
                                     return (None, ttft_ms, captured, None, false);
                                 }
@@ -737,64 +798,9 @@ async fn drive_stream(
                                 {
                                     break;
                                 }
-                                interrupted =
-                                    Some(format!("upstream Responses error event: {error}"));
+                                interrupted = Some(note);
                                 break;
                             }
-                            if hold.is_some() {
-                                signal_hold(&mut commit_tx, HoldSignal::Aborted);
-                                return (None, ttft_ms, captured, None, false);
-                            }
-                            let message = "upstream stream contained an invalid frame";
-                            for error_frame in decoder.stream_error_frames(message) {
-                                if deliver(
-                                    tx,
-                                    &error_frame,
-                                    &mut wire,
-                                    &mut activity,
-                                    &mut client_gone,
-                                    on_client_gone,
-                                )
-                                .await
-                                .is_break()
-                                {
-                                    break;
-                                }
-                            }
-                            interrupted = Some(format!("{message}: {error}"));
-                            break;
-                        }
-                        if ttft_ms.is_none() && decoder.content_seen() {
-                            ttft_ms = Some(started.elapsed().as_millis() as i64);
-                        }
-                        // Passthrough observation: raw observation yields no events; usage comes from the decoder.
-                        if let Some(counts) = decoder.usage_if_changed(usage.as_ref()) {
-                            usage = Some(counts);
-                        }
-                        if decoder.upstream_error_event() {
-                            if hold.is_some() {
-                                signal_hold(
-                                    &mut commit_tx,
-                                    HoldSignal::upstream_terminal(Terminal::Failed, &decoder),
-                                );
-                                return (None, ttft_ms, captured, None, false);
-                            }
-                            if deliver(
-                                tx,
-                                &frame,
-                                &mut wire,
-                                &mut activity,
-                                &mut client_gone,
-                                on_client_gone,
-                            )
-                            .await
-                            .is_break()
-                            {
-                                break;
-                            }
-                            interrupted =
-                                Some("upstream Responses error event observed".to_owned());
-                            break;
                         }
                         if let Some(held) = &mut hold {
                             held.push(frame);
@@ -912,30 +918,8 @@ async fn drive_stream(
                     }
                 }
             }
-        }
-        StreamPump::Translated {
-            upstream: upstream_protocol,
-            mut translator,
-            context_window,
-            mut cache_read,
-        } => {
-            let mut cache_hit = None;
-            let mut upstream = protocol::Decoder::new(upstream_protocol, context_window);
-            upstream.set_payload_log(payload_log);
-            // The source decoder emits its terminal usage snapshot. The translator
-            // owns the client-facing usage shape; absent evidence stays absent.
-            let tail_before_finish = upstream.usage_follows_terminal();
-            let mut done = false;
-            while !done {
-                if hold.is_some() && tx.is_closed() {
-                    signal_hold(&mut commit_tx, HoldSignal::ClientGone);
-                    return (None, ttft_ms, captured, None, false);
-                }
-                let mut read = tokio::select! {
-                    biased;
-                    () = server_stopped.cancelled() => PumpRead::ServerStopped,
-                    read = read_frame(reader.next_wire_frame(), hold.as_ref()) => read,
-                };
+            Some((protocol, translator, cache_read)) => {
+                let upstream_protocol = *protocol;
                 // AWS/Connect framing and event failures are terminal: a
                 // malformed KAS or Cursor frame means the wire cannot be
                 // trusted, so it takes the same path as a broken socket
@@ -958,31 +942,7 @@ async fn drive_stream(
                     }
                 }
                 match read {
-                    PumpRead::WindowExpired => {
-                        commit_hold(
-                            tx,
-                            &mut hold,
-                            &mut commit_tx,
-                            &mut activity,
-                            &mut wire,
-                            &mut client_gone,
-                        )
-                        .await;
-                    }
-                    PumpRead::ServerStopped => {
-                        // Same as passthrough: settle now; the decoder's final
-                        // usage below is still read.
-                        if hold.is_some() {
-                            signal_hold(&mut commit_tx, HoldSignal::ClientGone);
-                            return (None, ttft_ms, captured, None, false);
-                        }
-                        tracing::info!(
-                            request_id = %request_id,
-                            "server shutdown cut the stream; settling with the last observed usage"
-                        );
-                        client_gone = true;
-                        break;
-                    }
+                    PumpRead::WindowExpired | PumpRead::ServerStopped => continue,
                     PumpRead::Frame(frame) => {
                         if payload_log {
                             match &frame {
@@ -1470,14 +1430,12 @@ async fn drive_stream(
                     }
                 }
             }
-            // The decoder's final state is authoritative: KAS reports its
-            // context usage only in the tail drained above, and every other
-            // kernel's last observed counts are the same ones its `Usage`
-            // events already delivered.
-            if let Some(counts) = prompt_cache::with_hit(upstream.usage(), cache_hit) {
-                usage = Some(counts);
-            }
         }
+    }
+    if translation.is_some()
+        && let Some(counts) = prompt_cache::with_hit(upstream.usage(), cache_hit)
+    {
+        usage = Some(counts);
     }
     // A client that left is not an upstream truncation: its stream's
     // interruption note never reaches the ledger. It is still not a clean
@@ -1486,7 +1444,6 @@ async fn drive_stream(
         interrupted = None;
     }
     let completed = stream_completed(upstream_completed, client_gone);
-    let usage = usage.map(StreamUsage::from);
     (usage, ttft_ms, captured, interrupted, completed)
 }
 
@@ -1576,6 +1533,32 @@ async fn send_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn disconnect_only_drains_for_billed_requests_and_never_completes_cleanly() {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        let frame = RawFrame {
+            event: None,
+            id: None,
+            data: bytes::Bytes::from_static(b"[DONE]"),
+        };
+        for policy in [OnClientGone::Stop, OnClientGone::DrainUsage] {
+            let mut gone = false;
+            let result = deliver(
+                &tx,
+                &frame,
+                &mut bytes::BytesMut::new(),
+                &mut None,
+                &mut gone,
+                policy,
+            )
+            .await;
+            assert_eq!(result.is_break(), policy == OnClientGone::Stop);
+            assert!(gone);
+            assert!(!stream_completed(true, gone));
+        }
+    }
 
     #[tokio::test]
     async fn commit_hold_with_dropped_dispatcher_drops_buffer_without_activity() {

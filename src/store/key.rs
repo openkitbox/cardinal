@@ -220,9 +220,28 @@ where
 /// returned error's `Display` is a fixed, input-free message — no host, user
 /// or password ever reaches a response or a log.
 pub(crate) fn validate_proxy_url(url: &str) -> anyhow::Result<()> {
-    crate::upstream::ProxySpec::parse(url)
+    crate::network::ProxySpec::parse(url)
         .map(|_| ())
         .map_err(anyhow::Error::from)
+}
+
+#[test]
+fn validate_proxy_url_uses_shared_network_policy() {
+    for url in [
+        "https://proxy.example.com",
+        "socks5://user:pass@8.8.8.8:1080",
+    ] {
+        assert!(validate_proxy_url(url).is_ok());
+    }
+    for url in [
+        "http://proxy.example.com",
+        "https://127.0.0.1",
+        "https://[::ffff:127.0.0.1]",
+        "https://user:secret@metadata.google.internal",
+    ] {
+        let error = validate_proxy_url(url).unwrap_err();
+        assert!(!error.to_string().contains("secret"));
+    }
 }
 
 /// Public view of ProviderKeyRow: hides api_key. `inflight` is the live

@@ -38,6 +38,7 @@ pub mod key_terms;
 pub mod kiro;
 pub mod metering;
 pub mod models;
+mod network;
 pub mod openai;
 pub mod openai_tier;
 pub mod opencode;

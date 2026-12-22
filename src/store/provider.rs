@@ -1,8 +1,8 @@
 pub use cardinal_api::store::{ProviderInput, ProviderRow, default_auth_scheme};
 use sqlx::PgPool;
 
+use crate::network::Dns;
 use crate::protocol::ProtocolId;
-use crate::upstream::Dns;
 
 use crate::config::{ModelPriceSeed, ProviderSeed};
 

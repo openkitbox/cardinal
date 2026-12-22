@@ -295,17 +295,27 @@ pub fn from_ir(
                 for part in &message.parts {
                     match part {
                         IrPart::ToolCall { id, name, args } => {
+                            use std::fmt::Write;
+                            let string_bytes = args.as_object().map_or(0, |fields| {
+                                fields
+                                    .values()
+                                    .filter_map(Value::as_str)
+                                    .map(str::len)
+                                    .sum::<usize>()
+                            });
+                            let mut arguments = String::with_capacity(string_bytes + 32);
+                            write!(arguments, "{args}").expect("writing JSON to a String");
                             let ir_id = id.clone().unwrap_or_default();
                             let id = match id {
                                 Some(id) => id.clone(),
                                 None => {
                                     synthesized += 1;
-                                    format!("call_{synthesized:016x}{:08x}", args.to_string().len())
+                                    format!("call_{synthesized:016x}{:08x}", arguments.len())
                                 }
                             };
                             call_names.insert(id.clone(), name.clone());
                             call_ids.insert(ir_id, id.clone());
-                            calls.push(tool_call_value(id, name, args.to_string()));
+                            calls.push(tool_call_value(id, name, arguments));
                         }
                         // DeepSeek requires reasoning_content replay when tools
                         // are present; other vendors ignore the field.
@@ -326,6 +336,12 @@ pub fn from_ir(
                 messages.push(Value::Object(entry));
             }
             IrRole::User => {
+                if pending_images.is_empty()
+                    && let [IrPart::Text(text)] = message.parts.as_slice()
+                {
+                    messages.push(role_message("user", Value::String(text.clone())));
+                    continue;
+                }
                 let mut content: Vec<Value> = Vec::new();
                 for part in &message.parts {
                     match part {
@@ -599,7 +615,9 @@ pub fn response_to_ir(
             .to_owned(),
         content: parts,
         stop: stop_from_chat(choice.get("finish_reason").and_then(Value::as_str)),
-        usage: usage_from_chat(body.get("usage")),
+        usage: body
+            .get("usage")
+            .and_then(crate::protocol::openai_chat::usage_counts),
     })
 }
 
@@ -697,37 +715,6 @@ pub(crate) fn stop_from_chat(finish: Option<&str>) -> IrStop {
         Some("tool_calls" | "function_call") => IrStop::ToolUse,
         Some(reason) => IrStop::Other(reason.to_owned()),
     }
-}
-
-/// Inverse of [`usage_to_chat`] for an upstream Chat usage object.
-pub(crate) fn usage_from_chat(
-    usage: Option<&Value>,
-) -> Option<crate::protocol::usage::UsageCounts> {
-    let usage = usage?;
-    let cached = usage
-        .pointer("/prompt_tokens_details/cached_tokens")
-        .and_then(Value::as_u64);
-    let reasoning = usage
-        .pointer("/completion_tokens_details/reasoning_tokens")
-        .and_then(Value::as_u64);
-    let reasoning_included = usage
-        .pointer("/completion_tokens_details/reasoning_tokens_included")
-        .and_then(Value::as_bool);
-    let input_tokens = usage.get("prompt_tokens").and_then(Value::as_u64)?;
-    let output_tokens = usage.get("completion_tokens").and_then(Value::as_u64)?;
-    Some(crate::protocol::usage::UsageCounts {
-        input_tokens,
-        output_tokens,
-        calls: 0,
-        cached_input_tokens: cached,
-        cache_creation_input_tokens: None,
-        cache_creation_1h_input_tokens: None,
-        reasoning_output_tokens: reasoning,
-        reasoning_tokens_included: reasoning_included,
-        thought_output_tokens: None,
-        tool_prompt_tokens: None,
-        tool_use_tokens: None,
-    })
 }
 
 /// Read a Chat content value: string or part array.

@@ -227,7 +227,7 @@ fn usage_from(value: &Value) -> Option<UsageCounts> {
     value.get("usage").and_then(usage_counts)
 }
 
-fn usage_counts(usage: &Value) -> Option<UsageCounts> {
+pub(crate) fn usage_counts(usage: &Value) -> Option<UsageCounts> {
     let input = usage.get("input_tokens").and_then(Value::as_u64)?;
     let output = usage.get("output_tokens").and_then(Value::as_u64)?;
     Some(UsageCounts {

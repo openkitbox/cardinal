@@ -160,7 +160,7 @@ struct MessagesObservation<'a> {
 /// The cache write and its 1-hour part: the flat `cache_creation_input_tokens`
 /// when the upstream reports it, else the sum of the `cache_creation` object's
 /// TTL parts; the 1-hour part is the object's `ephemeral_1h_input_tokens`.
-fn cache_creation_parts(usage: &Value) -> (Option<u64>, Option<u64>) {
+fn cache_creation_parts(usage: &Value) -> Option<(Option<u64>, Option<u64>)> {
     let object = usage.get("cache_creation");
     let one_hour = object
         .and_then(|c| c.get("ephemeral_1h_input_tokens"))
@@ -168,22 +168,24 @@ fn cache_creation_parts(usage: &Value) -> (Option<u64>, Option<u64>) {
     let five_min = object
         .and_then(|c| c.get("ephemeral_5m_input_tokens"))
         .and_then(Value::as_u64);
-    let total = usage
+    let total = match usage
         .get("cache_creation_input_tokens")
         .and_then(Value::as_u64)
-        .or_else(|| match (five_min, one_hour) {
-            (Some(m), h) => Some(m + h.unwrap_or(0)),
-            (None, Some(h)) => Some(h),
-            (None, None) => None,
-        });
-    (total, one_hour)
+    {
+        Some(total) => Some(total),
+        None => match (five_min, one_hour) {
+            (Some(short), Some(long)) => Some(short.checked_add(long)?),
+            _ => five_min.or(one_hour),
+        },
+    };
+    Some((total, one_hour))
 }
 
-fn usage_counts(usage: &Value) -> Option<UsageCounts> {
+pub(crate) fn usage_counts(usage: &Value) -> Option<UsageCounts> {
     let input = usage.get("input_tokens").and_then(Value::as_u64)?;
     let output = usage.get("output_tokens").and_then(Value::as_u64)?;
     let cache_read = usage.get("cache_read_input_tokens").and_then(Value::as_u64);
-    let (cache_creation, cache_creation_1h) = cache_creation_parts(usage);
+    let (cache_creation, cache_creation_1h) = cache_creation_parts(usage)?;
     let billable_input = input
         .checked_add(cache_read.unwrap_or(0))?
         .checked_add(cache_creation.unwrap_or(0))?;
@@ -229,6 +231,16 @@ pub struct StreamDecoder {
 impl StreamDecoder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn observe_start_usage(&mut self, usage: &Value) {
+        self.input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
+        if let Some((total, one_hour)) = cache_creation_parts(usage) {
+            self.cache_creation_input_tokens = total;
+            self.cache_creation_1h_input_tokens = one_hour;
+        } else {
+            self.input_tokens = None;
+        }
     }
 
     pub fn usage(&self) -> Option<UsageCounts> {
@@ -307,11 +319,7 @@ impl StreamDecoder {
                     .get("message")
                     .and_then(|message| message.get("usage"))
                 {
-                    self.input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
-                    (
-                        self.cache_creation_input_tokens,
-                        self.cache_creation_1h_input_tokens,
-                    ) = cache_creation_parts(usage);
+                    self.observe_start_usage(usage);
                     self.cache_read_input_tokens =
                         usage.get("cache_read_input_tokens").and_then(Value::as_u64);
                 }
@@ -371,8 +379,7 @@ impl StreamDecoder {
                     {
                         self.cache_creation_input_tokens = Some(value);
                     }
-                    let (_, one_hour) = cache_creation_parts(usage);
-                    if let Some(one_hour) = one_hour {
+                    if let Some((_, Some(one_hour))) = cache_creation_parts(usage) {
                         self.cache_creation_1h_input_tokens = Some(one_hour);
                     }
                     if let Some(value) =
@@ -477,11 +484,7 @@ impl StreamDecoder {
                     .get("message")
                     .and_then(|message| message.get("usage"))
                 {
-                    self.input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
-                    (
-                        self.cache_creation_input_tokens,
-                        self.cache_creation_1h_input_tokens,
-                    ) = cache_creation_parts(usage);
+                    self.observe_start_usage(usage);
                     self.cache_read_input_tokens =
                         usage.get("cache_read_input_tokens").and_then(Value::as_u64);
                 }
@@ -497,8 +500,7 @@ impl StreamDecoder {
                     {
                         self.cache_creation_input_tokens = Some(value);
                     }
-                    let (_, one_hour) = cache_creation_parts(usage);
-                    if let Some(one_hour) = one_hour {
+                    if let Some((_, Some(one_hour))) = cache_creation_parts(usage) {
                         self.cache_creation_1h_input_tokens = Some(one_hour);
                     }
                     if let Some(value) =

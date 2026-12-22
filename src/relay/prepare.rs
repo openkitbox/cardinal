@@ -1,5 +1,8 @@
 //! Per-candidate upstream body preparation and conversion-loss gate.
 
+#[cfg(test)]
+mod translation_alloc;
+
 use super::ProtocolId;
 use super::dialects::{ChatFixups, fill_missing_reasoning, join_split_tool_call_turns};
 

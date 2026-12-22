@@ -595,42 +595,9 @@ pub fn response_to_ir(
             .to_owned(),
         content,
         stop: stop_from_anthropic(body.get("stop_reason").and_then(Value::as_str)),
-        usage: usage_from_anthropic(body.get("usage")),
-    })
-}
-
-/// Inverse of the usage mapping the kernel uses: Messages usage object to
-/// `UsageCounts`, folding cache reads/writes into billable input like the
-/// protocol observer does.
-///
-/// Partial usage objects are real (a stream can report only one side), so each
-/// token field falls back to zero independently — the Chat parser's rule. A
-/// known input is never dropped just because the output count is absent.
-pub(crate) fn usage_from_anthropic(
-    usage: Option<&Value>,
-) -> Option<crate::protocol::usage::UsageCounts> {
-    let usage = usage?;
-    let input = usage.get("input_tokens").and_then(Value::as_u64);
-    let output = usage.get("output_tokens").and_then(Value::as_u64);
-    let cache_read = usage.get("cache_read_input_tokens").and_then(Value::as_u64);
-    let cache_creation = usage
-        .get("cache_creation_input_tokens")
-        .and_then(Value::as_u64);
-    if input.is_none() && output.is_none() && cache_read.is_none() && cache_creation.is_none() {
-        return None;
-    }
-    let input = input.unwrap_or(0);
-    let output = output.unwrap_or(0);
-    let billable_input = input
-        .checked_add(cache_read.unwrap_or(0))?
-        .checked_add(cache_creation.unwrap_or(0))?;
-    Some(crate::protocol::usage::UsageCounts {
-        input_tokens: billable_input,
-        output_tokens: output,
-        calls: 0,
-        cached_input_tokens: cache_read,
-        cache_creation_input_tokens: cache_creation,
-        ..Default::default()
+        usage: body
+            .get("usage")
+            .and_then(crate::protocol::anthropic_messages::usage_counts),
     })
 }
 

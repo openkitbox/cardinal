@@ -18,7 +18,7 @@ use super::policy::{
 };
 
 use super::streaming::{
-    AttemptSuccess, HoldSignal, OnClientGone, PumpSide, RelayOutcome, StreamFrames, StreamUsage,
+    AttemptSuccess, HoldSignal, OnClientGone, PumpSide, RelayOutcome, StreamFrames,
 };
 
 use super::ordering::order_ready;
@@ -239,9 +239,6 @@ pub(super) async fn dispatch_with_session(
         }
         _ => None,
     };
-    // The caller's rate multiplier, `Copy` so the streaming accounting task
-    // captures it without holding the principal.
-    let rate_bp = principal.map(billing::rate_bp);
     let caller_key = principal.map(|principal| principal.key_label.as_str());
     let effort = extract_effort(request.protocol, &request.body);
     let agent = request.agent.as_deref();
@@ -829,184 +826,96 @@ pub(super) async fn dispatch_with_session(
                 }
             };
             match outcome {
-                Ok(AttemptSuccess::Json {
-                    status,
-                    body,
-                    observed,
-                }) => {
-                    // Release the slots before the accounting writes below: a queued waiter
-                    // must not time out on the predecessor's DB round-trips.
+                Ok(success) => {
                     drop(slot);
-                    let attempt = AttemptLog::from_observed(
-                        (
-                            capability.protocol,
-                            alias.as_deref(),
-                            provider.id,
-                            key_id,
-                            model.as_str(),
-                            target_model,
+                    let (status, served_model) = match &success {
+                        AttemptSuccess::Json {
+                            status, observed, ..
+                        } => (
+                            *status,
+                            observed.upstream_model.as_deref().unwrap_or(target_model),
                         ),
-                        status,
-                        &observed,
-                        price.as_ref(),
-                        started,
-                    )
-                    .with_caller(principal)
-                    .with_agent(agent)
-                    .with_client_protocol(request.protocol)
-                    .with_effort(effort.as_deref())
-                    .with_request_id(&request_id)
-                    .with_charge(billing::certainty(
-                        observed.usage.is_some(),
-                        capability.protocol,
-                    ));
-                    let metrics = attempt.end_metrics();
-                    attempts.push(attempt);
-                    // Success breaks the failure streaks only when no newer failure
-                    // landed while this attempt was in flight: an old success must
-                    // not erase a newer 429's backoff level, and it never clears a
-                    // rest (cooldowns end by expiry, admin clear, or pruning).
-                    settle_success_streaks(failover, key_id, failure_generation, true);
-                    if let Some(pin_key) = pin_key {
-                        sticky.record(pin_key, key_id, target_model, candidate.service_tier);
-                    }
-                    // Queue the attempt rows for the batched ledger write — the
-                    // request path no longer blocks on the INSERT (the Persisted
-                    // activity event fires from the flush task, per batch).
-                    ledger.push(std::mem::take(&mut attempts));
-                    activity.end(seq, EndStatus::Ok, metrics);
-                    if let Some(capture) = capture {
-                        // The settled request's response body (lossy for readability,
-                        // like the streaming capture — the body log is a diagnostic aid).
-                        let response =
-                            crate::body_log::capture_text(&String::from_utf8_lossy(&body));
-                        push_capture(body_log, &request_id, capture, Some(response));
-                    }
-                    return DispatchOutcome::Json { status, body };
-                }
-                Ok(AttemptSuccess::Stream {
-                    status,
-                    frames,
-                    usage_rx,
-                    cursor,
-                }) => {
-                    // The stream commit point: the upstream accepted and the client
-                    // will receive frames, so this attempt is the session's winner.
-                    if let Some(pin_key) = pin_key {
-                        sticky.record(pin_key, key_id, target_model, candidate.service_tier);
-                    }
-                    let (finalize_tx, finalize_rx) = tokio::sync::oneshot::channel();
-                    // Streaming post-processing: after the pump ends, take usage → account → reset the generation-guarded failure streaks → queue the ledger rows, all in a background task,
-                    // so neither the HTTP nor the in-process entry has to duplicate this.
-                    //
-                    // The exposure slot travels with the rows: until this task
-                    // queues them the charge is still in flight, so the user's
-                    // slot must not be freed when dispatch returns.
-                    let exposure_claim = exposure_slot.take();
-                    let failover = std::sync::Arc::clone(failover);
-                    let body_log = body_log.clone();
-                    let ledger = ledger.clone();
-                    let attempt_protocol = capability.protocol;
-                    let provider_id = provider.id;
-                    let alias = alias.clone();
-                    let model = model.clone();
-                    let served_model = candidate.upstream_model.clone();
-                    let caller_key = caller_key.map(str::to_owned);
-                    let user_id = principal.map(|principal| principal.user_id);
-                    let gateway_key_id = principal.map(|principal| principal.key_id);
-                    let agent = agent.map(str::to_owned);
-                    let client_protocol = request.protocol;
-                    let activity = activity.clone();
-                    let stream_request_id = request_id.clone();
-                    let mut attempts = std::mem::take(&mut attempts);
-                    let settlement_ledger = ledger.clone();
-                    settlement_ledger.spawn_settlement(async move {
-                        // Held until this block ends, i.e. past `ledger.push`
-                        // below: the user's slot must cover the charge until
-                        // the attempt rows are queued, and no longer.
-                        let _exposure_claim = exposure_claim;
-                        let outcome = usage_rx.await.ok();
-                        let ttft_ms = outcome.as_ref().and_then(|outcome| outcome.ttft_ms);
-                        let mut usage = outcome.as_ref().and_then(|outcome| outcome.usage);
-                        // A Cursor Run that carried no usage inline (a tool
-                        // step, or a turn with no counters): wait for the
-                        // dashboard's count (≤6s), else estimate (D9). The
-                        // client's stream is already over; this is the ledger's.
-                        if usage.is_none()
-                            && let Some(handle) = cursor
-                        {
-                            usage = handle.settle().await.map(StreamUsage::from);
-                        }
-                        let cost_usd = price.as_ref().map(|price| {
-                            let (input, output, cached, written, written_1h) = usage
-                                .map(|u| {
-                                    (
-                                        u.input_tokens,
-                                        u.output_tokens,
-                                        u.cached_input_tokens.unwrap_or(0),
-                                        u.cache_creation_input_tokens.unwrap_or(0),
-                                        u.cache_creation_1h_input_tokens.unwrap_or(0),
-                                    )
-                                })
-                                .unwrap_or_default();
-                            price.cost_split(input, output, cached, written, written_1h)
-                        });
-                        let interrupted = outcome
-                            .as_ref()
-                            .and_then(|outcome| outcome.interrupted.clone());
-                        let completed = outcome.as_ref().is_some_and(|outcome| outcome.completed);
-                        let clean_stream = stream_clean(completed, interrupted.as_deref());
-                        let attempt = AttemptLog {
-                            protocol: attempt_protocol,
-                            client_protocol: Some(client_protocol),
-                            effort,
-                            alias,
-                            provider_id,
-                            provider_key_id: key_id,
-                            model,
-                            served_model: Some(served_model.clone()),
-                            status,
-                            input_tokens: usage.as_ref().map(|u| u.input_tokens),
-                            output_tokens: usage.as_ref().map(|u| u.output_tokens),
-                            cached_input_tokens: usage.as_ref().and_then(|u| u.cached_input_tokens),
-                            cache_creation_input_tokens: usage
-                                .as_ref()
-                                .and_then(|u| u.cache_creation_input_tokens),
-                            total_ms: started.elapsed().as_millis().min(i32::MAX as u128) as i32,
-                            ttft_ms,
-                            cost_usd,
-                            error: interrupted,
-                            caller_key,
-                            user_id,
-                            gateway_key_id,
-                            agent,
-                            request_id: Some(stream_request_id),
-                            charged_microus: None,
-                            rate_bp,
-                        }
-                        .with_charge(billing::certainty(usage.is_some(), attempt_protocol));
-                        let metrics = attempt.end_metrics();
-                        attempts.push(attempt);
-                        // Generation-guarded clean success: a post-commit stream
-                        // interruption is not a success, and a rest is never cleared.
-                        settle_success_streaks(&failover, key_id, failure_generation, clean_stream);
-                        // Queue the attempt rows for the batched ledger write; the
-                        // Persisted event fires from the flush task, per batch.
-                        ledger.push(std::mem::take(&mut attempts));
-                        activity.end(seq, EndStatus::Ok, metrics);
-                        if let Some(capture) = capture {
-                            let response = outcome
-                                .and_then(|outcome| outcome.captured)
-                                .map(CapturedBody::finish);
-                            push_capture(&body_log, &request_id, capture, response);
-                        }
-                        let _ = finalize_tx.send(());
-                    });
-                    return DispatchOutcome::Stream {
-                        status,
-                        frames: StreamFrames::new(frames),
-                        finalize: finalize_rx,
+                        AttemptSuccess::Stream { status, .. } => (*status, target_model),
                     };
+                    let mut settlement = Settlement {
+                        row: AttemptLog::from_success(
+                            (
+                                capability.protocol,
+                                alias.as_deref(),
+                                provider.id,
+                                key_id,
+                                &model,
+                                served_model,
+                            ),
+                            status,
+                        )
+                        .with_caller(principal)
+                        .with_agent(agent)
+                        .with_client_protocol(request.protocol)
+                        .with_effort(effort.as_deref())
+                        .with_request_id(&request_id),
+                        attempts,
+                        price,
+                        started,
+                        failover: Arc::clone(failover),
+                        failure_generation,
+                        ledger: ledger.clone(),
+                        activity: activity.clone(),
+                        seq,
+                    };
+                    let pin = || {
+                        if let Some(pin_key) = pin_key {
+                            sticky.record(pin_key, key_id, target_model, candidate.service_tier);
+                        }
+                    };
+                    match success {
+                        AttemptSuccess::Json { body, observed, .. } => {
+                            settlement.finish(observed.usage.as_ref(), true, pin);
+                            if let Some(capture) = capture {
+                                let response =
+                                    crate::body_log::capture_text(&String::from_utf8_lossy(&body));
+                                push_capture(body_log, &request_id, capture, Some(response));
+                            }
+                            return DispatchOutcome::Json { status, body };
+                        }
+                        AttemptSuccess::Stream {
+                            frames,
+                            usage_rx,
+                            cursor,
+                            ..
+                        } => {
+                            pin();
+                            let (finalize_tx, finalize_rx) = tokio::sync::oneshot::channel();
+                            let exposure_claim = exposure_slot.take();
+                            let body_log = body_log.clone();
+                            ledger.spawn_settlement(async move {
+                                let _exposure_claim = exposure_claim;
+                                let mut outcome = usage_rx.await.unwrap_or_default();
+                                if outcome.usage.is_none()
+                                    && let Some(handle) = cursor
+                                {
+                                    outcome.usage = handle.settle().await;
+                                }
+                                settlement.row.ttft_ms = outcome.ttft_ms;
+                                settlement.row.error = outcome.interrupted;
+                                settlement.finish(outcome.usage.as_ref(), outcome.completed, || {});
+                                if let Some(capture) = capture {
+                                    push_capture(
+                                        &body_log,
+                                        &request_id,
+                                        capture,
+                                        outcome.captured.map(CapturedBody::finish),
+                                    );
+                                }
+                                let _ = finalize_tx.send(());
+                            });
+                            return DispatchOutcome::Stream {
+                                status,
+                                frames: StreamFrames::new(frames),
+                                finalize: finalize_rx,
+                            };
+                        }
+                    }
                 }
                 Err(error) => {
                     terminal_concurrency_busy = false;
@@ -1371,27 +1280,35 @@ fn terminal_retry_after_hint(status: u16, hint: Option<u64>) -> Option<u64> {
     if status == 429 { hint } else { None }
 }
 
-/// A stream is clean only when its pump normally reached upstream completion
-/// and recorded no post-commit interruption. A dropped/cancelled pump (no
-/// outcome) or a client-gone/server-stopped stream is not a clean success for
-/// the streak reset, even though client-gone streams keep `interrupted=None` in
-/// the ledger.
-fn stream_clean(completed: bool, interrupted: Option<&str>) -> bool {
-    completed && interrupted.is_none()
+struct Settlement {
+    row: AttemptLog,
+    attempts: Vec<AttemptLog>,
+    price: Option<store::ModelPrice>,
+    started: std::time::Instant,
+    failover: Arc<failover::Failover>,
+    failure_generation: u64,
+    ledger: LedgerWriter,
+    activity: ActivitySink,
+    seq: u64,
 }
 
-/// Settle a successful attempt's failure streaks: only a clean completion
-/// (no post-commit interruption) with an unchanged failure generation may
-/// reset the streaks.
-fn settle_success_streaks(
-    failover: &failover::Failover,
-    key_id: i64,
-    failure_generation: u64,
-    clean: bool,
-) {
-    if clean {
-        failover
-            .failures()
-            .clear_if_unchanged(key_id, failure_generation);
+impl Settlement {
+    fn finish(
+        mut self,
+        usage: Option<&crate::protocol::usage::UsageCounts>,
+        completed: bool,
+        before_enqueue: impl FnOnce(),
+    ) {
+        let row = self.row.metered(usage, self.price.as_ref(), self.started);
+        let metrics = row.end_metrics();
+        if completed && row.error.is_none() {
+            self.failover
+                .failures()
+                .clear_if_unchanged(row.provider_key_id, self.failure_generation);
+        }
+        self.attempts.push(row);
+        before_enqueue();
+        self.ledger.push(self.attempts);
+        self.activity.end(self.seq, EndStatus::Ok, metrics);
     }
 }

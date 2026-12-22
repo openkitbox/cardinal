@@ -1,4 +1,4 @@
-pub use cardinal_api::catalog::Dns;
+pub use crate::network::Dns;
 use hickory_resolver::{
     TokioResolver,
     config::{
