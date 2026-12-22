@@ -137,6 +137,14 @@ export function shortDate(ms: number, offsetMinutes: number): string {
 
 const pad = (n: number) => String(n).padStart(2, "0");
 
+export function trendLabel(trend: Trend, ts: number, offsetMinutes: number): string {
+  if (trend.end - trend.start < DAY && shortDate(trend.start, offsetMinutes) === shortDate(trend.end, offsetMinutes)) {
+    const date = displayDate(ts, offsetMinutes);
+    if (date) return `${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}`;
+  }
+  return shortDate(ts, offsetMinutes);
+}
+
 /** Same minute/hour/day buckets as the historical quota reset line. */
 export function resetLine(
   resetsAt: string | null | undefined,

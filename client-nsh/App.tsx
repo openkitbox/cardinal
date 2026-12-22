@@ -6,7 +6,7 @@ import { restoreAppearance } from "./src/preferences";
 import { NoticeHost, notify } from "./src/toast";
 import { Window } from "nsh/desktop";
 import { Gateway, type Bootstrap } from "./src/api";
-import { type AppConfig, loadConfig, normalizeBaseUrl, saveGui } from "./src/config";
+import { type AppConfig, loadConfig, normalizeBaseUrl, saveGui, savePools } from "./src/config";
 import { OverviewPage, SettingsPage } from "./src/pages";
 import { ProvidersPage } from "./src/pages/providers";
 import { CodexResetActions } from "./src/pages/codex_reset";
@@ -28,6 +28,7 @@ const fallback: AppConfig = {
   adminKey: "cardinal",
   timezone: "",
   salesMode: false,
+  accountPools: {},
   path: "",
 };
 const configSignal = signal<AppConfig>(fallback);
@@ -169,7 +170,14 @@ function Content(): JSX.Element {
           <RoutesPage {...common} />
         </If>
       }>
-        <ProvidersPage {...common} timezone={configSignal().timezone} resetActions={resetActions()} />
+        <ProvidersPage {...common} timezone={configSignal().timezone} resetActions={resetActions()}
+          pools={configSignal().accountPools[gatewaySignal().baseUrl] ?? []}
+          savePools={async pools => {
+            const url = gatewaySignal().baseUrl;
+            await savePools(configSignal(), url, pools);
+            configSignal.update(current => ({ ...current, accountPools: { ...current.accountPools, [url]: pools } }));
+          }}
+        />
       </If>
       </If>
     </View>

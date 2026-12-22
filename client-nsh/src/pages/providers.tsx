@@ -20,12 +20,15 @@ import {
   accountGroups,
   accountWidth,
   AccountCard,
+  PoolCard,
+  summary,
   AccountList,
   providerTitle,
   type AccountView,
 } from "./account_cards";
 import { useAccountDrag } from "./account_drag";
-import { reorderVisible, type CardDrop } from "./account_order";
+import { changePool, mixedCards, reorderCards, type AccountPool } from "./account_pools";
+import { type CardDrop } from "./account_order";
 import {
   AccountForm,
   type AccountDraft,
@@ -182,6 +185,8 @@ export function ProvidersPage(props: {
   bootstrap: () => Bootstrap | undefined;
   reload: () => void;
   resetActions: CodexResetActions;
+  pools: AccountPool[];
+  savePools: (pools: AccountPool[]) => Promise<void>;
   timezone?: string;
 }): JSX.Element {
   const list = signal(false),
@@ -241,6 +246,45 @@ export function ProvidersPage(props: {
   const currentFilter = computed(() => filterSections().flat().find(item => item.id === selectedFilter()) ?? filterSections()[0]![0]!);
   const filter = () => currentFilter().id;
   const visible = () => rows().filter(row => matchesFilter(row, filter()));
+  const cards = computed(() => mixedCards(rows(), props.pools, row => matchesFilter(row, filter())));
+  const poolEdit = signal<{ original?: AccountPool; name: string; ids: number[] } | null>(null);
+  const openPool = (original?: AccountPool) => {
+    if (busy() || draft()) return;
+    menu.set(null);
+    error.set("");
+    poolEdit.set({ original, name: original?.name ?? "", ids: original?.ids ?? [] });
+  };
+  const choices = computed(() => {
+    const original = poolEdit()?.original;
+    const taken = new Set(props.pools.filter(pool => pool !== original).flatMap(pool => pool.ids));
+    return rows().filter(row => !taken.has(row.key.id) && (!row.key.archived_at || original?.ids.includes(row.key.id)));
+  });
+  const selectedIds = () => choices().filter(row => poolEdit()?.ids.includes(row.key.id)).map(row => row.key.id);
+  const toggleMember = (id: number) => poolEdit.update(edit => edit && ({ ...edit,
+    ids: edit.ids.includes(id) ? edit.ids.filter(member => member !== id) : [...edit.ids, id],
+  }));
+  const persistPool = async (remove = false) => {
+    const edit = poolEdit();
+    if (!edit || busy()) return;
+    const next = changePool(props.pools, edit.original, remove ? null : { name: edit.name, ids: selectedIds() });
+    if (!next) return;
+    busy.set(true);
+    error.set("");
+    try {
+      await props.savePools(next);
+      poolEdit.set(null);
+      notify(remove ? "已解除账号池" : "账号池已保存");
+    } catch {
+      error.set("账号池保存失败，请检查 GUI 配置文件权限");
+    } finally {
+      busy.set(false);
+    }
+  };
+  effect(() => {
+    if (!props.pools.length) return;
+    const timer = setInterval(() => clock.set(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  });
   const width = () => accountWidth(windowSize().width);
   /** Show the gateway's own validation message when it names the bad field;
    *  keep failures opaque only for transport/unexpected errors. */
@@ -667,15 +711,15 @@ export function ProvidersPage(props: {
     [ids[index], ids[target]] = [ids[target]!, ids[index]!];
     void run(() => props.gateway.reorderKeys(ids));
   };
-  const canReorder = computed(() => !list() && filter() === "all" && draft() === null && !busy());
+  const canReorder = computed(() => !list() && !poolEdit() && draft() === null && !busy());
   const dropCard = (dragged: number, drop: CardDrop) => {
     if (!canReorder()) return;
     const all = rows().map((r) => r.key.id);
-    const order = reorderVisible(all, visible().map((r) => r.key.id), dragged, drop.id, drop.side);
+    const order = reorderCards(all, cards(), dragged, drop);
     if (order.every((id, index) => id === all[index])) return;
     void run(() => props.gateway.reorderKeys(order));
   };
-  const drag = useAccountDrag(() => visible().map((r) => r.key.id), () => !canReorder(), dropCard);
+  const drag = useAccountDrag(() => cards().map(card => card.id), () => !canReorder(), dropCard);
   const activate = (row: AccountView) => {
     if (busy()) return;
     menu.set(null);
@@ -795,11 +839,16 @@ export function ProvidersPage(props: {
           options={[["card", "卡片"], ["list", "列表"]]}
           value={list() ? "list" : "card"}
           onChange={value => {
+            if (busy()) return;
+            poolEdit.set(null);
             list.set(value === "list");
             menu.set(null);
           }}
         />
-        <Button label="添加账号" variant="quiet" onPress={() => add()} />
+        <If when={!list()}>
+          <Button label="合并账号" testID="pool-create" variant="quiet" disabled={busy() || !!draft() || !!poolEdit()} onPress={() => openPool()} />
+        </If>
+        <Button label="添加账号" variant="quiet" disabled={!!poolEdit()} onPress={() => add()} />
         <Menu
           open={filtersOpen()}
           onOpenChange={({ open }) => filtersOpen.set(open)}
@@ -826,7 +875,8 @@ export function ProvidersPage(props: {
     ),
   );
   keymap.bind("escape", () => {
-    if (draft() && !busy()) close();
+    if (poolEdit() && !busy()) poolEdit.set(null);
+    else if (draft() && !busy()) close();
     else {
       manage.set(false);
       menu.set(null);
@@ -968,6 +1018,30 @@ export function ProvidersPage(props: {
       <If when={draft() === null && error() !== ""}>
         <Text class="text-xs text-destructive">{error()}</Text>
       </If>
+      <If when={poolEdit() !== null}>
+        <Panel title={poolEdit()?.original ? "成员明细与账号池设置" : "合并账号"} id="pool-editor">
+          <Row label="账号池名称">
+            <Entry id="pool-name" value={poolEdit()?.name ?? ""} onChange={name => poolEdit.update(edit => edit && ({ ...edit, name }))} />
+          </Row>
+          <Text class="text-xs text-muted-foreground">{`已选 ${selectedIds().length} 个 · 至少选择两个账号，仅影响卡片显示`}</Text>
+          <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
+            <Button label={poolEdit()?.original ? "保存" : "确认合并"} testID="pool-save" onPress={() => void persistPool()}
+              disabled={busy() || !poolEdit()?.name.trim() || selectedIds().length < 2} />
+            <Button label="取消" variant="quiet" disabled={busy()} onPress={() => poolEdit.set(null)} />
+            <If when={!!poolEdit()?.original}>
+              <ConfirmButton label="解除账号池" confirmLabel="确认解除" onConfirm={() => void persistPool(true)} />
+            </If>
+          </View>
+          <Each of={choices()} key={row => row.key.id}>{row =>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <Button testID={`pool-toggle-${row().key.id}`} variant="quiet" disabled={busy()} selected={poolEdit()?.ids.includes(row().key.id)}
+                label={poolEdit()?.ids.includes(row().key.id) ? "✓ 已选" : "选择"} onPress={() => toggleMember(row().key.id)} />
+              <Text class="text-xs text-foreground" style={{ flex: 1, numberOfLines: 1 }}>{`${row().key.label} · #${row().key.id}${row().key.archived_at ? " · 归档" : ""}`}</Text>
+              <Text class="text-xs text-muted-foreground" style={{ flex: 2 }}>{summary(row()) || "暂无额度"}</Text>
+            </View>
+          }</Each>
+        </Panel>
+      </If>
       <If when={draft() !== null && draft()?.id === null}>{form()}</If>
       <If when={list() && draft()?.id != null}>{form(width())}</If>
       <If
@@ -981,24 +1055,18 @@ export function ProvidersPage(props: {
               alignItems: "stretch",
             }}
           >
-            <Each of={visible()}>
-              {(r) => (
-                <If
-                  when={draft()?.id === r().key.id}
-                  else={
-                    <AccountCard
-                      row={r()}
-                      width={width()}
-                      menu={menuFor(r())}
-                      clearRest={() => activate(r())}
-                      busy={busy()}
-                      timezone={props.timezone}
-                      resetActions={props.resetActions}
-                      drag={drag}
-                      reorder={canReorder()}
-                    />
-                  }
-                >
+            <Each of={cards()} key={card => card.id}>
+              {card => (
+                <If when={draft()?.id === card().id} else={
+                  <If when={!!card().pool} else={
+                    <AccountCard row={card().row} width={width()} menu={menuFor(card().row)}
+                      clearRest={() => activate(card().row)} busy={busy()} timezone={props.timezone}
+                      resetActions={props.resetActions} drag={drag} reorder={canReorder()} />
+                  }>
+                    <PoolCard id={card().id} name={card().pool!.name} members={card().members} width={width()}
+                      timezone={props.timezone} now={Math.max(clock(), Date.now())} drag={drag} reorder={canReorder()} open={() => openPool(card().pool)} />
+                  </If>
+                }>
                   {form(width())}
                 </If>
               )}

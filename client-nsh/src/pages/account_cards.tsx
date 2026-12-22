@@ -3,7 +3,9 @@ import { Canvas, computed, Image, type JSX, Text, View, signal } from "nsh";
 import type { Bootstrap, Provider, ProviderKey, KeyGroupView, KeyQuotaSnapshotRow, QuotaHistoryPoint, BalanceHistoryPoint, QuotaWindow, RestRow } from "../api";
 import { activityInflight } from "../activity";
 import { displayOffsetMinutes, displayTimestamp } from "../format";
-import { windowTrend, quotaBand, resetLine, shortDate, type Trend as TrendData } from "./account_trend";
+import { windowTrend, quotaBand, resetLine, shortDate, trendLabel, type Trend as TrendData } from "./account_trend";
+import { poolStats } from "./account_pool_stats";
+import { Button } from "../ui";
 import { Meter } from "../design";
 import { AccountDragGrip, type AccountDragHandle } from "./account_drag";
 import { CodexResetButton, CodexResetStatus, type CodexResetActions } from "./codex_reset";
@@ -253,9 +255,9 @@ function Trend(props: { data: TrendData; offset: number; id: string }): JSX.Elem
         }
         cx.setLineDash([]);
         cx.textAlign = "left";
-        cx.fillText(shortDate(trend.start, props.offset), left, 55);
+        cx.fillText(trendLabel(trend, trend.start, props.offset), left, 55);
         cx.textAlign = "right";
-        cx.fillText(shortDate(trend.end, props.offset), right, 55);
+        cx.fillText(trendLabel(trend, trend.end, props.offset), right, 55);
         const points = trend.points;
         if (points.length > 0) {
           cx.beginPath();
@@ -275,8 +277,6 @@ function Trend(props: { data: TrendData; offset: number; id: string }): JSX.Elem
           cx.fill();
           if (trend.forecast !== undefined) {
             cx.beginPath();
-            cx.moveTo(x(trend.start), bottom);
-            cx.lineTo(x(points[0]!.ts), y(points[0]!.pct));
             cx.moveTo(x(last.ts), y(last.pct));
             if (trend.crossing !== undefined) cx.lineTo(x(trend.crossing), y(100));
             cx.lineTo(x(trend.end), y(trend.forecast));
@@ -377,26 +377,44 @@ function remainingAmount(total: string, used: number): string {
 function QuotaMeter(props: { row: AccountView; window: QuotaWindow; offset: number; now: number }): JSX.Element {
   const trend = computed(() => windowTrend(props.window, props.row.snapshot?.fetched_at ?? "", props.row.quotaHistory, props.now));
   const reset = () => resetLine(props.window.resets_at, props.now, props.offset);
-  const band = () => tone(props.window.used_pct);
+  return <WindowMeter name={props.window.name} usedPct={props.window.used_pct} used={props.window.used}
+    total={props.window.total ? remainingAmount(props.window.total, props.window.used_pct) : undefined}
+    reset={reset()} trend={trend()} offset={props.offset} id={`quota-trend-${props.row.key.id}-${props.window.name}`} />;
+}
+
+function WindowMeter(props: {
+  name: string;
+  usedPct: number;
+  used?: string | null;
+  total?: string;
+  reset?: string;
+  trend?: TrendData;
+  offset: number;
+  id: string;
+  pool?: boolean;
+}): JSX.Element {
+  const band = () => tone(props.usedPct);
   const forecast = () => {
-    const value = trend()?.forecast;
-    const crossing = trend()?.crossing;
-    return `预计 ${value === undefined ? "—" : pct(value)}${crossing !== undefined && (value ?? 0) > 100 ? ` · ${shortDate(crossing, props.offset)} 超额` : ""}`;
+    const value = props.trend?.forecast;
+    const crossing = props.trend?.crossing;
+    return `预计 ${value === undefined ? "—" : pct(value)}${crossing !== undefined && (value ?? 0) > 100 ? ` · ${trendLabel(props.trend!, crossing, props.offset)} 超额` : ""}`;
   };
   return <View style={{ gap: 4 }}>
     <View style={{ flexDirection:"row", justifyContent:"space-between", gap:4 }}>
-      <Text class="text-xs text-muted-foreground" style={{flexShrink:1,numberOfLines:1}}>{props.window.name}</Text>
-      <If when={Boolean(props.window.total)}><Text class="text-xs text-foreground" style={{numberOfLines:1}}>{remainingAmount(props.window.total ?? "", props.window.used_pct)}</Text></If>
+      <Text class="text-xs text-muted-foreground" style={{flexShrink:1,numberOfLines:1}}>{props.name}</Text>
+      <If when={Boolean(props.total)}><Text class="text-xs text-foreground" style={{numberOfLines:1}}>{props.total}</Text></If>
     </View>
-    <Meter value={band() === "muted" ? 0 : 100 - props.window.used_pct} tone={band()} height={4} />
-    <If when={reset() !== undefined}><Text class="text-[11px] text-muted-foreground">{reset()}</Text></If>
-    <If when={trend() !== undefined}>
+    <Meter value={band() === "muted" ? 0 : 100 - props.usedPct} tone={band()} height={4} />
+    <If when={props.reset !== undefined}><Text class="text-[11px] text-muted-foreground">{props.reset}</Text></If>
+    <If when={props.pool || props.trend !== undefined}>
       <View style={{gap:2}}>
         <View style={{ flexDirection:"row", justifyContent:"space-between", alignItems:"center", gap:4, flexWrap:"wrap" }}>
-          <Text class="text-[11px] text-muted-foreground">{`用量 ${pct(props.window.used_pct)}${props.window.used ? ` · ${props.window.used}` : ""}`}</Text>
-          <Text class={(trend()?.forecast ?? 0) > 100 ? "text-[11px] text-destructive" : "text-[11px] text-muted-foreground"}>{forecast()}</Text>
+          <Text class="text-[11px] text-muted-foreground">{`${props.pool ? "已用" : "用量"} ${pct(props.usedPct)}${props.used ? ` · ${props.used}` : ""}`}</Text>
+          <Text class={(props.trend?.forecast ?? 0) > 100 ? "text-[11px] text-destructive" : "text-[11px] text-muted-foreground"}>{forecast()}</Text>
         </View>
-        <Trend data={trend()!} offset={props.offset} id={`quota-trend-${props.row.key.id}-${props.window.name}`} />
+        <If when={props.trend !== undefined}>
+          <Trend data={props.trend!} offset={props.offset} id={props.id} />
+        </If>
       </View>
     </If>
   </View>;
@@ -437,44 +455,88 @@ function Quotas(props: { row: AccountView; timezone?: string; resetActions: Code
   );
 }
 
-export function AccountCard(props: {
-  row: AccountView;
+interface CardProps {
   width: number;
-  menu: JSX.Element;
-  clearRest: () => void;
-  busy: boolean;
-  timezone?: string;
-  resetActions: CodexResetActions;
   drag?: AccountDragHandle;
   reorder?: boolean;
-}): JSX.Element {
-  const tags = () => variantTags(props.row.provider);
-  const models = () => props.row.key.allowed_models ?? [];
+  timezone?: string;
+}
+
+function CardFrame(props: CardProps & { id: number; testID: string; dimmed?: boolean; children?: JSX.Element }): JSX.Element {
   const hovered = signal(false);
   return (
     <View
-      testID={`account-${props.row.key.id}`}
+      testID={props.testID}
       class="bg-card border border-border rounded-(--radius-card)"
-      onLayout={e => props.drag?.layout(props.row.key.id, e.bounds.origin.x, e.bounds.origin.y, e.bounds.size.width, e.bounds.size.height)}
+      onLayout={e => props.drag?.layout(props.id, e.bounds.origin.x, e.bounds.origin.y, e.bounds.size.width, e.bounds.size.height)}
       onMouseEnter={() => hovered.set(true)}
       onMouseLeave={() => hovered.set(false)}
-      style={{ width: props.width, minHeight: 326, padding: 13, gap: 8, position: "relative", opacity: props.drag?.dragging() === props.row.key.id ? 0.4 : !props.row.key.enabled || props.row.provider?.enabled === false ? 0.6 : 1 }}
+      style={{ width: props.width, minHeight: 326, padding: 13, gap: 8, position: "relative", opacity: props.drag?.dragging() === props.id ? 0.4 : props.dimmed ? 0.6 : 1 }}
     >
       <If when={props.reorder === true && props.drag !== undefined}>
         <AccountDragGrip
-          id={props.row.key.id}
+          id={props.id}
           drag={props.drag!}
-          visible={hovered() || props.drag?.dragging() === props.row.key.id}
-          active={props.drag?.dragging() === props.row.key.id}
+          visible={hovered() || props.drag?.dragging() === props.id}
+          active={props.drag?.dragging() === props.id}
         />
-        <If when={props.drag?.target()?.id === props.row.key.id && props.drag?.dragging() !== props.row.key.id}>
+        <If when={props.drag?.target()?.id === props.id && props.drag?.dragging() !== props.id}>
           <View
-            testID={`account-drop-line-${props.row.key.id}-${props.drag?.target()?.side}`}
+            testID={`account-drop-line-${props.id}-${props.drag?.target()?.side}`}
             class="bg-primary"
             style={{ position: "absolute", top: 0, bottom: 0, width: 2, zIndex: 2, ...(props.drag?.target()?.side === "before" ? { left: -9 } : { right: -9 }) }}
           />
         </If>
       </If>
+      {props.children}
+    </View>
+  );
+}
+
+export function PoolCard(props: CardProps & {
+  id: number;
+  name: string;
+  members: AccountView[];
+  now: number;
+  open: () => void;
+}): JSX.Element {
+  const stats = computed(() => poolStats(props.members, props.now));
+  const offset = () => displayOffsetMinutes(props.timezone);
+  const reset = (time?: number) => time === undefined ? "下次重置 —" : "下次" + (resetLine(new Date(time).toISOString(), props.now, offset()) ?? "重置 —");
+  return <CardFrame id={props.id} testID={`account-pool-${props.id}`} width={props.width} drag={props.drag} reorder={props.reorder}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+      <Text class="text-primary">▦</Text>
+      <Text class="text-sm font-semibold text-foreground" style={{ flex: 1, numberOfLines: 1 }}>{props.name}</Text>
+      <Text class="text-[11px] text-muted-foreground">{`可用 ${stats().available}/${props.members.length} · 限额 ${stats().limited}`}</Text>
+    </View>
+    <View style={{ gap: 10 }}>
+      <Each of={stats().windows}>{window =>
+        <WindowMeter pool name={window().name} usedPct={window().usedPct ?? NaN}
+          total={window().coverage < props.members.length ? `覆盖 ${window().coverage}/${props.members.length}` : undefined}
+          reset={reset(window().nextReset)} trend={window().trend} offset={offset()} id={`pool-trend-${props.id}-${window().name}`} />
+      }</Each>
+      <If when={!stats().windows.length}><Text class="text-xs text-muted-foreground">暂无额度数据</Text></If>
+    </View>
+    <View style={{ flex: 1 }} />
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+      <Text class="text-[11px] text-muted-foreground" style={{ flex: 1 }}>{stats().outlook}</Text>
+      <Button label="成员" variant="quiet" testID={`pool-members-${props.id}`} onPress={props.open} />
+    </View>
+  </CardFrame>;
+}
+
+export function AccountCard(props: CardProps & {
+  row: AccountView;
+  menu: JSX.Element;
+  clearRest: () => void;
+  busy: boolean;
+  resetActions: CodexResetActions;
+}): JSX.Element {
+  const tags = () => variantTags(props.row.provider);
+  const models = () => props.row.key.allowed_models ?? [];
+  return (
+    <CardFrame id={props.row.key.id} testID={`account-${props.row.key.id}`} width={props.width} drag={props.drag} reorder={props.reorder}
+      dimmed={!props.row.key.enabled || props.row.provider?.enabled === false}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
         <View style={{ flex: 1, minWidth: 0 }}>
           <Label row={props.row} />
@@ -547,10 +609,10 @@ export function AccountCard(props: {
           <If when={models().length > 2}><Text class="text-[11px] text-muted-foreground">{`其他模型 ${models().length - 2} 个`}</Text></If>
         </View>
       </If>
-    </View>
+    </CardFrame>
   );
 }
-function summary(row: AccountView): string {
+export function summary(row: AccountView): string {
   const q = row.snapshot?.quota;
   if (!q) return "";
   return (

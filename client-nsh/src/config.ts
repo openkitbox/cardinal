@@ -4,6 +4,28 @@
 
 import fs from "fs/promises";
 import { homedir } from "os";
+import { cleanPools, type AccountPool } from "./pages/account_pools";
+
+type GatewayPools = Record<string, AccountPool[]>;
+
+export function readPools(raw: string): GatewayPools {
+  const value = scalar(raw, "gui", "account_pools");
+  if (!value) return {};
+  try {
+    const parsed = JSON.parse(decodeURIComponent(value));
+    return Object.fromEntries(Object.entries(parsed).map(([url, pools]) => [url, cleanPools(pools)]));
+  } catch {
+    return {};
+  }
+}
+
+export function withPools(raw: string, gateway: string, pools: AccountPool[]): string {
+  const next = readPools(raw);
+  const url = normalizeBaseUrl(gateway);
+  if (pools.length) next[url] = cleanPools(pools);
+  else delete next[url];
+  return withScalar(raw, "gui", "account_pools", JSON.stringify(encodeURIComponent(JSON.stringify(next))));
+}
 
 export interface AppConfig {
   /** Whatever `[gateway].listen` says, normalized to an absolute URL. */
@@ -14,6 +36,7 @@ export interface AppConfig {
   timezone: string;
   /** `[gui].sales_mode`; controls the 营收 card on 概览. */
   salesMode: boolean;
+  accountPools: GatewayPools;
   /** The file actually opened, for the status bar and the settings page. */
   path: string;
 }
@@ -83,6 +106,7 @@ export async function loadConfig(path?: string): Promise<AppConfig> {
     adminKey: scalar(raw, "gateway", "gateway_key") ?? "cardinal",
     timezone: scalar(raw, "gui", "timezone") ?? "",
     salesMode: (scalar(raw, "gui", "sales_mode") ?? "false") === "true",
+    accountPools: readPools(raw),
     path: file,
   };
 }
@@ -125,16 +149,24 @@ function withScalar(raw: string, section: string, key: string, value: string): s
   return lines.join("\n");
 }
 
-/** Persist the two `[gui]` settings the settings page owns. */
+let pendingWrite = Promise.resolve();
+function writeGui(config: AppConfig, update: (raw: string) => string): Promise<void> {
+  const write = pendingWrite.then(async () => {
+    if (!config.path) throw new Error("没有配置文件路径，无法保存");
+    const raw = await fs.readFile(config.path, "utf8");
+    await fs.writeFile(config.path, update(raw));
+  });
+  pendingWrite = write.catch(() => {});
+  return write;
+}
+
+export function savePools(config: AppConfig, gateway: string, pools: AccountPool[]): Promise<void> {
+  return writeGui(config, raw => withPools(raw, gateway, pools));
+}
+
 export async function saveGui(config: AppConfig, timezone: string, salesMode: boolean): Promise<void> {
-  if (!config.path) throw new Error("没有配置文件路径，无法保存");
-  let raw = "";
-  try {
-    raw = await fs.readFile(config.path, "utf8");
-  } catch {
-    raw = "";
-  }
-  let next = withScalar(raw, "gui", "timezone", JSON.stringify(timezone));
-  next = withScalar(next, "gui", "sales_mode", salesMode ? "true" : "false");
-  await fs.writeFile(config.path, next);
+  return writeGui(config, raw => {
+    const next = withScalar(raw, "gui", "timezone", JSON.stringify(timezone));
+    return withScalar(next, "gui", "sales_mode", salesMode ? "true" : "false");
+  });
 }
