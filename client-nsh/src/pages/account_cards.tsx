@@ -156,6 +156,13 @@ function Concurrency(props: { row: AccountView }): JSX.Element {
     /></View>
   );
 }
+function RequestInterval(props: { row: AccountView }): JSX.Element {
+  return <View style={{ flexDirection: "row", alignItems: "center", flexShrink: 0 }}>
+    <If when={props.row.key.request_interval_ms != null && props.row.key.request_interval_ms > 0}>
+      <Tag id={`request-interval-${props.row.key.id}`} label={`间隔 ${props.row.key.request_interval_ms}ms`} />
+    </If>
+  </View>;
+}
 function Label(props: { row: AccountView }): JSX.Element {
   return (
     <View
@@ -537,27 +544,32 @@ export function AccountCard(props: CardProps & {
   return (
     <CardFrame id={props.row.key.id} testID={`account-${props.row.key.id}`} width={props.width} drag={props.drag} reorder={props.reorder}
       dimmed={!props.row.key.enabled || props.row.provider?.enabled === false}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <View style={{ flex: 1, minWidth: 0 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap", paddingRight: 32 }}>
+        <View style={{ flex: 1, minWidth: 96 }}>
           <Label row={props.row} />
         </View>
-        <Concurrency row={props.row} />
-        <Text
-          class="text-[11px] text-muted-foreground"
-          style={{ numberOfLines: 1 }}
-        >
-          {probeAge(props.row)}
-        </Text>
+        <Each of={props.row.groups}>{(g) => <Tag id={`group-${props.row.key.id}-${g().id}`} label={g().name} />}</Each>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          <Concurrency row={props.row} />
+          <RequestInterval row={props.row} />
+          <Text
+            class="text-[11px] text-muted-foreground"
+            style={{ numberOfLines: 1 }}
+          >
+            {probeAge(props.row)}
+          </Text>
+        </View>
+      </View>
+      <View style={{ position: "absolute", top: 13, right: 13 }}>
         {props.menu}
       </View>
       <Identity row={props.row} />
       <If
         when={
-          props.row.groups.length > 0 || tags().length > 0 || Boolean(props.row.key.proxy_configured)
+          tags().length > 0 || Boolean(props.row.key.proxy_configured)
         }
       >
         <View style={{ flexDirection: "row", gap: 4, flexWrap: "wrap" }}>
-          <Each of={props.row.groups}>{(g) => <Tag label={g().name} />}</Each>
           <Each of={tags()}>{(tag) => <Tag label={tag()} />}</Each>
           <If when={props.row.key.proxy_configured}>
             <Tag label="代理" />

@@ -44,8 +44,9 @@ mod vendor_login;
 
 pub use quota_probe::{QuotaProbeTokens, probe_all_quotas};
 pub use vendor_login::{
-    CursorLoginError, OpenaiLoginError, OpenaiLoginRequest, OpenaiLoginTarget, OpencodeLoginError,
-    PollDecision, PollObservation, WorkbuddyLoginError,
+    CursorLoginError, CursorLoginRequest, OpenaiLoginError, OpenaiLoginRequest, OpenaiLoginTarget,
+    OpencodeLoginError, OpencodeLoginRequest, PollDecision, PollObservation, WorkbuddyLoginError,
+    WorkbuddyLoginRequest,
 };
 
 use quota_probe::{QuotaSourceDecision, probe_key_reading, quota_source};
@@ -211,6 +212,7 @@ pub fn key_view(row: &store::ProviderKeyRow, api_key: String) -> KeyView {
         enabled: row.enabled,
         position: row.position,
         max_concurrency: row.max_concurrency,
+        request_interval_ms: row.request_interval_ms,
         inflight,
         models: row.models.clone(),
         allowed_models: row.allowed_models.clone(),
@@ -220,10 +222,11 @@ pub fn key_view(row: &store::ProviderKeyRow, api_key: String) -> KeyView {
     }
 }
 
-pub(crate) struct KiroImportOptions<'a> {
+pub struct KiroImportOptions<'a> {
     pub create_only: bool,
     pub group_ids: Option<&'a [i64]>,
     pub max_concurrency: Option<Option<i32>>,
+    pub request_interval_ms: Option<Option<i32>>,
     pub proxy_url: Option<Option<&'a str>>,
 }
 
@@ -292,11 +295,12 @@ pub async fn create_key(
         provider_id,
         label,
         credential,
-        max_concurrency,
-        allowed_models,
         store::NewKeyExtras {
             proxy_url,
             group_ids: None,
+            request_interval_ms: None,
+            max_concurrency,
+            allowed_models,
         },
     )
     .await
@@ -309,95 +313,31 @@ pub(crate) async fn create_key_with_extras(
     provider_id: i64,
     label: &str,
     credential: KeyCredential<'_>,
-    max_concurrency: Option<i32>,
-    allowed_models: Option<Vec<String>>,
     extras: store::NewKeyExtras<'_>,
 ) -> anyhow::Result<i64> {
-    let proxy_url = extras.proxy_url;
     match credential {
         KeyCredential::Static(api_key) => {
             anyhow::ensure!(!api_key.trim().is_empty(), "api_key must not be empty");
-            store::insert_static_provider_key(
-                pool,
-                provider_id,
-                label,
-                api_key,
-                max_concurrency,
-                allowed_models,
-                extras,
-            )
-            .await
+            store::insert_static_provider_key(pool, provider_id, label, api_key, extras).await
         }
         KeyCredential::KiroOidc(oauth) => {
-            store::insert_kiro_provider_key(
-                pool,
-                provider_id,
-                label,
-                oauth,
-                max_concurrency,
-                allowed_models,
-                proxy_url,
-            )
-            .await
+            store::insert_kiro_provider_key(pool, provider_id, label, oauth, extras).await
         }
         KeyCredential::OpencodeOauth(oauth) => {
-            store::insert_opencode_provider_key(
-                pool,
-                provider_id,
-                label,
-                oauth,
-                max_concurrency,
-                allowed_models,
-                proxy_url,
-            )
-            .await
+            store::insert_opencode_provider_key(pool, provider_id, label, oauth, extras).await
         }
         KeyCredential::CursorOauth(oauth) => {
-            store::insert_cursor_provider_key(
-                pool,
-                provider_id,
-                label,
-                oauth,
-                max_concurrency,
-                allowed_models,
-                proxy_url,
-            )
-            .await
+            store::insert_cursor_provider_key(pool, provider_id, label, oauth, extras).await
         }
         KeyCredential::OpenaiOauth(oauth) => {
-            store::insert_openai_provider_key(
-                pool,
-                provider_id,
-                label,
-                oauth,
-                max_concurrency,
-                allowed_models,
-                proxy_url,
-            )
-            .await
+            store::insert_openai_provider_key(pool, provider_id, label, oauth, extras).await
         }
         KeyCredential::WorkbuddyOauth(oauth) => {
-            store::insert_workbuddy_provider_key(
-                pool,
-                provider_id,
-                label,
-                oauth,
-                max_concurrency,
-                allowed_models,
-                proxy_url,
-            )
-            .await
+            store::insert_workbuddy_provider_key(pool, provider_id, label, oauth, extras).await
         }
         KeyCredential::ZcodeOauth(oauth) => {
             oauth
-                .insert_provider_key(
-                    pool,
-                    provider_id,
-                    label,
-                    max_concurrency,
-                    allowed_models,
-                    proxy_url,
-                )
+                .insert_provider_key(pool, provider_id, label, extras)
                 .await
         }
     }
@@ -1647,22 +1587,10 @@ impl Admin {
         provider_id: i64,
         label: &str,
         oauth: KiroOAuth,
-        group_ids: Option<&[i64]>,
-        max_concurrency: Option<Option<i32>>,
-        proxy_url: Option<Option<&str>>,
+        options: KiroImportOptions<'_>,
     ) -> anyhow::Result<(i64, bool)> {
-        self.import_kiro_key(
-            provider_id,
-            label,
-            oauth,
-            KiroImportOptions {
-                create_only: false,
-                group_ids,
-                max_concurrency,
-                proxy_url,
-            },
-        )
-        .await
+        self.import_kiro_key(provider_id, label, oauth, options)
+            .await
     }
 
     pub(crate) async fn import_kiro_key(
@@ -1676,6 +1604,7 @@ impl Admin {
             create_only,
             group_ids,
             max_concurrency,
+            request_interval_ms,
             proxy_url,
         } = options;
         if label.is_empty() {
@@ -1691,6 +1620,14 @@ impl Admin {
         {
             return Err(store::KiroUpsertError::InvalidInput(
                 "max_concurrency must be positive".to_owned(),
+            )
+            .into());
+        }
+        if let Some(interval) = request_interval_ms.flatten()
+            && interval <= 0
+        {
+            return Err(store::KiroUpsertError::InvalidInput(
+                "request_interval_ms must be positive".to_owned(),
             )
             .into());
         }
@@ -1763,8 +1700,11 @@ impl Admin {
             label,
             &candidate_oauth,
             &expectation,
-            max_concurrency,
-            group_ids,
+            store::KiroUpsertOptions {
+                max_concurrency,
+                request_interval_ms,
+                group_ids,
+            },
         )
         .await?;
         // Three-state: absent leaves the row alone, a URL replaces it, and

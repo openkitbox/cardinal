@@ -19,6 +19,7 @@ export interface AccountDraft {
   automatic: boolean;
   apiKey: string;
   concurrency: string;
+  requestInterval: string;
   proxy: string;
   proxyClear: boolean;
   proxyConfigured: boolean;
@@ -310,7 +311,19 @@ function Fields(props: FormProps): JSX.Element {
         <Each of={props.groups}>{g => <Chip label={g().name} selected={props.draft.groupIds.includes(g().id)} onPress={() => toggleGroup(g().id)} />}</Each>
       </View>
     </Row>
-    <Row label="并发上限"><Entry id="account-limit" width={130} value={props.draft.concurrency} placeholder="留空不限" onChange={concurrency => props.change({ concurrency })} /></Row>
+    <Row label="请求限制">
+      <View testID="account-admission-row" style={{ width: "100%", minWidth: 0, flexDirection: "row", alignItems: "center", flexWrap: "nowrap", gap: 4 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 1 }}>
+          <Text class="text-xs text-muted-foreground">并发</Text>
+          <Entry id="account-limit" width={48} value={props.draft.concurrency} placeholder="不限" onChange={concurrency => props.change({ concurrency })} />
+        </View>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 1 }}>
+          <Text class="text-xs text-muted-foreground">间隔</Text>
+          <Entry id="account-interval" width={48} value={props.draft.requestInterval} placeholder="不限" onChange={requestInterval => props.change({ requestInterval })} />
+          <Text class="text-xs text-muted-foreground">ms</Text>
+        </View>
+      </View>
+    </Row>
     <If when={creating()} else={<>
       <If when={props.kind === "zcode"}>
         <Row label="套餐"><Text class="text-xs text-foreground">{ZCODE_PLANS.find(([id]) => id === props.draft.choice.zcodePlan)?.[1] ?? "套餐未知，无法重新登录"}</Text></Row>

@@ -374,7 +374,12 @@ impl RouteCache {
     /// Complete cap view for the dispatcher. Uncapped route entries are
     /// included as `None` so clearing an entry cap cannot leave an old slot
     /// cap behind.
-    pub fn all_concurrency_caps(&self) -> Vec<(crate::relay::SlotKey, Option<usize>)> {
+    pub fn all_concurrency_caps(
+        &self,
+    ) -> Vec<(
+        crate::relay::SlotKey,
+        crate::relay::dispatcher::AdmissionCaps,
+    )> {
         let inner = match self.inner.read() {
             Ok(inner) => inner,
             Err(_) => return Vec::new(),
@@ -384,7 +389,10 @@ impl RouteCache {
 
     fn concurrency_caps_for(
         inner: &RouteCacheInner,
-    ) -> Vec<(crate::relay::SlotKey, Option<usize>)> {
+    ) -> Vec<(
+        crate::relay::SlotKey,
+        crate::relay::dispatcher::AdmissionCaps,
+    )> {
         let mut caps = Vec::new();
         for key in inner.keys_by_id.values() {
             let Some(provider) = inner.providers_by_id.get(&key.provider_id) else {
@@ -395,7 +403,10 @@ impl RouteCache {
             }
             caps.push((
                 crate::relay::SlotKey::Key(key.id as u64),
-                key.max_concurrency.map(|cap| cap as usize),
+                crate::relay::dispatcher::AdmissionCaps {
+                    max_concurrency: key.max_concurrency.map(|cap| cap as usize),
+                    interval_ms: key.request_interval_ms.map(|value| value as u64),
+                },
             ));
         }
         for route in &inner.all_routes {
@@ -418,9 +429,12 @@ impl RouteCache {
                         entry.key_id,
                         &entry.model,
                     ),
-                    entry
-                        .max_concurrency
-                        .and_then(|cap| usize::try_from(cap).ok()),
+                    crate::relay::dispatcher::AdmissionCaps {
+                        max_concurrency: entry
+                            .max_concurrency
+                            .and_then(|cap| usize::try_from(cap).ok()),
+                        interval_ms: None,
+                    },
                 ));
             }
         }

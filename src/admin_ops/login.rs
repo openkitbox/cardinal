@@ -55,19 +55,53 @@ use crate::zcode::login as zcode_login;
 use crate::zcode::models_for;
 use crate::zcode::resolve_family;
 
+pub struct WorkbuddyLoginRequest<'a> {
+    pub provider_id: i64,
+    pub label: &'a str,
+    pub key_id: Option<i64>,
+    pub group_ids: &'a [i64],
+    pub max_concurrency: Option<i32>,
+    pub request_interval_ms: Option<i32>,
+    pub proxy_url: Option<&'a str>,
+}
+
+pub struct OpencodeLoginRequest<'a> {
+    pub provider_id: i64,
+    pub label: &'a str,
+    pub key_id: Option<i64>,
+    pub group_ids: &'a [i64],
+    pub max_concurrency: Option<i32>,
+    pub request_interval_ms: Option<i32>,
+    pub proxy_url: Option<&'a str>,
+}
+
+pub struct CursorLoginRequest<'a> {
+    pub provider_id: i64,
+    pub label: &'a str,
+    pub key_id: Option<i64>,
+    pub group_ids: &'a [i64],
+    pub max_concurrency: Option<i32>,
+    pub request_interval_ms: Option<i32>,
+    pub proxy_url: Option<&'a str>,
+}
+
 impl Admin {
     /// Start a WorkBuddy browser login. Validation and all database reads happen
     /// before the vendor is contacted, so rejected input leaves no session or
     /// row behind.
     pub async fn start_workbuddy_login(
         &self,
-        provider_id: i64,
-        label: &str,
-        key_id: Option<i64>,
-        group_ids: &[i64],
-        max_concurrency: Option<i32>,
-        proxy_url: Option<&str>,
+        request: WorkbuddyLoginRequest<'_>,
     ) -> Result<WorkbuddyLoginStarted, WorkbuddyLoginError> {
+        let WorkbuddyLoginRequest {
+            provider_id,
+            label,
+            key_id,
+            group_ids,
+            max_concurrency,
+            request_interval_ms,
+            proxy_url,
+        } = request;
         let wiring = self.workbuddy_login.as_ref().ok_or_else(|| {
             WorkbuddyLoginError::Internal(anyhow::anyhow!("WorkBuddy login is not wired"))
         })?;
@@ -80,6 +114,11 @@ impl Admin {
         if max_concurrency.is_some_and(|limit| limit <= 0) {
             return Err(WorkbuddyLoginError::Invalid(
                 "max_concurrency must be positive".to_owned(),
+            ));
+        }
+        if request_interval_ms.is_some_and(|interval| interval <= 0) {
+            return Err(WorkbuddyLoginError::Invalid(
+                "request_interval_ms must be positive".to_owned(),
             ));
         }
         let keys = store::list_provider_keys(&self.pool, provider_id).await?;
@@ -150,6 +189,7 @@ impl Admin {
             key_id,
             group_ids,
             max_concurrency,
+            request_interval_ms,
             proxy_url: persist_url,
             egress_proxy_url: egress_url,
         };
@@ -175,6 +215,7 @@ impl Admin {
             key_id,
             group_ids,
             max_concurrency,
+            request_interval_ms,
             proxy_url,
             egress_proxy_url,
         } = poll;
@@ -260,6 +301,7 @@ impl Admin {
                                 key_id,
                                 group_ids: &group_ids,
                                 max_concurrency,
+                                request_interval_ms,
                                 proxy,
                             },
                             bundle,
@@ -326,6 +368,7 @@ impl Admin {
             key_id,
             group_ids,
             max_concurrency,
+            request_interval_ms,
             proxy,
         } = *fields;
         bundle.validate()?;
@@ -345,9 +388,13 @@ impl Admin {
                     provider.id,
                     label,
                     bundle.clone(),
-                    max_concurrency,
-                    None,
-                    group_ids,
+                    store::NewKeyExtras {
+                        proxy_url: None,
+                        group_ids: Some(group_ids),
+                        request_interval_ms,
+                        max_concurrency,
+                        allowed_models: None,
+                    },
                 )
                 .await?
             }
@@ -425,13 +472,17 @@ impl Admin {
     /// call.
     pub async fn start_opencode_login(
         &self,
-        provider_id: i64,
-        label: &str,
-        key_id: Option<i64>,
-        group_ids: &[i64],
-        max_concurrency: Option<i32>,
-        proxy_url: Option<&str>,
+        request: OpencodeLoginRequest<'_>,
     ) -> Result<OpencodeLoginStarted, OpencodeLoginError> {
+        let OpencodeLoginRequest {
+            provider_id,
+            label,
+            key_id,
+            group_ids,
+            max_concurrency,
+            request_interval_ms,
+            proxy_url,
+        } = request;
         let wiring = self.opencode_login()?;
         let Some(provider) = store::get_provider(&self.pool, provider_id).await? else {
             return Err(OpencodeLoginError::ProviderNotFound(provider_id));
@@ -440,6 +491,11 @@ impl Admin {
         if max_concurrency.is_some_and(|limit| limit <= 0) {
             return Err(OpencodeLoginError::Invalid(
                 "max_concurrency must be positive".to_owned(),
+            ));
+        }
+        if request_interval_ms.is_some_and(|interval| interval <= 0) {
+            return Err(OpencodeLoginError::Invalid(
+                "request_interval_ms must be positive".to_owned(),
             ));
         }
         let keys = store::list_provider_keys(&self.pool, provider_id).await?;
@@ -520,6 +576,7 @@ impl Admin {
             label,
             group_ids,
             max_concurrency,
+            request_interval_ms,
             interval,
             proxy_url: persist_url,
             egress_proxy_url: egress_url,
@@ -549,6 +606,7 @@ impl Admin {
             label,
             group_ids,
             max_concurrency,
+            request_interval_ms,
             interval,
             proxy_url,
             egress_proxy_url,
@@ -605,6 +663,7 @@ impl Admin {
                                 key_id: session.key_id(),
                                 group_ids: &group_ids,
                                 max_concurrency,
+                                request_interval_ms,
                                 proxy,
                             },
                             token,
@@ -688,6 +747,7 @@ impl Admin {
             key_id,
             group_ids,
             max_concurrency,
+            request_interval_ms,
             proxy,
         } = *fields;
         let wiring = self.opencode_login()?;
@@ -747,8 +807,15 @@ impl Admin {
                 key_id
             }
             None => {
-                self.insert_opencode_bundle(provider, label, group_ids, max_concurrency, &bundle)
-                    .await?
+                self.insert_opencode_bundle(
+                    provider,
+                    label,
+                    group_ids,
+                    max_concurrency,
+                    request_interval_ms,
+                    &bundle,
+                )
+                .await?
             }
         };
         // The credential is committed: everything below is best effort, and the
@@ -813,6 +880,7 @@ impl Admin {
         label: &str,
         group_ids: &[i64],
         max_concurrency: Option<i32>,
+        request_interval_ms: Option<i32>,
         bundle: &OpencodeOAuth,
     ) -> anyhow::Result<i64> {
         // One clone for the row: the caller still needs the bundle for the
@@ -823,9 +891,13 @@ impl Admin {
             provider.id,
             label,
             bundle.clone(),
-            max_concurrency,
-            None,
-            None,
+            store::NewKeyExtras {
+                proxy_url: None,
+                group_ids: None,
+                request_interval_ms,
+                max_concurrency,
+                allowed_models: None,
+            },
         )
         .await?;
         if !group_ids.is_empty() {
@@ -942,64 +1014,74 @@ impl Admin {
         target: OpenaiLoginTarget,
     ) -> Result<OpenaiLoginStarted, OpenaiLoginError> {
         let wiring = self.openai_login()?;
-        let (provider, label, key_id, group_ids, max_concurrency, proxy_url, egress_url) =
-            match target {
-                OpenaiLoginTarget::Relogin { key_id, proxy_url } => {
-                    let existing = store::list_keys_by_ids(&self.pool, &[key_id]).await?;
-                    let Some(existing) = existing
-                        .into_iter()
-                        .find(|row| row.auth_kind == AuthKind::OpenaiOauth.as_str())
-                    else {
-                        return Err(OpenaiLoginError::KeyNotFound(key_id));
-                    };
-                    let Some(provider) =
-                        store::get_provider(&self.pool, existing.provider_id).await?
-                    else {
-                        return Err(OpenaiLoginError::ProviderNotFound(existing.provider_id));
-                    };
-                    let egress_url =
-                        resolve_login_proxy(proxy_url.as_deref(), existing.proxy_url.as_deref())
-                            .egress_url
-                            .map(str::to_owned);
-                    (
-                        provider,
-                        existing.label,
-                        Some(key_id),
-                        Vec::new(),
-                        None,
-                        proxy_url,
-                        egress_url,
-                    )
+        let (
+            provider,
+            label,
+            key_id,
+            group_ids,
+            max_concurrency,
+            request_interval_ms,
+            proxy_url,
+            egress_url,
+        ) = match target {
+            OpenaiLoginTarget::Relogin { key_id, proxy_url } => {
+                let existing = store::list_keys_by_ids(&self.pool, &[key_id]).await?;
+                let Some(existing) = existing
+                    .into_iter()
+                    .find(|row| row.auth_kind == AuthKind::OpenaiOauth.as_str())
+                else {
+                    return Err(OpenaiLoginError::KeyNotFound(key_id));
+                };
+                let Some(provider) = store::get_provider(&self.pool, existing.provider_id).await?
+                else {
+                    return Err(OpenaiLoginError::ProviderNotFound(existing.provider_id));
+                };
+                let egress_url =
+                    resolve_login_proxy(proxy_url.as_deref(), existing.proxy_url.as_deref())
+                        .egress_url
+                        .map(str::to_owned);
+                (
+                    provider,
+                    existing.label,
+                    Some(key_id),
+                    Vec::new(),
+                    None,
+                    None,
+                    proxy_url,
+                    egress_url,
+                )
+            }
+            OpenaiLoginTarget::New {
+                provider_id,
+                label,
+                group_ids,
+                max_concurrency,
+                request_interval_ms,
+                proxy_url,
+            } => {
+                let Some(provider) = store::get_provider(&self.pool, provider_id).await? else {
+                    return Err(OpenaiLoginError::ProviderNotFound(provider_id));
+                };
+                let keys = store::list_provider_keys(&self.pool, provider_id).await?;
+                if keys.iter().any(|row| row.label == label) {
+                    return Err(OpenaiLoginError::LabelConflict(label));
                 }
-                OpenaiLoginTarget::New {
-                    provider_id,
+                if !store::key_groups_exist(&self.pool, &group_ids).await? {
+                    return Err(OpenaiLoginError::Invalid("unknown group id".to_owned()));
+                }
+                let egress_url = proxy_url.clone();
+                (
+                    provider,
                     label,
+                    None,
                     group_ids,
                     max_concurrency,
+                    request_interval_ms,
                     proxy_url,
-                } => {
-                    let Some(provider) = store::get_provider(&self.pool, provider_id).await? else {
-                        return Err(OpenaiLoginError::ProviderNotFound(provider_id));
-                    };
-                    let keys = store::list_provider_keys(&self.pool, provider_id).await?;
-                    if keys.iter().any(|row| row.label == label) {
-                        return Err(OpenaiLoginError::LabelConflict(label));
-                    }
-                    if !store::key_groups_exist(&self.pool, &group_ids).await? {
-                        return Err(OpenaiLoginError::Invalid("unknown group id".to_owned()));
-                    }
-                    let egress_url = proxy_url.clone();
-                    (
-                        provider,
-                        label,
-                        None,
-                        group_ids,
-                        max_concurrency,
-                        proxy_url,
-                        egress_url,
-                    )
-                }
-            };
+                    egress_url,
+                )
+            }
+        };
         ensure_openai_provider(&provider)?;
         let login_proxy =
             crate::upstream::ProxySpec::from_stored(egress_url.as_deref(), key_id.unwrap_or(0));
@@ -1029,6 +1111,7 @@ impl Admin {
             label,
             group_ids,
             max_concurrency,
+            request_interval_ms,
             proxy_url,
             egress_proxy_url: egress_url,
         };
@@ -1257,9 +1340,13 @@ impl Admin {
             provider.id,
             &poll.label,
             bundle.clone(),
-            poll.max_concurrency,
-            None,
-            None,
+            store::NewKeyExtras {
+                proxy_url: None,
+                group_ids: None,
+                request_interval_ms: poll.request_interval_ms,
+                max_concurrency: poll.max_concurrency,
+                allowed_models: None,
+            },
         )
         .await?;
         if !group_ids.is_empty()
@@ -1355,13 +1442,17 @@ impl Admin {
     /// local Cursor app's stores (D5): the operator's browser signs in.
     pub async fn start_cursor_login(
         &self,
-        provider_id: i64,
-        label: &str,
-        key_id: Option<i64>,
-        group_ids: &[i64],
-        max_concurrency: Option<i32>,
-        proxy_url: Option<&str>,
+        request: CursorLoginRequest<'_>,
     ) -> Result<CursorLoginStarted, CursorLoginError> {
+        let CursorLoginRequest {
+            provider_id,
+            label,
+            key_id,
+            group_ids,
+            max_concurrency,
+            request_interval_ms,
+            proxy_url,
+        } = request;
         let wiring = self.cursor_login()?;
         let Some(provider) = store::get_provider(&self.pool, provider_id).await? else {
             return Err(CursorLoginError::ProviderNotFound(provider_id));
@@ -1370,6 +1461,11 @@ impl Admin {
         if max_concurrency.is_some_and(|limit| limit <= 0) {
             return Err(CursorLoginError::Invalid(
                 "max_concurrency must be positive".to_owned(),
+            ));
+        }
+        if request_interval_ms.is_some_and(|interval| interval <= 0) {
+            return Err(CursorLoginError::Invalid(
+                "request_interval_ms must be positive".to_owned(),
             ));
         }
         let keys = store::list_provider_keys(&self.pool, provider_id).await?;
@@ -1428,6 +1524,7 @@ impl Admin {
             label,
             group_ids,
             max_concurrency,
+            request_interval_ms,
             proxy_url: persist_url,
             egress_proxy_url: egress_url,
         };
@@ -1450,6 +1547,7 @@ impl Admin {
             label,
             group_ids,
             max_concurrency,
+            request_interval_ms,
             proxy_url,
             egress_proxy_url,
         } = poll;
@@ -1501,6 +1599,7 @@ impl Admin {
                                 key_id: session.key_id(),
                                 group_ids: &group_ids,
                                 max_concurrency,
+                                request_interval_ms,
                                 proxy,
                             },
                             token,
@@ -1581,6 +1680,7 @@ impl Admin {
             key_id,
             group_ids,
             max_concurrency,
+            request_interval_ms,
             proxy,
         } = *fields;
         let wiring = self.cursor_login()?;
@@ -1610,8 +1710,15 @@ impl Admin {
                 key_id
             }
             None => {
-                self.insert_cursor_bundle(provider, label, group_ids, max_concurrency, &bundle)
-                    .await?
+                self.insert_cursor_bundle(
+                    provider,
+                    label,
+                    group_ids,
+                    max_concurrency,
+                    request_interval_ms,
+                    &bundle,
+                )
+                .await?
             }
         };
         match &self.cursor_tokens {
@@ -1667,6 +1774,7 @@ impl Admin {
         label: &str,
         group_ids: &[i64],
         max_concurrency: Option<i32>,
+        request_interval_ms: Option<i32>,
         bundle: &CursorOAuth,
     ) -> anyhow::Result<i64> {
         let key_id = store::insert_cursor_provider_key(
@@ -1674,9 +1782,13 @@ impl Admin {
             provider.id,
             label,
             bundle.clone(),
-            max_concurrency,
-            None,
-            None,
+            store::NewKeyExtras {
+                proxy_url: None,
+                group_ids: None,
+                request_interval_ms,
+                max_concurrency,
+                allowed_models: None,
+            },
         )
         .await?;
         if !group_ids.is_empty()
@@ -1797,6 +1909,7 @@ struct LoginCommitFields<'a> {
     key_id: Option<i64>,
     group_ids: &'a [i64],
     max_concurrency: Option<i32>,
+    request_interval_ms: Option<i32>,
     proxy: Option<&'a crate::upstream::ProxySpec>,
 }
 
@@ -1812,6 +1925,7 @@ struct LoginPoll {
     /// Groups to attach to a newly created key (ignored by a re-login).
     group_ids: Vec<i64>,
     max_concurrency: Option<i32>,
+    request_interval_ms: Option<i32>,
     /// The console's poll cadence in seconds, before any `slow_down` backoff.
     interval: u64,
     /// Explicit request proxy only: persisted on the key after commit, never
@@ -1929,6 +2043,7 @@ struct WorkbuddyLoginPoll {
     key_id: Option<i64>,
     group_ids: Vec<i64>,
     max_concurrency: Option<i32>,
+    request_interval_ms: Option<i32>,
     /// Explicit request proxy only: persisted on the key after commit, never
     /// filled from the row so a re-login without a URL performs no DB write.
     proxy_url: Option<String>,
@@ -1984,6 +2099,7 @@ struct CursorLoginPoll {
     label: String,
     group_ids: Vec<i64>,
     max_concurrency: Option<i32>,
+    request_interval_ms: Option<i32>,
     /// Explicit request proxy only: persisted on the key after commit, never
     /// filled from the row so a re-login without a URL performs no DB write.
     proxy_url: Option<String>,
@@ -2081,6 +2197,8 @@ pub struct OpenaiLoginRequest {
     pub group_ids: Vec<i64>,
     #[serde(default)]
     pub max_concurrency: Option<i32>,
+    #[serde(default)]
+    pub request_interval_ms: Option<i32>,
     /// Temporary egress proxy for this login's token exchange, also stored on
     /// the resulting key. Absent on a re-login reuses the key's existing proxy.
     #[serde(default)]
@@ -2096,6 +2214,8 @@ impl std::fmt::Debug for OpenaiLoginRequest {
             .field("key_id", &self.key_id)
             .field("group_ids", &self.group_ids)
             .field("max_concurrency", &self.max_concurrency)
+            .field("request_interval_ms", &self.request_interval_ms)
+            .field("request_interval_ms", &self.request_interval_ms)
             .field("proxy_url", &self.proxy_url.as_ref().map(|_| "<redacted>"))
             .finish()
     }
@@ -2110,6 +2230,7 @@ pub enum OpenaiLoginTarget {
         label: String,
         group_ids: Vec<i64>,
         max_concurrency: Option<i32>,
+        request_interval_ms: Option<i32>,
         proxy_url: Option<String>,
     },
     /// Replace the credential of an existing account; its label, groups and
@@ -2128,6 +2249,7 @@ impl std::fmt::Debug for OpenaiLoginTarget {
                 label,
                 group_ids,
                 max_concurrency,
+                request_interval_ms,
                 proxy_url,
             } => formatter
                 .debug_struct("OpenaiLoginTarget::New")
@@ -2135,6 +2257,7 @@ impl std::fmt::Debug for OpenaiLoginTarget {
                 .field("label", label)
                 .field("group_ids", group_ids)
                 .field("max_concurrency", max_concurrency)
+                .field("request_interval_ms", request_interval_ms)
                 .field("proxy_url", &proxy_url.as_ref().map(|_| "<redacted>"))
                 .finish(),
             Self::Relogin { key_id, proxy_url } => formatter
@@ -2177,11 +2300,20 @@ impl OpenaiLoginRequest {
                 "max_concurrency must be positive".to_owned(),
             ));
         }
+        if self
+            .request_interval_ms
+            .is_some_and(|interval| interval <= 0)
+        {
+            return Err(OpenaiLoginError::Invalid(
+                "request_interval_ms must be positive".to_owned(),
+            ));
+        }
         Ok(OpenaiLoginTarget::New {
             provider_id,
             label: label.to_owned(),
             group_ids: self.group_ids,
             max_concurrency: self.max_concurrency,
+            request_interval_ms: self.request_interval_ms,
             proxy_url: self.proxy_url,
         })
     }
@@ -2284,6 +2416,7 @@ struct OpenaiLoginPoll {
     /// Groups to attach to a newly created key (ignored by a re-login).
     group_ids: Vec<i64>,
     max_concurrency: Option<i32>,
+    request_interval_ms: Option<i32>,
     /// Explicit request proxy only: persisted on the key after commit, never
     /// filled from the row so a re-login without a URL performs no DB write.
     proxy_url: Option<String>,
@@ -2337,6 +2470,7 @@ struct ZcodeLoginPoll {
     key_id: Option<i64>,
     group_ids: Vec<i64>,
     max_concurrency: Option<i32>,
+    request_interval_ms: Option<i32>,
     organization_id: Option<String>,
     project_id: Option<String>,
     product_id: Option<String>,
@@ -2363,6 +2497,7 @@ impl Admin {
             key_id,
             group_ids,
             max_concurrency,
+            request_interval_ms,
             proxy_url,
         } = target;
         // Both roles are parsed here, before any network call: a malformed URL
@@ -2372,6 +2507,11 @@ impl Admin {
         if max_concurrency.is_some_and(|limit| limit <= 0) {
             return Err(ZcodeLoginError::Invalid(
                 "max_concurrency must be positive".to_owned(),
+            ));
+        }
+        if request_interval_ms.is_some_and(|interval| interval <= 0) {
+            return Err(ZcodeLoginError::Invalid(
+                "request_interval_ms must be positive".to_owned(),
             ));
         }
         let Some(provider) = store::get_provider(&self.pool, provider_id).await? else {
@@ -2450,6 +2590,7 @@ impl Admin {
             key_id,
             group_ids,
             max_concurrency,
+            request_interval_ms,
             organization_id,
             project_id,
             product_id,
@@ -2703,9 +2844,13 @@ impl Admin {
                         &self.pool,
                         poll.provider.id,
                         &poll.label,
-                        poll.max_concurrency,
-                        Some(models),
-                        poll.proxy_url.as_deref(),
+                        store::NewKeyExtras {
+                            proxy_url: poll.proxy_url.as_deref(),
+                            group_ids: None,
+                            request_interval_ms: poll.request_interval_ms,
+                            max_concurrency: poll.max_concurrency,
+                            allowed_models: Some(models),
+                        },
                     )
                     .await?;
                 if !poll.group_ids.is_empty()

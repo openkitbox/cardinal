@@ -31,6 +31,8 @@ pub struct ProviderKeyRow {
     pub position: i32,
     /// Per-key in-flight cap; NULL = unlimited.
     pub max_concurrency: Option<i32>,
+    /// Minimum delay between upstream admissions; NULL = disabled.
+    pub request_interval_ms: Option<i32>,
     /// Whether an upstream 429 short rate limit may cool this account down
     /// (`rest_on_429`, migrations/0020). TRUE = the cooldown policy every
     /// account had before the column existed; FALSE = the Kiro "429 不冷却"
@@ -86,6 +88,7 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for ProviderKeyRow {
             enabled: row.try_get("enabled")?,
             position: row.try_get("position")?,
             max_concurrency: row.try_get("max_concurrency")?,
+            request_interval_ms: row.try_get("request_interval_ms")?,
             rest_on_429: row.try_get("rest_on_429")?,
             models: row
                 .try_get::<Option<sqlx::types::Json<Vec<ProbeModel>>>, _>("models")?
@@ -121,6 +124,7 @@ impl std::fmt::Debug for ProviderKeyRow {
             .field("enabled", &self.enabled)
             .field("position", &self.position)
             .field("max_concurrency", &self.max_concurrency)
+            .field("request_interval_ms", &self.request_interval_ms)
             .field("rest_on_429", &self.rest_on_429)
             .field("models", &self.models)
             .field("allowed_models", &self.allowed_models)
@@ -324,6 +328,7 @@ pub fn provider_key_view(row: &ProviderKeyRow, inflight: Option<i32>) -> Provide
         enabled: row.enabled,
         position: row.position,
         max_concurrency: row.max_concurrency,
+        request_interval_ms: row.request_interval_ms,
         inflight,
         rest_on_429: row.rest_on_429,
         models: row.models.clone(),
@@ -469,7 +474,7 @@ pub async fn list_provider_keys(
     provider_id: i64,
 ) -> anyhow::Result<Vec<ProviderKeyRow>> {
     let rows = sqlx::query_as::<_, ProviderKeyRow>(
-    "SELECT id, provider_id, label, api_key, enabled, position, max_concurrency, rest_on_429, models, allowed_models, auth_kind, oauth, archived_at, proxy_url FROM gateway_provider_keys
+    "SELECT id, provider_id, label, api_key, enabled, position, max_concurrency, request_interval_ms, rest_on_429, models, allowed_models, auth_kind, oauth, archived_at, proxy_url FROM gateway_provider_keys
          WHERE provider_id = $1 ORDER BY position, id",
   )
   .bind(provider_id)
@@ -482,7 +487,7 @@ pub async fn list_provider_keys(
 /// /v1/models route-object derivation resolves route entries against it.
 pub async fn list_all_keys(pool: &PgPool) -> anyhow::Result<Vec<ProviderKeyRow>> {
     let rows = sqlx::query_as::<_, ProviderKeyRow>(
-    "SELECT id, provider_id, label, api_key, enabled, position, max_concurrency, rest_on_429, models, allowed_models, auth_kind, oauth, archived_at, proxy_url FROM gateway_provider_keys
+    "SELECT id, provider_id, label, api_key, enabled, position, max_concurrency, request_interval_ms, rest_on_429, models, allowed_models, auth_kind, oauth, archived_at, proxy_url FROM gateway_provider_keys
          ORDER BY position, id",
   )
   .fetch_all(pool)
@@ -527,7 +532,7 @@ pub async fn list_enabled_key_models(pool: &PgPool) -> anyhow::Result<Vec<Enable
 /// (`relay::route_cache::RouteCache::keys_by_ids`).
 pub async fn list_keys_by_ids(pool: &PgPool, ids: &[i64]) -> anyhow::Result<Vec<ProviderKeyRow>> {
     let rows = sqlx::query_as::<_, ProviderKeyRow>(
-    "SELECT id, provider_id, label, api_key, enabled, position, max_concurrency, rest_on_429, models, allowed_models, auth_kind, oauth, archived_at, proxy_url FROM gateway_provider_keys
+    "SELECT id, provider_id, label, api_key, enabled, position, max_concurrency, request_interval_ms, rest_on_429, models, allowed_models, auth_kind, oauth, archived_at, proxy_url FROM gateway_provider_keys
          WHERE id = ANY($1) ORDER BY position, id",
   )
   .bind(ids)
@@ -593,23 +598,9 @@ pub async fn insert_provider_key(
     provider_id: i64,
     label: &str,
     api_key: &str,
-    max_concurrency: Option<i32>,
-    allowed_models: Option<Vec<String>>,
-    proxy_url: Option<&str>,
+    options: NewKeyExtras<'_>,
 ) -> anyhow::Result<i64> {
-    insert_static_provider_key(
-        pool,
-        provider_id,
-        label,
-        api_key,
-        max_concurrency,
-        allowed_models,
-        NewKeyExtras {
-            proxy_url,
-            group_ids: None,
-        },
-    )
-    .await
+    insert_static_provider_key(pool, provider_id, label, api_key, options).await
 }
 
 /// Insert the static credential and any initial memberships atomically.
@@ -618,8 +609,6 @@ pub(crate) async fn insert_static_provider_key(
     provider_id: i64,
     label: &str,
     api_key: &str,
-    max_concurrency: Option<i32>,
-    allowed_models: Option<Vec<String>>,
     extras: NewKeyExtras<'_>,
 ) -> anyhow::Result<i64> {
     insert_key_row(
@@ -627,8 +616,6 @@ pub(crate) async fn insert_static_provider_key(
         provider_id,
         label,
         KeyCredential::Static(api_key),
-        max_concurrency,
-        allowed_models,
         extras,
     )
     .await
@@ -643,9 +630,7 @@ pub async fn insert_kiro_provider_key(
     provider_id: i64,
     label: &str,
     oauth: KiroOAuth,
-    max_concurrency: Option<i32>,
-    allowed_models: Option<Vec<String>>,
-    proxy_url: Option<&str>,
+    options: NewKeyExtras<'_>,
 ) -> anyhow::Result<i64> {
     oauth.validate()?;
     insert_key_row(
@@ -653,12 +638,7 @@ pub async fn insert_kiro_provider_key(
         provider_id,
         label,
         KeyCredential::KiroOidc(oauth),
-        max_concurrency,
-        allowed_models,
-        NewKeyExtras {
-            proxy_url,
-            group_ids: None,
-        },
+        options,
     )
     .await
 }
@@ -670,9 +650,7 @@ pub async fn insert_opencode_provider_key(
     provider_id: i64,
     label: &str,
     oauth: OpencodeOAuth,
-    max_concurrency: Option<i32>,
-    allowed_models: Option<Vec<String>>,
-    proxy_url: Option<&str>,
+    options: NewKeyExtras<'_>,
 ) -> anyhow::Result<i64> {
     oauth.validate()?;
     insert_key_row(
@@ -680,12 +658,7 @@ pub async fn insert_opencode_provider_key(
         provider_id,
         label,
         KeyCredential::OpencodeOauth(oauth),
-        max_concurrency,
-        allowed_models,
-        NewKeyExtras {
-            proxy_url,
-            group_ids: None,
-        },
+        options,
     )
     .await
 }
@@ -700,9 +673,7 @@ pub async fn insert_cursor_provider_key(
     provider_id: i64,
     label: &str,
     oauth: CursorOAuth,
-    max_concurrency: Option<i32>,
-    allowed_models: Option<Vec<String>>,
-    proxy_url: Option<&str>,
+    options: NewKeyExtras<'_>,
 ) -> anyhow::Result<i64> {
     oauth.validate()?;
     insert_key_row(
@@ -710,12 +681,7 @@ pub async fn insert_cursor_provider_key(
         provider_id,
         label,
         KeyCredential::CursorOauth(oauth),
-        max_concurrency,
-        allowed_models,
-        NewKeyExtras {
-            proxy_url,
-            group_ids: None,
-        },
+        options,
     )
     .await
 }
@@ -729,9 +695,7 @@ pub async fn insert_openai_provider_key(
     provider_id: i64,
     label: &str,
     oauth: OpenaiOAuth,
-    max_concurrency: Option<i32>,
-    allowed_models: Option<Vec<String>>,
-    proxy_url: Option<&str>,
+    options: NewKeyExtras<'_>,
 ) -> anyhow::Result<i64> {
     oauth.validate()?;
     insert_key_row(
@@ -739,12 +703,7 @@ pub async fn insert_openai_provider_key(
         provider_id,
         label,
         KeyCredential::OpenaiOauth(oauth),
-        max_concurrency,
-        allowed_models,
-        NewKeyExtras {
-            proxy_url,
-            group_ids: None,
-        },
+        options,
     )
     .await
 }
@@ -756,9 +715,7 @@ pub async fn insert_workbuddy_provider_key(
     provider_id: i64,
     label: &str,
     oauth: WorkbuddyOAuth,
-    max_concurrency: Option<i32>,
-    allowed_models: Option<Vec<String>>,
-    proxy_url: Option<&str>,
+    options: NewKeyExtras<'_>,
 ) -> anyhow::Result<i64> {
     oauth.validate()?;
     insert_key_row(
@@ -766,12 +723,7 @@ pub async fn insert_workbuddy_provider_key(
         provider_id,
         label,
         KeyCredential::WorkbuddyOauth(oauth),
-        max_concurrency,
-        allowed_models,
-        NewKeyExtras {
-            proxy_url,
-            group_ids: None,
-        },
+        options,
     )
     .await
 }
@@ -784,9 +736,7 @@ pub async fn insert_workbuddy_provider_key_with_groups(
     provider_id: i64,
     label: &str,
     oauth: WorkbuddyOAuth,
-    max_concurrency: Option<i32>,
-    allowed_models: Option<Vec<String>>,
-    group_ids: &[i64],
+    options: NewKeyExtras<'_>,
 ) -> anyhow::Result<i64> {
     oauth.validate()?;
     insert_key_row(
@@ -794,12 +744,7 @@ pub async fn insert_workbuddy_provider_key_with_groups(
         provider_id,
         label,
         KeyCredential::WorkbuddyOauth(oauth),
-        max_concurrency,
-        allowed_models,
-        NewKeyExtras {
-            proxy_url: None,
-            group_ids: Some(group_ids),
-        },
+        options,
     )
     .await
 }
@@ -815,9 +760,7 @@ impl ZcodeOAuth {
         pool: &PgPool,
         provider_id: i64,
         label: &str,
-        max_concurrency: Option<i32>,
-        allowed_models: Option<Vec<String>>,
-        proxy_url: Option<&str>,
+        options: NewKeyExtras<'_>,
     ) -> anyhow::Result<i64> {
         self.validate()?;
         insert_key_row(
@@ -825,12 +768,7 @@ impl ZcodeOAuth {
             provider_id,
             label,
             KeyCredential::ZcodeOauth(self),
-            max_concurrency,
-            allowed_models,
-            NewKeyExtras {
-                proxy_url,
-                group_ids: None,
-            },
+            options,
         )
         .await
     }
@@ -893,6 +831,12 @@ pub async fn kiro_upsert_expectation(
     }
 }
 
+pub struct KiroUpsertOptions<'a> {
+    pub max_concurrency: Option<Option<i32>>,
+    pub request_interval_ms: Option<Option<i32>>,
+    pub group_ids: Option<&'a [i64]>,
+}
+
 /// Upsert a Kiro OIDC key by `(provider_id, label)` and, when `group_ids` is
 /// given, add the key to those groups in the same transaction. Membership is
 /// only ever added (repeat imports never drop the key out of other groups);
@@ -903,9 +847,13 @@ pub async fn upsert_kiro_key_by_label(
     label: &str,
     oauth: &KiroOAuth,
     expected: &KiroUpsertExpectation,
-    max_concurrency: Option<Option<i32>>,
-    group_ids: Option<&[i64]>,
+    options: KiroUpsertOptions<'_>,
 ) -> Result<(i64, bool), KiroUpsertError> {
+    let KiroUpsertOptions {
+        max_concurrency,
+        request_interval_ms,
+        group_ids,
+    } = options;
     if label.is_empty() {
         return Err(KiroUpsertError::InvalidInput(
             "label must not be empty".to_owned(),
@@ -915,6 +863,8 @@ pub async fn upsert_kiro_key_by_label(
         .validate()
         .map_err(|error| KiroUpsertError::InvalidInput(format!("{error:#}")))?;
     ensure_valid_max_concurrency(max_concurrency.flatten())
+        .map_err(|error| KiroUpsertError::InvalidInput(format!("{error:#}")))?;
+    ensure_valid_request_interval(request_interval_ms.flatten())
         .map_err(|error| KiroUpsertError::InvalidInput(format!("{error:#}")))?;
     let oauth = serde_json::to_value(oauth)
         .map_err(|error| KiroUpsertError::Internal(anyhow::Error::new(error)))?;
@@ -961,15 +911,16 @@ pub async fn upsert_kiro_key_by_label(
                 .map_err(|error| KiroUpsertError::Internal(error.into()))?;
             let (id,): (i64,) = sqlx::query_as(
                 "INSERT INTO gateway_provider_keys
-                    (provider_id, label, api_key, auth_kind, oauth, position, max_concurrency, allowed_models)
+                    (provider_id, label, api_key, auth_kind, oauth, position, max_concurrency, request_interval_ms, allowed_models)
                  VALUES ($1, $2, NULL, 'kiro_oidc', $3,
-                    (SELECT COALESCE(MAX(position) + 1, 0) FROM gateway_provider_keys), $4, NULL)
+                    (SELECT COALESCE(MAX(position) + 1, 0) FROM gateway_provider_keys), $4, $5, NULL)
                  RETURNING id",
             )
             .bind(provider_id)
             .bind(label)
             .bind(oauth)
             .bind(max_concurrency.flatten())
+            .bind(request_interval_ms.flatten())
             .fetch_one(&mut *tx)
             .await
             .map_err(|error| KiroUpsertError::Internal(error.into()))?;
@@ -980,7 +931,8 @@ pub async fn upsert_kiro_key_by_label(
             sqlx::query(
                 "UPDATE gateway_provider_keys SET
                     oauth = $3,
-                    max_concurrency = CASE WHEN $4 THEN $5 ELSE max_concurrency END
+                    max_concurrency = CASE WHEN $4 THEN $5 ELSE max_concurrency END,
+                    request_interval_ms = CASE WHEN $6 THEN $7 ELSE request_interval_ms END
                  WHERE id = $1 AND provider_id = $2",
             )
             .bind(id)
@@ -988,6 +940,8 @@ pub async fn upsert_kiro_key_by_label(
             .bind(oauth)
             .bind(max_concurrency.is_some())
             .bind(max_concurrency.flatten())
+            .bind(request_interval_ms.is_some())
+            .bind(request_interval_ms.flatten())
             .execute(&mut *tx)
             .await
             .map_err(|error| KiroUpsertError::Internal(error.into()))?;
@@ -1025,9 +979,12 @@ pub struct LabelTaken {
 }
 
 /// Optional proxy and group assignments persisted with a new key row.
-pub(crate) struct NewKeyExtras<'a> {
-    pub(crate) proxy_url: Option<&'a str>,
-    pub(crate) group_ids: Option<&'a [i64]>,
+pub struct NewKeyExtras<'a> {
+    pub proxy_url: Option<&'a str>,
+    pub group_ids: Option<&'a [i64]>,
+    pub request_interval_ms: Option<i32>,
+    pub max_concurrency: Option<i32>,
+    pub allowed_models: Option<Vec<String>>,
 }
 
 /// Shared insert body for every credential shape: validates, normalizes and
@@ -1038,13 +995,14 @@ async fn insert_key_row(
     provider_id: i64,
     label: &str,
     credential: KeyCredential<'_>,
-    max_concurrency: Option<i32>,
-    allowed_models: Option<Vec<String>>,
     extras: NewKeyExtras<'_>,
 ) -> anyhow::Result<i64> {
     let NewKeyExtras {
         proxy_url,
         group_ids,
+        request_interval_ms,
+        max_concurrency,
+        allowed_models,
     } = extras;
     let (api_key, auth_kind, oauth) = match credential {
         KeyCredential::Static(api_key) => (Some(api_key), AuthKind::Static, None),
@@ -1082,6 +1040,7 @@ async fn insert_key_row(
         validate_proxy_url(url)?;
     }
     ensure_valid_max_concurrency(max_concurrency)?;
+    ensure_valid_request_interval(request_interval_ms)?;
     let allowed_models = normalize_allowed_models(allowed_models)?;
     let mut tx = pool.begin().await?;
     let provider: Option<(i64, String, String)> =
@@ -1155,8 +1114,8 @@ async fn insert_key_row(
         .execute(&mut *tx)
         .await?;
     let id: (i64,) = sqlx::query_as(
-    "INSERT INTO gateway_provider_keys (provider_id, label, api_key, auth_kind, oauth, position, max_concurrency, allowed_models, proxy_url)
-         VALUES ($1, $2, $3, $4, $5, (SELECT COALESCE(MAX(position) + 1, 0) FROM gateway_provider_keys), $6, $7, $8) RETURNING id",
+    "INSERT INTO gateway_provider_keys (provider_id, label, api_key, auth_kind, oauth, position, max_concurrency, request_interval_ms, allowed_models, proxy_url)
+         VALUES ($1, $2, $3, $4, $5, (SELECT COALESCE(MAX(position) + 1, 0) FROM gateway_provider_keys), $6, $7, $8, $9) RETURNING id",
   )
   .bind(provider_id)
   .bind(label)
@@ -1164,6 +1123,7 @@ async fn insert_key_row(
   .bind(auth_kind.as_str())
   .bind(oauth)
   .bind(max_concurrency)
+  .bind(request_interval_ms)
   .bind(allowed_models.map(serde_json::to_value).transpose()?)
   .bind(proxy_url)
   .fetch_one(&mut *tx)
@@ -1468,6 +1428,13 @@ pub async fn replace_openai_oauth(
     Ok(result.rows_affected() > 0)
 }
 
+fn ensure_valid_request_interval(request_interval_ms: Option<i32>) -> anyhow::Result<()> {
+    if let Some(interval) = request_interval_ms {
+        anyhow::ensure!(interval > 0, "request_interval_ms must be positive");
+    }
+    Ok(())
+}
+
 /// The concurrency cap must be positive when set (mirrors the column CHECK,
 /// with a readable error instead of a database violation).
 fn ensure_valid_max_concurrency(max_concurrency: Option<i32>) -> anyhow::Result<()> {
@@ -1507,6 +1474,7 @@ pub struct KeyPatch<'a> {
     pub label: Option<&'a str>,
     pub enabled: Option<bool>,
     pub max_concurrency: Option<Option<i32>>,
+    pub request_interval_ms: Option<Option<i32>>,
     pub allowed_models: Option<Option<Vec<String>>>,
     /// Replacement OAuth bundle; only accepted on an existing `kiro_oidc` row.
     pub oauth: Option<&'a KiroOAuth>,
@@ -1577,6 +1545,7 @@ pub async fn patch_provider_key(
         validate_proxy_url(url)?;
     }
     ensure_valid_max_concurrency(patch.max_concurrency.flatten())?;
+    ensure_valid_request_interval(patch.request_interval_ms.flatten())?;
     let allowed_models = match patch.allowed_models {
         Some(list) => Some(normalize_allowed_models(list)?),
         None => None,
@@ -1633,15 +1602,16 @@ pub async fn patch_provider_key(
            label = COALESCE($3, label),
            enabled = COALESCE($4, enabled),
            max_concurrency = CASE WHEN $5 THEN $6 ELSE max_concurrency END,
-           allowed_models = CASE WHEN $7 THEN $8 ELSE allowed_models END,
-           oauth = CASE WHEN $9 THEN $10 ELSE oauth END,
-           archived_at = CASE WHEN $11::boolean IS NULL THEN archived_at
-                              WHEN $11 THEN COALESCE(archived_at, now())
+           request_interval_ms = CASE WHEN $7 THEN $8 ELSE request_interval_ms END,
+           allowed_models = CASE WHEN $9 THEN $10 ELSE allowed_models END,
+           oauth = CASE WHEN $11 THEN $12 ELSE oauth END,
+           archived_at = CASE WHEN $13::boolean IS NULL THEN archived_at
+                              WHEN $13 THEN COALESCE(archived_at, now())
                               ELSE NULL END,
-           rest_on_429 = COALESCE($12, rest_on_429),
-           proxy_url = CASE WHEN $13 THEN $14 ELSE proxy_url END
+           rest_on_429 = COALESCE($14, rest_on_429),
+           proxy_url = CASE WHEN $15 THEN $16 ELSE proxy_url END
          WHERE id = $1 AND provider_id = $2
-           AND (NOT $9 OR auth_kind = 'kiro_oidc')",
+           AND (NOT $11 OR auth_kind = 'kiro_oidc')",
     )
     .bind(key_id)
     .bind(provider_id)
@@ -1649,6 +1619,8 @@ pub async fn patch_provider_key(
     .bind(patch.enabled)
     .bind(patch.max_concurrency.is_some())
     .bind(patch.max_concurrency.flatten())
+    .bind(patch.request_interval_ms.is_some())
+    .bind(patch.request_interval_ms.flatten())
     .bind(allowed_models.is_some())
     .bind(
         allowed_models
@@ -1710,6 +1682,7 @@ pub async fn update_provider_key(
             label,
             enabled,
             max_concurrency,
+            request_interval_ms: None,
             allowed_models,
             oauth: None,
             group_ids: None,

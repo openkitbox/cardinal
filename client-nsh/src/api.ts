@@ -21,6 +21,7 @@ export interface ProviderKey {
   position: number;
   auth_kind: string;
   max_concurrency?: number | null;
+  request_interval_ms?: number | null;
   inflight?: number | null;
   archived_at?: string | null;
   account?: string | null;
@@ -45,6 +46,7 @@ export interface RouteEntry {
   label?: string | null;
   paused?: boolean;
   max_concurrency?: number | null;
+  request_interval_ms?: number | null;
   service_tier?: string;
   rules?: Array<Record<string, unknown>>;
   fallback?: boolean;

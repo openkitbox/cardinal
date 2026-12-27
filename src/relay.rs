@@ -32,8 +32,8 @@ mod vendor_auth;
 mod weighted;
 
 pub use dispatcher::{
-    Assignment, CandidateCaps, CandidateState, DispatchDecision, DispatchEvent, DispatchRequest,
-    SlotGuard, SlotKey,
+    AdmissionCaps, Assignment, CandidateCaps, CandidateState, DispatchDecision, DispatchEvent,
+    DispatchRequest, SlotGuard, SlotKey,
 };
 // The one dialect predicate read outside this module: the OpenCode login flow
 // refuses a provider whose host the console's tokens could not be minted for.

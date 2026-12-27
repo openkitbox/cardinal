@@ -192,9 +192,21 @@ async fn client_cancel_during_stream_hold_ends_live_row_and_records_request() {
             .fetch_one(&pool)
             .await
             .expect("seeded provider id");
-    cardinal::store::insert_provider_key(&pool, provider_id, "mock", "sk-test", None, None, None)
-        .await
-        .expect("insert provider key");
+    cardinal::store::insert_provider_key(
+        &pool,
+        provider_id,
+        "mock",
+        "sk-test",
+        cardinal::store::NewKeyExtras {
+            proxy_url: None,
+            group_ids: None,
+            request_interval_ms: None,
+            max_concurrency: None,
+            allowed_models: None,
+        },
+    )
+    .await
+    .expect("insert provider key");
 
     let gateway = Gateway::start(config).await.expect("start gateway");
     let client = Client::builder()

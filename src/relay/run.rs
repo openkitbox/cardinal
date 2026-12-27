@@ -501,6 +501,7 @@ pub(super) async fn dispatch_with_session(
                 .map(|alias| dispatcher::entry_slot_key(alias, c.key.id, &c.upstream_model)),
             key_cap: c.key.max_concurrency.map(|n| n as usize),
             entry_cap: c.entry_cap.map(|n| n as usize),
+            key_interval_ms: c.key.request_interval_ms.map(|n| n as u64),
             model: Box::from(c.upstream_model.as_str()),
             blocked_until,
         })

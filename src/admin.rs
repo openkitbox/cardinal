@@ -131,6 +131,7 @@ pub struct ZcodeLoginTarget {
     pub key_id: Option<i64>,
     pub group_ids: Vec<i64>,
     pub max_concurrency: Option<i32>,
+    pub request_interval_ms: Option<i32>,
     pub proxy_url: Option<String>,
 }
 
@@ -2369,6 +2370,9 @@ struct KeyBody {
     /// Per-key in-flight cap; absent or null = unlimited.
     #[serde(default)]
     max_concurrency: Option<i32>,
+    /// Minimum delay between admissions; absent or null = disabled.
+    #[serde(default, deserialize_with = "crate::tri_state::deserialize")]
+    request_interval_ms: Option<Option<i32>>,
     /// Model whitelist; absent or null = unrestricted.
     #[serde(default)]
     allowed_models: Option<Vec<String>>,
@@ -2392,6 +2396,9 @@ struct KiroKeyBody {
     /// Groups to add the key to (append only); absent/null = untouched.
     #[serde(default)]
     group_ids: Option<Vec<i64>>,
+    /// Minimum delay between admissions; absent/null = disabled.
+    #[serde(default, deserialize_with = "crate::tri_state::deserialize")]
+    request_interval_ms: Option<Option<i32>>,
     /// Per-account egress proxy; absent/null = direct egress. Validated before
     /// any write; never echoed back.
     #[serde(default)]
@@ -2412,6 +2419,10 @@ struct KiroImportBody {
     /// Absent preserves an existing cap; null clears it; a positive number sets it.
     #[serde(default, deserialize_with = "crate::tri_state::deserialize")]
     max_concurrency: Option<Option<i32>>,
+    /// Minimum delay between admissions; absent preserves an existing interval,
+    /// null clears it, and a positive number sets it.
+    #[serde(default, deserialize_with = "crate::tri_state::deserialize")]
+    request_interval_ms: Option<Option<i32>>,
     /// Groups to add the key to (append only); absent/null = untouched.
     #[serde(default)]
     group_ids: Option<Vec<i64>>,
@@ -2435,6 +2446,9 @@ struct PatchKeyBody {
     /// array = set the whitelist.
     #[serde(default, deserialize_with = "crate::tri_state::deserialize")]
     allowed_models: Option<Option<Vec<String>>>,
+    /// Minimum delay between admissions; absent or null = disabled.
+    #[serde(default, deserialize_with = "crate::tri_state::deserialize")]
+    request_interval_ms: Option<Option<i32>>,
     /// Replacement OAuth bundle for an EXISTING Kiro OIDC key. Not accepted on
     /// a static key: a credential-kind conversion is not a patch.
     #[serde(default)]
@@ -2574,11 +2588,12 @@ async fn create_key(request: &mut Request, depot: &mut Depot, response: &mut Res
         provider_id,
         &body.label,
         credential,
-        body.max_concurrency,
-        body.allowed_models,
         store::NewKeyExtras {
             proxy_url: body.proxy_url.as_deref(),
             group_ids: body.group_ids.as_deref(),
+            request_interval_ms: body.request_interval_ms.flatten(),
+            max_concurrency: body.max_concurrency,
+            allowed_models: body.allowed_models,
         },
     )
     .await
@@ -2639,6 +2654,7 @@ async fn import_kiro_key(request: &mut Request, depot: &mut Depot, response: &mu
                 create_only: body.create_only,
                 group_ids: body.group_ids.as_deref(),
                 max_concurrency: body.max_concurrency,
+                request_interval_ms: body.request_interval_ms,
                 proxy_url: body.proxy_url.as_ref().map(|inner| inner.as_deref()),
             },
         )
@@ -2688,6 +2704,8 @@ struct OpencodeLoginBody {
     group_ids: Option<Vec<i64>>,
     #[serde(default)]
     max_concurrency: Option<i32>,
+    #[serde(default)]
+    request_interval_ms: Option<i32>,
     /// Temporary egress proxy for this login's token exchange, also stored on
     /// the resulting key. Absent on a re-login = reuse the key's existing proxy.
     /// Validated before the login starts; never echoed back.
@@ -2718,14 +2736,15 @@ async fn start_opencode_login(request: &mut Request, depot: &mut Depot, response
         return;
     }
     match admin(depot)
-        .start_opencode_login(
+        .start_opencode_login(crate::admin_ops::OpencodeLoginRequest {
             provider_id,
-            &body.label,
-            body.key_id,
-            &group_ids,
-            body.max_concurrency,
-            body.proxy_url.as_deref(),
-        )
+            label: &body.label,
+            key_id: body.key_id,
+            group_ids: &group_ids,
+            max_concurrency: body.max_concurrency,
+            request_interval_ms: body.request_interval_ms,
+            proxy_url: body.proxy_url.as_deref(),
+        })
         .await
     {
         Ok(started) => {
@@ -2867,6 +2886,8 @@ struct CursorLoginBody {
     group_ids: Option<Vec<i64>>,
     #[serde(default)]
     max_concurrency: Option<i32>,
+    #[serde(default)]
+    request_interval_ms: Option<i32>,
     /// Temporary egress proxy for this login and the resulting key.
     #[serde(default)]
     proxy_url: Option<String>,
@@ -2894,14 +2915,15 @@ async fn start_cursor_login(request: &mut Request, depot: &mut Depot, response: 
         return;
     }
     match admin(depot)
-        .start_cursor_login(
+        .start_cursor_login(crate::admin_ops::CursorLoginRequest {
             provider_id,
-            &body.label,
-            body.key_id,
-            &group_ids,
-            body.max_concurrency,
-            body.proxy_url.as_deref(),
-        )
+            label: &body.label,
+            key_id: body.key_id,
+            group_ids: &group_ids,
+            max_concurrency: body.max_concurrency,
+            request_interval_ms: body.request_interval_ms,
+            proxy_url: body.proxy_url.as_deref(),
+        })
         .await
     {
         Ok(started) => {
@@ -2968,6 +2990,8 @@ struct WorkbuddyLoginBody {
     group_ids: Option<Vec<i64>>,
     #[serde(default)]
     max_concurrency: Option<i32>,
+    #[serde(default)]
+    request_interval_ms: Option<i32>,
     /// Temporary egress proxy for this login and the resulting key.
     #[serde(default)]
     proxy_url: Option<String>,
@@ -2993,14 +3017,15 @@ async fn start_workbuddy_login(request: &mut Request, depot: &mut Depot, respons
         return;
     }
     match admin(depot)
-        .start_workbuddy_login(
+        .start_workbuddy_login(crate::admin_ops::WorkbuddyLoginRequest {
             provider_id,
-            &body.label,
-            body.key_id,
-            &groups,
-            body.max_concurrency,
-            body.proxy_url.as_deref(),
-        )
+            label: &body.label,
+            key_id: body.key_id,
+            group_ids: &groups,
+            max_concurrency: body.max_concurrency,
+            request_interval_ms: body.request_interval_ms,
+            proxy_url: body.proxy_url.as_deref(),
+        })
         .await
     {
         Ok(started) => {
@@ -3075,6 +3100,8 @@ struct ZcodeLoginBody {
     #[serde(default)]
     max_concurrency: Option<i32>,
     #[serde(default)]
+    request_interval_ms: Option<i32>,
+    #[serde(default)]
     proxy_url: Option<String>,
 }
 
@@ -3110,6 +3137,7 @@ async fn start_zcode_login(request: &mut Request, depot: &mut Depot, response: &
         key_id: body.key_id,
         group_ids: body.group_ids.unwrap_or_default(),
         max_concurrency: body.max_concurrency,
+        request_interval_ms: body.request_interval_ms,
         proxy_url: body.proxy_url,
     };
     match admin(depot).start_zcode_login(target).await {
@@ -3223,9 +3251,13 @@ async fn upsert_kiro_key(request: &mut Request, depot: &mut Depot, response: &mu
             provider_id,
             &body.label,
             body.oauth,
-            body.group_ids.as_deref(),
-            body.max_concurrency,
-            body.proxy_url.as_deref().map(Some),
+            crate::admin_ops::KiroImportOptions {
+                create_only: false,
+                group_ids: body.group_ids.as_deref(),
+                max_concurrency: body.max_concurrency,
+                request_interval_ms: body.request_interval_ms,
+                proxy_url: body.proxy_url.as_deref().map(Some),
+            },
         )
         .await
     {
@@ -3289,6 +3321,7 @@ async fn patch_key(request: &mut Request, depot: &mut Depot, response: &mut Resp
             label: body.label.as_deref(),
             enabled: body.enabled,
             max_concurrency: body.max_concurrency,
+            request_interval_ms: body.request_interval_ms,
             allowed_models: body.allowed_models,
             oauth: body.oauth.as_ref(),
             group_ids: body.group_ids.as_deref(),

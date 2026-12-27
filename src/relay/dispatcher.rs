@@ -43,7 +43,7 @@ pub enum DispatchEvent {
     },
     /// Replace the cap snapshot used for all new and pending requests.
     SyncKeyCaps {
-        caps: Vec<(SlotKey, Option<usize>)>,
+        caps: Vec<(SlotKey, AdmissionCaps)>,
         generation: u64,
         reply: oneshot::Sender<()>,
     },
@@ -92,7 +92,16 @@ pub struct DispatchRequest {
     pub reply: oneshot::Sender<Option<Assignment>>,
 }
 
-/// Concurrency caps and rest identity for one candidate.
+/// The authoritative admission limits for one slot.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AdmissionCaps {
+    /// Maximum simultaneous admissions; `None` means unlimited.
+    pub max_concurrency: Option<usize>,
+    /// Minimum time between admissions; `None` means unrestricted.
+    pub interval_ms: Option<u64>,
+}
+
+/// A request-local cap snapshot used before the route cache has synchronized.
 #[derive(Clone, Debug)]
 pub struct CandidateCaps {
     /// Account slot and, on alias routes, the (route, account, model) slot.
@@ -102,6 +111,8 @@ pub struct CandidateCaps {
     pub key_cap: Option<usize>,
     /// Route-entry-level cap (None = unlimited).
     pub entry_cap: Option<usize>,
+    /// Account-level minimum interval between admissions.
+    pub key_interval_ms: Option<u64>,
     /// The candidate's upstream model, needed for a model-scoped rest lookup.
     pub model: Box<str>,
     /// When a quota snapshot reports this candidate's allowance exhausted:
@@ -188,6 +199,7 @@ impl Drop for SlotGuard {
 #[derive(Default)]
 struct SlotState {
     inflight: usize,
+    last_admission_at: Option<std::time::Instant>,
 }
 
 /// A request that couldn't be assigned immediately.
@@ -227,7 +239,7 @@ pub async fn run(
     // before the first snapshot reaches the dispatcher. This matters during
     // failover: the reacquire request may still carry the caps captured for
     // candidate A, while candidate B is a previously unseen slot.
-    let mut authoritative_caps: Option<HashMap<SlotKey, Option<usize>>> = None;
+    let mut authoritative_caps: Option<HashMap<SlotKey, AdmissionCaps>> = None;
     loop {
         // Register for rest-map changes BEFORE reading the map: a clear or a new
         // rest that lands between the drain and the wait must still wake us.
@@ -321,18 +333,15 @@ pub async fn run(
 fn try_assign(
     req: &DispatchRequest,
     slots: &mut HashMap<SlotKey, SlotState>,
-    authoritative_caps: Option<&HashMap<SlotKey, Option<usize>>>,
+    authoritative_caps: Option<&HashMap<SlotKey, AdmissionCaps>>,
     rest_cache: &RestCache,
-    now: Timestamp,
+    now_std: std::time::Instant,
     release_tx: &mpsc::UnboundedSender<DispatchEvent>,
 ) -> Option<Assignment> {
     let mut states = vec![CandidateState::Ready; req.caps.len()];
     let mut selected = None;
     let mut eligible = 0;
     let mut primary_capacity_wait = false;
-    let full = |key, cap: Option<usize>| {
-        cap.is_some_and(|limit| slots.get(&key).is_some_and(|state| state.inflight >= limit))
-    };
     // Once we have a winner, only look for one alternative; never reserve its slots.
     let primary = req.order.iter().filter(|&&i| i < req.primary_len);
     let fallback = req.order.iter().filter(|&&i| i >= req.primary_len);
@@ -340,12 +349,12 @@ fn try_assign(
         if index >= req.primary_len && selected.is_none() && primary_capacity_wait {
             return None;
         }
-        if is_unavailable(req, index, rest_cache, now) {
+        if is_unavailable(req, index, rest_cache, Timestamp::now()) {
             states[index] = CandidateState::Rested;
             continue;
         }
         let candidate = &req.caps[index];
-        let Some((key_cap, entry_cap)) = enabled_caps(candidate, authoritative_caps) else {
+        let Some((key_caps, entry_caps)) = enabled_caps(candidate, authoritative_caps) else {
             states[index] = CandidateState::Disabled;
             continue;
         };
@@ -353,9 +362,22 @@ fn try_assign(
         if selected.is_some() {
             break;
         }
-        if full(candidate.key_slot, key_cap)
-            || candidate.entry_slot.is_some_and(|key| full(key, entry_cap))
-        {
+        let key_state = slots.get(&candidate.key_slot);
+        let concurrency_full = key_caps
+            .max_concurrency
+            .is_some_and(|limit| key_state.is_some_and(|state| state.inflight >= limit));
+        let interval_blocked = key_caps.interval_ms.is_some_and(|interval_ms| {
+            key_state
+                .and_then(|state| state.last_admission_at)
+                .and_then(|last| last.checked_add(std::time::Duration::from_millis(interval_ms)))
+                .is_some_and(|at| at > now_std)
+        });
+        let entry_full = candidate.entry_slot.is_some_and(|key| {
+            entry_caps
+                .and_then(|caps| caps.max_concurrency)
+                .is_some_and(|limit| slots.get(&key).is_some_and(|state| state.inflight >= limit))
+        });
+        if concurrency_full || interval_blocked || entry_full {
             states[index] = CandidateState::Full;
             primary_capacity_wait = index < req.primary_len;
             continue;
@@ -367,7 +389,14 @@ fn try_assign(
     }
     let index = selected?;
     let candidate = &req.caps[index];
+    let (key_caps, _) = enabled_caps(candidate, authoritative_caps)?;
     slots.entry(candidate.key_slot).or_default().inflight += 1;
+    if key_caps.interval_ms.is_some() {
+        slots
+            .entry(candidate.key_slot)
+            .or_default()
+            .last_admission_at = Some(now_std);
+    }
     if let Some(entry) = candidate.entry_slot {
         slots.entry(entry).or_default().inflight += 1;
     }
@@ -455,16 +484,6 @@ fn rest_wake(
     })
 }
 
-fn slot_cap(
-    key: SlotKey,
-    request_cap: Option<usize>,
-    authoritative_caps: Option<&HashMap<SlotKey, Option<usize>>>,
-) -> Option<usize> {
-    authoritative_caps
-        .map(|caps| caps.get(&key).copied().unwrap_or(Some(0)))
-        .unwrap_or(request_cap)
-}
-
 /// Try to assign every pending request that can run now, in arrival order.
 ///
 /// The whole queue is scanned (n is tiny) instead of stopping at the head: a
@@ -475,12 +494,13 @@ fn slot_cap(
 fn drain_pending(
     pending: &mut VecDeque<PendingRequest>,
     slots: &mut HashMap<SlotKey, SlotState>,
-    authoritative_caps: Option<&HashMap<SlotKey, Option<usize>>>,
+    authoritative_caps: Option<&HashMap<SlotKey, AdmissionCaps>>,
     release_tx: &mpsc::UnboundedSender<DispatchEvent>,
     sink: &ActivitySink,
     rest_cache: &RestCache,
 ) {
     let now = Timestamp::now();
+    let now_std = std::time::Instant::now();
     let mut scan = pending.len();
     while scan > 0 {
         scan -= 1;
@@ -506,7 +526,7 @@ fn drain_pending(
             slots,
             authoritative_caps,
             rest_cache,
-            now,
+            now_std,
             release_tx,
         ) {
             Some(assignment) => {
@@ -517,23 +537,66 @@ fn drain_pending(
             None => {
                 // Still blocked (a rest, capacity, or both): keep its place and
                 // remember when rest admission could change.
-                entry.wake_at = rest_wake(&entry.request, rest_cache, now);
+                entry.wake_at = match (
+                    rest_wake(&entry.request, rest_cache, now),
+                    interval_wake(&entry.request, slots, authoritative_caps, now_std),
+                ) {
+                    (Some(rest), Some(interval)) => Some(rest.min(interval)),
+                    (wake, None) | (None, wake) => wake,
+                };
                 pending.push_back(entry);
             }
         }
     }
 }
 
-/// Zero on either slot excludes the candidate, even if the other is full.
+fn interval_wake(
+    req: &DispatchRequest,
+    slots: &HashMap<SlotKey, SlotState>,
+    authoritative_caps: Option<&HashMap<SlotKey, AdmissionCaps>>,
+    now: std::time::Instant,
+) -> Option<std::time::Instant> {
+    req.order
+        .iter()
+        .filter_map(|&index| {
+            let candidate = &req.caps[index];
+            let (key, _) = enabled_caps(candidate, authoritative_caps)?;
+            key.interval_ms.and_then(|_| {
+                slots
+                    .get(&candidate.key_slot)
+                    .and_then(|state| state.last_admission_at)
+                    .and_then(|last| {
+                        key.interval_ms.and_then(|interval_ms| {
+                            last.checked_add(std::time::Duration::from_millis(interval_ms))
+                        })
+                    })
+                    .filter(|at| *at > now)
+            })
+        })
+        .min()
+}
+
 fn enabled_caps(
     candidate: &CandidateCaps,
-    authoritative_caps: Option<&HashMap<SlotKey, Option<usize>>>,
-) -> Option<(Option<usize>, Option<usize>)> {
-    let key = slot_cap(candidate.key_slot, candidate.key_cap, authoritative_caps);
-    let entry = candidate
-        .entry_slot
-        .and_then(|slot| slot_cap(slot, candidate.entry_cap, authoritative_caps));
-    (key != Some(0) && entry != Some(0)).then_some((key, entry))
+    authoritative_caps: Option<&HashMap<SlotKey, AdmissionCaps>>,
+) -> Option<(AdmissionCaps, Option<AdmissionCaps>)> {
+    let key = match authoritative_caps {
+        Some(caps) => caps.get(&candidate.key_slot).copied()?,
+        None => AdmissionCaps {
+            max_concurrency: candidate.key_cap,
+            interval_ms: candidate.key_interval_ms,
+        },
+    };
+    let entry = match (candidate.entry_slot, authoritative_caps) {
+        (Some(slot), Some(caps)) => Some(caps.get(&slot).copied()?),
+        (Some(_), None) => Some(AdmissionCaps {
+            max_concurrency: candidate.entry_cap,
+            interval_ms: None,
+        }),
+        (None, _) => None,
+    };
+    (key.max_concurrency != Some(0) && entry.is_none_or(|caps| caps.max_concurrency != Some(0)))
+        .then_some((key, entry))
 }
 
 /// Announce a key-level slot's occupancy (absolute, after the change) to the

@@ -22,6 +22,7 @@ pub struct KeyView {
     pub enabled: bool,
     pub position: i32,
     pub max_concurrency: Option<i32>,
+    pub request_interval_ms: Option<i32>,
     pub inflight: Option<i32>,
     /// The key's cached model-list snapshot (None until the first successful probe).
     pub models: Option<Vec<ProbeModel>>,

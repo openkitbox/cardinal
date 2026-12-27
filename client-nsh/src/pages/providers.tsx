@@ -135,6 +135,7 @@ const newDraft = (selection: ProviderSelection): AccountDraft => ({
   automatic: true,
   apiKey: "",
   concurrency: "",
+  requestInterval: "",
   proxy: "",
   proxyClear: false,
   proxyConfigured: false,
@@ -391,6 +392,7 @@ export function ProvidersPage(props: {
       label: k.label,
       automatic: false,
       concurrency: k.max_concurrency == null ? "" : String(k.max_concurrency),
+      requestInterval: k.request_interval_ms == null ? "" : String(k.request_interval_ms),
       proxyConfigured: Boolean(k.proxy_configured),
       groupIds: row.groups.map(g => g.id),
       models: k.allowed_models ?? [],
@@ -563,6 +565,7 @@ export function ProvidersPage(props: {
         await props.gateway.importKiro(batch.providerId, {
           ...item, create_only: true, group_ids: d.groupIds,
           ...(d.concurrency.trim() ? { max_concurrency: Number(d.concurrency) } : {}),
+          ...(d.requestInterval.trim() ? { request_interval_ms: Number(d.requestInterval) } : {}),
           ...(d.proxy.trim() ? { proxy_url: d.proxy.trim() } : {}),
         });
       } catch (cause) {
@@ -585,12 +588,21 @@ export function ProvidersPage(props: {
       error.set("供应商已变更，请关闭并核对导入结果");
       return;
     }
-    const label = d.label.trim(), limit = d.concurrency.trim();
+    const label = d.label.trim(), limit = d.concurrency.trim(), interval = d.requestInterval.trim();
     if (!label) { error.set("请填写账号名称"); return; }
     if (limit && (!/^\d+$/.test(limit) || Number(limit) < 1 || Number(limit) > 2_147_483_647)) {
       error.set("并发上限必须为正整数"); return;
     }
-    const base = { label, max_concurrency: limit ? Number(limit) : null, group_ids: d.groupIds, proxy_url: d.proxy.trim() || null };
+    if (interval && (!/^\d+$/.test(interval) || Number(interval) < 1 || Number(interval) > 2_147_483_647)) {
+      error.set("请求间隔必须为正整数"); return;
+    }
+    const base = {
+      label,
+      max_concurrency: limit ? Number(limit) : null,
+      request_interval_ms: interval ? Number(interval) : null,
+      group_ids: d.groupIds,
+      proxy_url: d.proxy.trim() || null,
+    };
     const flow = kind();
     void perform(async mine => {
       if (retry) {
@@ -604,7 +616,10 @@ export function ProvidersPage(props: {
         if (typeof id !== "number") return;
         writing.set(true);
         await props.gateway.patchUpstreamKey(id, d.id, {
-          label, max_concurrency: base.max_concurrency, group_ids: d.groupIds,
+          label,
+          max_concurrency: base.max_concurrency,
+          request_interval_ms: base.request_interval_ms,
+          group_ids: d.groupIds,
           allowed_models: d.models.length ? d.models : null,
           ...(d.proxyClear || d.proxy.trim() ? { proxy_url: base.proxy_url } : {}),
         });

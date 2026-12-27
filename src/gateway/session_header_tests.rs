@@ -112,10 +112,21 @@ async fn seed_route(pool: &PgPool, config: &Config) {
                 .fetch_one(pool)
                 .await
                 .expect("seeded provider");
-        let key_id =
-            store::insert_provider_key(pool, provider_id, name, "mock-key", None, None, None)
-                .await
-                .expect("seed mock credential");
+        let key_id = store::insert_provider_key(
+            pool,
+            provider_id,
+            name,
+            "mock-key",
+            store::NewKeyExtras {
+                proxy_url: None,
+                group_ids: None,
+                request_interval_ms: None,
+                max_concurrency: None,
+                allowed_models: None,
+            },
+        )
+        .await
+        .expect("seed mock credential");
         entries.push(
             serde_json::from_value(json!({"key_id": key_id, "model": "mock-model"}))
                 .expect("mock route entry"),

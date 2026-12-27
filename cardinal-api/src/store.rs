@@ -22,6 +22,7 @@ pub struct ProviderKeyView {
     pub enabled: bool,
     pub position: i32,
     pub max_concurrency: Option<i32>,
+    pub request_interval_ms: Option<i32>,
     pub inflight: Option<i32>,
     /// Whether a 429 rate limit cools the account down; see
     /// [`ProviderKeyRow::rest_on_429`].

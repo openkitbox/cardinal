@@ -40,6 +40,7 @@ pub use gateway_key::{
     GatewayKeyPatch, GatewayKeyRow, KeyTerms, create_gateway_key, create_user_gateway_key,
     is_label_taken, is_unknown_user, list_gateway_keys, seed_gateway_key, update_gateway_key,
 };
+pub(crate) use key::insert_static_provider_key;
 pub use key::{
     ActiveWindow, AvailabilityRule, EnabledKeyModels, KeyModels, KeyPatch, KiroUpsertError,
     KiroUpsertExpectation, LabelTaken, LimitedKeyRow, ProviderKeyRow, ProviderKeyView, RouteEntry,
@@ -53,7 +54,7 @@ pub use key::{
     replace_openai_oauth, replace_opencode_oauth, replace_workbuddy_oauth, update_key_models,
     update_key_models_for_oauth, update_provider_key, upsert_kiro_key_by_label, workbuddy_oauth,
 };
-pub(crate) use key::{NewKeyExtras, insert_static_provider_key};
+pub use key::{KiroUpsertOptions, NewKeyExtras};
 pub use key_group::{
     KeyGroupError, KeyGroupView, create_key_group, delete_key_group, key_groups_exist,
     list_key_groups, rename_key_group,
