@@ -135,7 +135,7 @@ const newDraft = (selection: ProviderSelection): AccountDraft => ({
   automatic: true,
   apiKey: "",
   concurrency: "",
-  requestInterval: "",
+  requestInterval: "500",
   proxy: "",
   proxyClear: false,
   proxyConfigured: false,

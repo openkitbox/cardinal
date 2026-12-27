@@ -150,8 +150,8 @@ function Concurrency(props: { row: AccountView }): JSX.Element {
       id={`concurrency-${props.row.key.id}`}
       label={
         props.row.key.max_concurrency == null
-          ? "并发 不限"
-          : `并发 ${activityInflight(props.row.key.id, props.row.key.inflight) ?? "—"}/${props.row.key.max_concurrency}`
+          ? "不限"
+          : `${activityInflight(props.row.key.id, props.row.key.inflight) ?? "—"}/${props.row.key.max_concurrency}`
       }
     /></View>
   );
@@ -159,7 +159,7 @@ function Concurrency(props: { row: AccountView }): JSX.Element {
 function RequestInterval(props: { row: AccountView }): JSX.Element {
   return <View style={{ flexDirection: "row", alignItems: "center", flexShrink: 0 }}>
     <If when={props.row.key.request_interval_ms != null && props.row.key.request_interval_ms > 0}>
-      <Tag id={`request-interval-${props.row.key.id}`} label={`间隔 ${props.row.key.request_interval_ms}ms`} />
+      <Tag id={`request-interval-${props.row.key.id}`} label={`${props.row.key.request_interval_ms}ms`} />
     </If>
   </View>;
 }
@@ -194,7 +194,7 @@ function Identity(props: { row: AccountView }): JSX.Element {
     "";
   const plan = () => props.row.key.plan_type ?? props.row.snapshot?.quota.plan;
   return (
-    <If when={name() !== "" || Boolean(plan())}>
+    <If when={name() !== "" || Boolean(plan()) || probeAge(props.row) !== ""}>
       <View
         style={{
           flexDirection: "row",
@@ -203,24 +203,32 @@ function Identity(props: { row: AccountView }): JSX.Element {
           minWidth: 0,
         }}
       >
-        <If when={name() !== ""}><Text
-          class="text-[11px] text-muted-foreground"
-          style={{ flex: 1, numberOfLines: 1 }}
-        >
-          {visible() ? name() : mask(name())}
-        </Text>
-        <View
-          testID={`identity-toggle-${props.row.key.id}`}
-          accessibilityLabel={visible() ? "隐藏账号" : "显示账号"}
-          role="button"
-          onPress={() => visible.set(!visible())}
-          style={{ width: 18, height: 18, flexShrink: 0, alignItems: "center", justifyContent: "center" }}
-        >
-          <Image testID={`identity-${visible() ? "eye-off" : "eye"}-${props.row.key.id}`} src={visible() ? eyeOff : eye} class="tint-muted-foreground" style={{ width: 14, height: 14 }} fadeDuration={0} />
-        </View></If>
+        <If when={name() !== ""}>
+          <View
+            testID={`identity-toggle-${props.row.key.id}`}
+            accessibilityLabel={visible() ? "隐藏账号" : "显示账号"}
+            role="button"
+            onPress={() => visible.set(!visible())}
+            style={{ width: 18, height: 18, flexShrink: 0, alignItems: "center", justifyContent: "center" }}
+          >
+            <Image testID={`identity-${visible() ? "eye-off" : "eye"}-${props.row.key.id}`} src={visible() ? eyeOff : eye} class="tint-muted-foreground" style={{ width: 14, height: 14 }} fadeDuration={0} />
+          </View>
+          <Text
+            class="text-[11px] text-muted-foreground"
+            style={{ flexShrink: 1, numberOfLines: 1 }}
+          >
+            {visible() ? name() : mask(name())}
+          </Text>
+        </If>
         <If when={Boolean(plan())}>
           <Tag label={plan() ?? ""} />
         </If>
+        <Text
+          class="text-[11px] text-muted-foreground"
+          style={{ numberOfLines: 1, flexShrink: 0, marginLeft: "auto" }}
+        >
+          {probeAge(props.row)}
+        </Text>
       </View>
     </If>
   );
@@ -544,20 +552,12 @@ export function AccountCard(props: CardProps & {
   return (
     <CardFrame id={props.row.key.id} testID={`account-${props.row.key.id}`} width={props.width} drag={props.drag} reorder={props.reorder}
       dimmed={!props.row.key.enabled || props.row.provider?.enabled === false}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap", paddingRight: 32 }}>
-        <View style={{ flex: 1, minWidth: 96 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingRight: 32, flexWrap: "wrap" }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" }}>
           <Label row={props.row} />
-        </View>
-        <Each of={props.row.groups}>{(g) => <Tag id={`group-${props.row.key.id}-${g().id}`} label={g().name} />}</Each>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          <Each of={props.row.groups}>{(g) => <Tag id={`group-${props.row.key.id}-${g().id}`} label={g().name} />}</Each>
           <Concurrency row={props.row} />
           <RequestInterval row={props.row} />
-          <Text
-            class="text-[11px] text-muted-foreground"
-            style={{ numberOfLines: 1 }}
-          >
-            {probeAge(props.row)}
-          </Text>
         </View>
       </View>
       <View style={{ position: "absolute", top: 13, right: 13 }}>
