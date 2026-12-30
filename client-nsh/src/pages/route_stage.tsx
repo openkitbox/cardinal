@@ -4,7 +4,7 @@ import { type JSX, Text, View, computed, signal, effect } from "nsh";
 import { type Bootstrap, type RequestRow, type RouteRow } from "../api";
 import { activityRows, activityState, clientName, clientHue as hue } from "../activity";
 import { Button, ConfirmButton } from "../ui";
-import { asRows } from "../format";
+import { asRows, cooldownLabel } from "../format";
 
 export function serviceTierLabel(tier:string):string {
   return ({standard:"标准",fast:"快速",priority:"快速",ultrafast:"极速"} as Record<string,string>)[tier] ?? tier;
@@ -78,6 +78,7 @@ interface StageProps {
   gatewayAddress: string;
   manage: boolean;
   busy: boolean;
+  timezone?: string;
   edit: (route:RouteRow) => void;
   remove: (route:RouteRow) => void;
   changeEntries: (route:RouteRow, entries:RouteRow["entries"]) => void;
@@ -152,13 +153,13 @@ export function RouteStage(props:StageProps): JSX.Element {
         <View class="border-t border-border" style={{marginTop:18,paddingTop:14,gap:7}}><Text class="text-[11px] font-semibold text-muted-foreground">路由分布</Text><Each of={routes()} key={r=>r.alias}>{route=><View style={{flexDirection:"row",alignItems:"center",gap:7}}><Text class="text-[11px] text-muted-foreground" style={{width:76,numberOfLines:1}}>{route().alias}</Text><View class="bg-border" style={{width:70,height:4,borderRadius:2}}><View style={{height:4,width:70*route().entries.length/maxEntries(),backgroundColor:hue(route().alias),borderRadius:2}} /></View><Text class="text-[11px] text-foreground">{route().entries.length}</Text></View>}</Each></View>
       </View>
       <View style={{flex:1,minWidth:0,paddingVertical:16,paddingLeft:14,paddingRight:18}}><View style={{flex:1,paddingLeft:15,gap:14}} class="border-l border-border">
-        <Each of={routes()} key={r=>r.alias}>{route=><RouteGroup route={route()} data={props.data} recent={props.recent} now={now()} expanded={expanded().has(route().alias)} toggle={()=>toggle(route().alias)} manage={props.manage} busy={props.busy} edit={()=>props.edit(route())} remove={()=>props.remove(route())} changeEntries={entries=>props.changeEntries(route(),entries)} />}</Each>
+        <Each of={routes()} key={r=>r.alias}>{route=><RouteGroup route={route()} data={props.data} recent={props.recent} now={now()} expanded={expanded().has(route().alias)} toggle={()=>toggle(route().alias)} manage={props.manage} busy={props.busy} edit={()=>props.edit(route())} remove={()=>props.remove(route())} changeEntries={entries=>props.changeEntries(route(),entries)} timezone={props.timezone} />}</Each>
       </View></View>
     </View>
   </View>;
 }
 interface GroupProps {
-  route:RouteRow; data:Bootstrap|undefined; recent:readonly RequestRow[]; now:number; expanded:boolean; toggle:()=>void; manage:boolean; busy:boolean; edit:()=>void; remove:()=>void; changeEntries:(entries:RouteRow["entries"])=>void;
+  route:RouteRow; data:Bootstrap|undefined; recent:readonly RequestRow[]; now:number; expanded:boolean; toggle:()=>void; manage:boolean; busy:boolean; timezone?:string; edit:()=>void; remove:()=>void; changeEntries:(entries:RouteRow["entries"])=>void;
 }
 function RouteGroup(props:GroupProps): JSX.Element {
   const drag=useEntryDrag(()=>props.route.entries.length,()=>props.busy||!props.manage,(from,to)=>{
@@ -207,7 +208,7 @@ function RouteGroup(props:GroupProps): JSX.Element {
       <InsertionLine index={index()} count={entries().length} slot={drag.insertion()}/>
       <If when={props.route.strategy==="smart"}><Dot color={!row().fallback && row().rank===0?"#0969da":"#d2d8df"} filled={!row().fallback && row().rank===0} /></If>
       <View style={{width:104,flexShrink:0,flexDirection:"row",alignItems:"center",gap:5}}><If when={props.route.strategy==="smart"} else={<><Tag label={row().fallback?"兜底":props.route.strategy==="weighted"?`${row().share}%`:String(row().rank+1)}/><Text class="text-[11px] text-muted-foreground">{row().fallback?"备用":props.route.strategy==="weighted"?"权重":row().call?"当前":""}</Text></>}><Text class={row().stopped?"text-[11px] text-muted-foreground":row().cool?"text-[11px] text-warning":"text-[11px] text-success"} style={{numberOfLines:1}}>{`${row().stopped || (row().cool ? "冷却":"健康")} · ${row().latency==null?"—":`${row().latency}ms`}`}</Text></If></View>
-      <Glyph name={row().name} size={16}/><Text class="text-xs text-foreground" style={{maxWidth:200,flexShrink:1,numberOfLines:1}}>{row().name}</Text><If when={row().fallback && props.route.strategy==="smart"}><Tag label="兜底" /></If><Tag label={String(row().entry.label || row().model)}/><If when={Boolean(row().extras)}><Text class="text-[11px] text-muted-foreground" style={{numberOfLines:1,flexShrink:1}}>{row().extras}</Text></If><If when={Boolean(row().cool || row().stopped || row().entry.paused)}><Text class="text-[11px] text-warning" style={{numberOfLines:1,flexShrink:1}}>{[row().cool?`冷却至 ${timeLabel(row().cool)}`:"",row().stopped,row().entry.paused?"已暂停":""].filter(Boolean).join(" · ")}</Text></If><Dot color={row().call?"#20252a":row().cool?"#ca8a04":"#8a969e"} filled={Boolean(row().call || row().cool || row().stopped || row().entry.paused)}/><View style={{flex:1,minWidth:0}}/><Text class="text-[11px] text-muted-foreground" style={{numberOfLines:1,flexShrink:1}}>{row().call?(row().call?.state==="running"?"连接中":"接收中"):row().success&&!row().stopped&&!row().cool?timeLabel(row().success):""}</Text>
+      <Glyph name={row().name} size={16}/><Text class="text-xs text-foreground" style={{maxWidth:200,flexShrink:1,numberOfLines:1}}>{row().name}</Text><If when={row().fallback && props.route.strategy==="smart"}><Tag label="兜底" /></If><Tag label={String(row().entry.label || row().model)}/><If when={Boolean(row().extras)}><Text class="text-[11px] text-muted-foreground" style={{numberOfLines:1,flexShrink:1}}>{row().extras}</Text></If><If when={Boolean(row().cool || row().stopped || row().entry.paused)}><Text class="text-[11px] text-warning" style={{numberOfLines:1,flexShrink:1}}>{[row().cool ? `冷却至 ${cooldownLabel(row().cool, props.timezone) ?? "—"}` : "",row().stopped,row().entry.paused?"已暂停":""].filter(Boolean).join(" · ")}</Text></If><Dot color={row().call?"#20252a":row().cool?"#ca8a04":"#8a969e"} filled={Boolean(row().call || row().cool || row().stopped || row().entry.paused)}/><View style={{flex:1,minWidth:0}}/><Text class="text-[11px] text-muted-foreground" style={{numberOfLines:1,flexShrink:1}}>{row().call?(row().call?.state==="running"?"连接中":"接收中"):row().success&&!row().stopped&&!row().cool?timeLabel(row().success):""}</Text>
       <If when={props.manage&&!props.busy} else={<If when={props.route.strategy==="smart" && !row().fallback}><Tag label="自动选择" /></If>}><DragGrip id={`route-grip-${props.route.alias}-${index()}`} index={index()} drag={drag}/><View style={{flexDirection:"row",alignItems:"center",gap:9,flexShrink:0}}><Button label="↑" variant="quiet" disabled={index()===0} onPress={()=>update(index(),"up")}/><Button label="↓" variant="quiet" disabled={index()===entries().length-1} onPress={()=>update(index(),"down")}/><Button label={row().entry.paused?"恢复":"暂停"} variant="quiet" onPress={()=>update(index(),"pause")}/><If when={entries().length>1}><ConfirmButton label="×" confirmLabel="确认移除" onConfirm={()=>update(index(),"remove")}/></If></View></If>
     </View>}</Each></View></If>
   </View>;

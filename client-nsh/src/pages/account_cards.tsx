@@ -2,7 +2,7 @@
 import { Canvas, computed, Image, type JSX, Text, View, signal } from "nsh";
 import type { Bootstrap, Provider, ProviderKey, KeyGroupView, KeyQuotaSnapshotRow, QuotaHistoryPoint, BalanceHistoryPoint, QuotaWindow, RestRow } from "../api";
 import { activityInflight } from "../activity";
-import { displayOffsetMinutes, displayTimestamp } from "../format";
+import { cooldownLabel, displayOffsetMinutes, displayTimestamp } from "../format";
 import { windowTrend, quotaBand, resetLine, shortDate, trendLabel, type Trend as TrendData } from "./account_trend";
 import { poolStats } from "./account_pool_stats";
 import { Button } from "../ui";
@@ -109,12 +109,8 @@ function probeAge(row: AccountView): string {
 /** Cooldown end as a wall-clock time in the display timezone; a later day keeps its date. */
 function cooldownUntil(row: AccountView, timezone?: string): string | undefined {
   if (row.restUntil === undefined) return undefined;
-  // displayTimestamp only yields "—" for a missing value, and activeRest keeps a valid epoch ms.
-  const stamp = displayTimestamp(new Date(row.restUntil).toISOString(), timezone);
-  const today = displayTimestamp(new Date().toISOString(), timezone).slice(0, 10);
-  return stamp.slice(0, 10) === today
-    ? `冷却至 ${stamp.slice(11, 16)}`
-    : `冷却至 ${stamp.slice(5, 16)}`;
+  const label = cooldownLabel(row.restUntil, timezone);
+  return label === undefined ? undefined : `冷却至 ${label}`;
 }
 function mask(value: string): string {
   const parts = value.split("@");

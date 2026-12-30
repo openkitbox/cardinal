@@ -53,7 +53,7 @@ function EditInput(props:{value:string;onChange:(v:string)=>void;placeholder?:st
 }
 const presets = [["128000","128k"],["200000","200k"],["262144","256k"],["320000","320k"],["480000","480k"],["600000","600k"],["1048576","1M"]] as const;
 const strategies = [["ordered","顺序"],["smart","智能"],["rotate","交替"],["weighted","加权"]] as const;
-export function RoutesPage(props:{gateway:Gateway;bootstrap:()=>Bootstrap|undefined;reload:()=>Promise<Bootstrap|undefined>}):JSX.Element {
+export function RoutesPage(props:{gateway:Gateway;bootstrap:()=>Bootstrap|undefined;reload:()=>Promise<Bootstrap|undefined>;timezone?:string}):JSX.Element {
   const draft=signal<RouteDraft|null>(null), error=signal(""), busy=signal(false), manage=signal(false);
   const stale=signal<Bootstrap|undefined>(undefined);
   const staleSnapshot=()=>{const current=props.bootstrap();return current!==undefined&&current===stale();};
@@ -221,6 +221,6 @@ export function RoutesPage(props:{gateway:Gateway;bootstrap:()=>Bootstrap|undefi
       </View>
     </If>
     <If when={error()!==""&&!draft()}><Text class="text-xs text-destructive">{error()}</Text></If>
-    <StateView loading={!props.bootstrap()} error="" empty={!props.bootstrap()?.routes.length} emptyText="还没有路由"><RouteStage data={props.bootstrap()} recent={recent()} gatewayAddress={props.gateway.baseUrl} manage={manage()} busy={locked()||staleSnapshot()} edit={begin} remove={row=>void write(()=>props.gateway.deleteRoute(row.alias))} changeEntries={(row,entries)=>void write(()=>props.gateway.putRoute(row.alias,routeBody(row,entries)))}/></StateView>
+    <StateView loading={!props.bootstrap()} error="" empty={!props.bootstrap()?.routes.length} emptyText="还没有路由"><RouteStage data={props.bootstrap()} recent={recent()} gatewayAddress={props.gateway.baseUrl} manage={manage()} busy={locked()||staleSnapshot()} edit={begin} remove={row=>void write(()=>props.gateway.deleteRoute(row.alias))} changeEntries={(row,entries)=>void write(()=>props.gateway.putRoute(row.alias,routeBody(row,entries)))} timezone={props.timezone}/></StateView>
   </PageBody>;
 }

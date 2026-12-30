@@ -53,6 +53,15 @@ export function displayTimestamp(value: string | null | undefined, timezone?: st
   return new Date(ms + displayOffsetMinutes(timezone) * 60_000).toISOString().slice(0, 19).replace("T", " ");
 }
 
+/** Format a cooldown in the display timezone, adding the date only across display days. */
+export function cooldownLabel(untilMs: number, timezone?: string, nowMs = Date.now()): string | undefined {
+  if (!Number.isFinite(untilMs) || !Number.isFinite(nowMs)) return undefined;
+  const until = displayTimestamp(new Date(untilMs).toISOString(), timezone);
+  const now = displayTimestamp(new Date(nowMs).toISOString(), timezone);
+  if (until === "—" || now === "—") return undefined;
+  return until.slice(0, 10) === now.slice(0, 10) ? until.slice(11, 16) : until.slice(5, 16);
+}
+
 export function statusText(status: number): string {
   if (status >= 200 && status < 300) return "成功";
   if (status >= 400 && status < 500) return "客户端错误";

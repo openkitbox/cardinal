@@ -167,7 +167,7 @@ function Content(): JSX.Element {
             <RequestsPage gateway={common.gateway} bootstrap={bootstrap} timezone={configSignal().timezone} />
           </If>
         }>
-          <RoutesPage {...common} />
+          <RoutesPage {...common} timezone={configSignal().timezone} />
         </If>
       }>
         <ProvidersPage {...common} timezone={configSignal().timezone} resetActions={resetActions()}
