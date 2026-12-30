@@ -915,14 +915,16 @@ impl Failover {
     }
 }
 
-/// Refine an OpenCode Go 429 verdict from the freshly refreshed exact status.
-/// A future exhausted-window reset is a trusted quota rest (Retry-After may
-/// extend it, the 32-day cap still applies); an exhausted window without a
-/// valid future reset, or an unavailable subscription (`NoWindows` or
-/// `active_until` already past), becomes a conservative 15-minute quota
-/// fallback. Only a meter status that shows no exhaustion and a live
-/// subscription downgrades a body quota word to the short rate/concurrency
-/// path. An unavailable status keeps the body classification.
+/// Refine an OpenCode Go 429 verdict from the freshly refreshed quota reading.
+/// An exhausted-window reset is a trusted quota rest for every status kind
+/// (including the usage fallback behind `NoWindows` or `Unavailable`);
+/// Retry-After may extend it, and the 32-day cap still applies. An exhausted
+/// window without a valid future reset, or an unavailable subscription
+/// (`NoWindows` or `active_until` already past), becomes a conservative
+/// 15-minute quota fallback. Only a meter status that shows no exhaustion and
+/// a live subscription downgrades a body quota word to the short
+/// rate/concurrency path. An unavailable status with no exhausted window keeps
+/// the body classification.
 #[must_use]
 pub fn refine_opencode_go_failure(
     failure: Failure,
@@ -933,6 +935,22 @@ pub fn refine_opencode_go_failure(
     short_failure: Failure,
     now: Timestamp,
 ) -> Failure {
+    let windows = quota.map_or(&[][..], |quota| quota.windows.as_slice());
+    if let Some(reset) = smart::exhausted_reset(windows, now) {
+        // A later valid Retry-After extends the status's reset time.
+        let retry_deadline = retry_after.and_then(|duration| retry_after_deadline(now, duration));
+        let until = retry_deadline.map_or(reset, |retry| reset.max(retry));
+        return Failure::Quota {
+            reset_until: Some(until),
+            source: QuotaResetSource::TrustedStatus,
+        };
+    }
+    if smart::has_exhausted_window(windows) {
+        return Failure::Quota {
+            reset_until: None,
+            source: QuotaResetSource::TrustedStatus,
+        };
+    }
     match status {
         OpencodeStatusKind::Unavailable => failure,
         OpencodeStatusKind::NoWindows => Failure::Quota {
@@ -940,20 +958,7 @@ pub fn refine_opencode_go_failure(
             source: QuotaResetSource::TrustedStatus,
         },
         OpencodeStatusKind::Meters => {
-            let windows = quota.map_or(&[][..], |quota| quota.windows.as_slice());
-            if let Some(reset) = smart::exhausted_reset(windows, now) {
-                // A later valid Retry-After extends the status's reset time.
-                let retry_deadline =
-                    retry_after.and_then(|duration| retry_after_deadline(now, duration));
-                let until = retry_deadline.map_or(reset, |retry| reset.max(retry));
-                return Failure::Quota {
-                    reset_until: Some(until),
-                    source: QuotaResetSource::TrustedStatus,
-                };
-            }
-            if smart::has_exhausted_window(windows)
-                || active_until.is_some_and(|until| until <= now)
-            {
+            if active_until.is_some_and(|until| until <= now) {
                 return Failure::Quota {
                     reset_until: None,
                     source: QuotaResetSource::TrustedStatus,
