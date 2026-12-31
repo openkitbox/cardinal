@@ -15,7 +15,7 @@ use crate::translation::ir::Effort;
 use serde_json::Value;
 use std::collections::HashSet;
 
-/// Tracing target for effort-clamp decisions (one info line per clamped attempt).
+/// Tracing target for effort-clamp decisions (one debug line per clamped attempt).
 pub(super) const EFFORT_TARGET: &str = "cardinal::relay::effort";
 
 /// Candidate-specific wire adjustments for the translation path.
@@ -188,7 +188,7 @@ pub(super) fn prepare_translated(
         };
         let resolved = translation::effort_clamp::resolve_level(effort, &effort_target);
         if resolved != effort {
-            tracing::info!(
+            tracing::debug!(
                 target: EFFORT_TARGET,
                 model = target.upstream_model,
                 from = ?effort,

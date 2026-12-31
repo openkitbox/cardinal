@@ -128,14 +128,16 @@ impl Core {
         if let Err(error) = price_cache.load(&pool).await {
             tracing::warn!(%error, "price cache seed failed; cost tracking disabled until the first price upsert");
         }
+        let principal_cache = store::PrincipalCache::new();
         // Batch ledger writer: the request path queues attempt rows; the flush
         // task batches them into PG (default cadence/trigger — the relay traffic
         // of a personal gateway never strains these). Spawns the flush task.
-        let (ledger, writer_handle) = crate::relay::LedgerWriter::new(
+        let (ledger, writer_handle) = crate::relay::LedgerWriter::new_with_principal_cache(
             pool.clone(),
             activity.clone(),
             crate::relay::ledger_writer::DEFAULT_FLUSH_INTERVAL,
             crate::relay::ledger_writer::DEFAULT_BATCH_SIZE,
+            principal_cache.clone(),
         );
         // One upstream transport for this Gateway: chat dispatch, OIDC
         // token refreshes and the vendor-quota probe share its destination
@@ -235,6 +237,7 @@ impl Core {
                 pool,
                 dispatch,
                 admin,
+                principal_cache,
                 payload_log: config.payloads,
             }),
             writer_handle,
@@ -401,6 +404,7 @@ impl Gateway {
         let admin_remote = Arc::new(admin::AdminRemote(config.admin_remote));
         let auth_state = crate::account_auth::AuthState::new(
             state.pool.clone(),
+            state.principal_cache.clone(),
             config.portal,
             &config.gateway_key,
             config.allow_insecure_upstream,

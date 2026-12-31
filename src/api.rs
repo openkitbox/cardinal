@@ -25,6 +25,7 @@ pub struct AppState {
     pub pool: sqlx::PgPool,
     pub dispatch: relay::DispatchDeps,
     pub admin: crate::admin_ops::Admin,
+    pub principal_cache: crate::store::PrincipalCache,
     pub payload_log: bool,
 }
 
@@ -104,6 +105,37 @@ async fn read_json_body(request: &mut Request, state: &AppState) -> BodyRead {
                 "request body read timed out; client never finished sending it"
             );
             BodyRead::Timeout
+        }
+    }
+}
+
+enum RawBodyRead {
+    Ok(bytes::Bytes),
+    TooLarge,
+    Invalid,
+    Timeout,
+}
+
+async fn read_raw_body(request: &mut Request, state: &AppState) -> RawBodyRead {
+    let limits = state.dispatch.transport.limits();
+    let start = Instant::now();
+    match tokio::time::timeout(
+        limits.body_read,
+        request.payload_with_max_size(limits.max_json_bytes),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => RawBodyRead::Ok(bytes.clone()),
+        Ok(Err(ParseError::PayloadTooLarge)) => RawBodyRead::TooLarge,
+        Ok(Err(_)) => RawBodyRead::Invalid,
+        Err(_elapsed) => {
+            tracing::warn!(
+                remote = %request.remote_addr(),
+                path = request.uri().path(),
+                waited_ms = start.elapsed().as_millis() as u64,
+                "request body read timed out; client never finished sending it"
+            );
+            RawBodyRead::Timeout
         }
     }
 }
@@ -203,8 +235,18 @@ async fn relay_dispatch(
         principal,
         agent,
         session: None,
+        raw_chat: None,
     };
 
+    dispatch_and_render(response, state.as_ref(), request, session).await;
+}
+
+async fn dispatch_and_render(
+    response: &mut Response,
+    state: &AppState,
+    request: RelayRequest,
+    session: Option<relay::ExplicitSession<'_>>,
+) {
     match relay::dispatch_http(&state.dispatch, request, session).await {
         relay::DispatchOutcome::Json { status, body } => {
             response.status_code(
@@ -264,7 +306,43 @@ async fn messages(request: &mut Request, response: &mut Response, depot: &mut De
 
 #[handler]
 async fn chat_completions(request: &mut Request, response: &mut Response, depot: &mut Depot) {
-    relay_endpoint(request, response, depot, ProtocolId::OpenAiChat).await;
+    let state = depot.get_typed::<Arc<AppState>>().expect("state").clone();
+    let raw = match read_raw_body(request, state.as_ref()).await {
+        RawBodyRead::Ok(bytes) => bytes,
+        RawBodyRead::TooLarge => {
+            response.status_code(StatusCode::PAYLOAD_TOO_LARGE);
+            let _ = response.body("request body too large");
+            return;
+        }
+        RawBodyRead::Invalid => {
+            response.status_code(StatusCode::BAD_REQUEST);
+            let _ = response.body("invalid JSON body");
+            return;
+        }
+        RawBodyRead::Timeout => {
+            response.status_code(StatusCode::REQUEST_TIMEOUT);
+            let _ = response.body("request body not received in time");
+            return;
+        }
+    };
+    let principal = depot.remove_typed::<Principal>().ok();
+    let relay_request =
+        match RelayRequest::from_raw_chat(raw, state.payload_log, principal, caller_agent(request))
+        {
+            Ok(req) => req,
+            Err(_) => {
+                response.status_code(StatusCode::BAD_REQUEST);
+                let _ = response.body("invalid JSON body");
+                return;
+            }
+        };
+    dispatch_and_render(
+        response,
+        state.as_ref(),
+        relay_request,
+        caller_session(request),
+    )
+    .await;
 }
 
 #[handler]
@@ -651,6 +729,7 @@ async fn gateway_auth(
 ) {
     let state = depot.get_typed::<Arc<AppState>>().expect("state");
     let pool = state.pool.clone();
+    let principal_cache = state.principal_cache.clone();
     let candidates = caller_keys(request);
     if candidates
         .iter()
@@ -664,9 +743,9 @@ async fn gateway_auth(
         );
         return;
     }
-    let mut principal: Option<Principal> = None;
+    let mut principal: Option<Arc<Principal>> = None;
     for candidate in &candidates {
-        match crate::store::authenticate_principal(&pool, candidate).await {
+        match principal_cache.authenticate(&pool, candidate).await {
             Ok(Some(found)) => {
                 principal = Some(found);
                 break;
@@ -690,7 +769,7 @@ async fn gateway_auth(
         refuse(request, response, ctrl, reason);
         return;
     }
-    depot.insert_typed(principal);
+    depot.insert_typed(Principal::clone(&principal));
 }
 
 pub(crate) fn router(

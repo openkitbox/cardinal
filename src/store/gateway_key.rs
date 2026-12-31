@@ -8,11 +8,9 @@ use sqlx::PgPool;
 macro_rules! key_row_columns {
     () => {
         "k.id, k.key_plaintext AS key, k.label, k.enabled, k.user_id, u.login,
-         k.created_at, k.created_by,
-         (SELECT max(r.ts) FROM gateway_requests r WHERE r.gateway_key_id = k.id)
-             AS last_used_at,
+         k.created_at, k.created_by, k.last_used_at,
          k.disabled_at, k.expires_at, k.quota_microus, k.spent_microus,
-          k.route_aliases"
+         k.route_aliases"
     };
 }
 

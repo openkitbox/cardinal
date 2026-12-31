@@ -74,11 +74,14 @@ pub async fn upsert_catalog_price(
 /// are excluded nowhere — the upsert itself refuses to touch them.
 pub async fn served_models_for_pricing(pool: &PgPool) -> anyhow::Result<Vec<String>> {
     let models = sqlx::query_scalar(
-        "SELECT model FROM gateway_model_prices WHERE source = 'catalog'
+        "SELECT model FROM public.gateway_model_prices WHERE source = 'catalog'
            UNION
-           SELECT DISTINCT served_model FROM gateway_requests
-           WHERE served_model IS NOT NULL AND served_model <> ''
-             AND ts > now() - interval '30 days'",
+           SELECT DISTINCT served_model FROM public.gateway_model_last_ok
+            WHERE last_ok > now() - interval '30 days'
+           UNION
+           SELECT DISTINCT served_model FROM public.gateway_usage_hourly
+            WHERE hour > now() - interval '30 days'
+              AND served_model IS NOT NULL AND served_model <> ''",
     )
     .fetch_all(pool)
     .await?;
@@ -89,13 +92,11 @@ pub async fn served_models_for_pricing(pool: &PgPool) -> anyhow::Result<Vec<Stri
 /// stage's "上次成功" marker on idle entries.
 pub async fn last_model_success(pool: &PgPool) -> anyhow::Result<Vec<ModelSuccessRow>> {
     let rows = sqlx::query_as::<_, ModelSuccessRow>(
-    "SELECT provider_key_id AS key_id, served_model, MAX(ts) AS last_ok
-         FROM gateway_requests
-         WHERE error IS NULL AND provider_key_id IS NOT NULL AND served_model IS NOT NULL AND served_model <> ''
-           AND ts > now() - interval '30 days'
-         GROUP BY provider_key_id, served_model",
-  )
-  .fetch_all(pool)
-  .await?;
+        "SELECT provider_key_id AS key_id, served_model, last_ok
+           FROM public.gateway_model_last_ok
+          WHERE last_ok > now() - interval '30 days'",
+    )
+    .fetch_all(pool)
+    .await?;
     Ok(rows)
 }

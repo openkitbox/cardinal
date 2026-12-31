@@ -924,6 +924,7 @@ async fn create_gateway_key(request: &mut Request, depot: &mut Depot, response: 
     };
     match store::create_gateway_key(pool, user_id, label, terms, created_by).await {
         Ok(key) => {
+            state(depot).principal_cache.invalidate_user(user_id);
             admin(depot).invalidate_snapshot();
             json_response(response, &json!({ "key": key }))
         }
@@ -981,6 +982,7 @@ async fn patch_gateway_key(request: &mut Request, depot: &mut Depot, response: &
     };
     match store::update_gateway_key(pool, id, None, patch).await {
         Ok(true) => {
+            state(depot).principal_cache.invalidate_key(id);
             admin(depot).invalidate_snapshot();
             json_response(response, &json!({ "ok": true }))
         }
@@ -1505,6 +1507,7 @@ async fn create_user(request: &mut Request, depot: &mut Depot, response: &mut Re
     };
     match store::create_user(pool, user).await {
         Ok(id) => {
+            state(depot).principal_cache.invalidate_user(id);
             admin(depot).invalidate_snapshot();
             respond_user(pool, id, response).await
         }
@@ -1559,6 +1562,7 @@ async fn patch_user(request: &mut Request, depot: &mut Depot, response: &mut Res
     };
     match store::patch_user(pool, id, patch).await {
         Ok(true) => {
+            state(depot).principal_cache.invalidate_user(id);
             admin(depot).invalidate_snapshot();
             respond_user(pool, id, response).await
         }
@@ -1600,6 +1604,7 @@ async fn create_user_group(request: &mut Request, depot: &mut Depot, response: &
     }
     match store::create_group(pool, name, rate_bp, body.route_aliases.as_deref()).await {
         Ok(id) => {
+            state(depot).principal_cache.invalidate_all();
             admin(depot).invalidate_snapshot();
             respond_group(pool, id, response).await
         }
@@ -1638,6 +1643,7 @@ async fn patch_user_group(request: &mut Request, depot: &mut Depot, response: &m
     };
     match store::patch_group(pool, id, patch).await {
         Ok(true) => {
+            state(depot).principal_cache.invalidate_all();
             admin(depot).invalidate_snapshot();
             respond_group(pool, id, response).await
         }
@@ -1682,6 +1688,7 @@ async fn credit_user(
         .unwrap_or("admin");
     match store::credit(pool, id, kind, amount, note, operator).await {
         Ok(Some(entry)) => {
+            state(depot).principal_cache.invalidate_user(id);
             admin(depot).invalidate_snapshot();
             let balance = entry.balance_after_microus;
             json_response(
@@ -2322,7 +2329,15 @@ async fn payment_refund(request: &mut Request, depot: &mut Depot, response: &mut
         .and_then(|value| value.to_str().ok())
         .unwrap_or("admin")
         .to_owned();
-    match crate::payments::refund_order(&state(depot).pool, id, &actor).await {
+    let app_state = state(depot);
+    match crate::payments::refund_order_with_cache(
+        &app_state.pool,
+        id,
+        &actor,
+        &app_state.principal_cache,
+    )
+    .await
+    {
         Ok(view) => {
             response.status_code(StatusCode::CREATED);
             json_response(response, &view);
@@ -2346,7 +2361,15 @@ async fn payment_reconciliation(request: &mut Request, depot: &mut Depot, respon
         let _ = response.body("from/to must be RFC3339 timestamps");
         return;
     };
-    match crate::payments::reconcile(&state(depot).pool, from, to).await {
+    let app_state = state(depot);
+    match crate::payments::reconcile_with_cache(
+        &app_state.pool,
+        from,
+        to,
+        &app_state.principal_cache,
+    )
+    .await
+    {
         Ok(report) => json_response(response, &report),
         Err(error) => payment_error(response, error),
     }

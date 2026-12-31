@@ -73,6 +73,7 @@ struct CachedJwks {
 
 struct State {
     pool: PgPool,
+    principal_cache: store::PrincipalCache,
     admin_digest: String,
     customer_group: Option<String>,
     bff_digest: Option<String>,
@@ -93,6 +94,7 @@ impl AuthState {
     /// startup: there is no older snapshot to fall back to.
     pub(crate) async fn new(
         pool: PgPool,
+        principal_cache: store::PrincipalCache,
         config: PortalConfig,
         admin_key: &str,
         allow_insecure_upstream: bool,
@@ -106,6 +108,7 @@ impl AuthState {
             .context("build OAuth HTTP client")?;
         Ok(Self(Arc::new(State {
             pool,
+            principal_cache,
             admin_digest: crate::db::sha256_hex(admin_key),
             customer_group: config
                 .default_customer_group
@@ -1165,7 +1168,9 @@ async fn ordinary_key_login(request: &mut Request, depot: &Depot) -> AuthResult<
     if crate::admin::constant_time_eq(&crate::db::sha256_hex(key), &state.admin_digest) {
         return Err(AuthError::Unauthorized);
     }
-    let principal = store::authenticate_principal(&state.pool, key)
+    let principal = state
+        .principal_cache
+        .authenticate(&state.pool, key)
         .await
         .map_err(|_| {
             tracing::warn!("portal key lookup failed");

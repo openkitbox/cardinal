@@ -90,10 +90,11 @@ pub async fn list_quota_snapshots_by_keys(
     Ok(snapshots)
 }
 
-/// Append one history row per plan window after a successful probe, as a single
-/// statement. Retention is NOT enforced here: a per-key DELETE on every probe
-/// was write amplification, so pruning moved to [`quota_history_prune`], which
-/// the probe fan-out runs at a low frequency.
+/// Append one history row per plan window after a successful probe and upsert
+/// its UTC hourly bucket into `gateway_key_quota_hourly` in a single atomic
+/// CTE statement. Retention is NOT enforced here: a per-key DELETE on every
+/// probe was write amplification, so pruning moved to [`quota_history_prune`],
+/// which the probe fan-out runs at a low frequency.
 ///
 /// History exists only because the snapshot table keeps the latest reading
 /// alone — the card's cumulative trend needs the samples behind it. Callers
@@ -107,7 +108,8 @@ pub async fn quota_history_insert(
         return Ok(()); // nothing to append, and no statement to send
     }
     let mut query = sqlx::QueryBuilder::new(
-        "INSERT INTO gateway_key_quota_history (key_id, window_name, used_pct, resets_at) ",
+        "WITH inserted AS (
+             INSERT INTO public.gateway_key_quota_history (key_id, window_name, used_pct, resets_at) ",
     );
     query.push_values(quota.windows.iter(), |mut row, window| {
         let resets_at = window.resets_at;
@@ -117,35 +119,67 @@ pub async fn quota_history_insert(
             .push_bind(resets_at.map(ToSqlx::to_sqlx));
     });
     // `probed_at` keeps its column default (`now()`): one statement stamps
-    // every window of a probe with the same instant.
+    // every window of a probe with the same instant and feeds the exact same
+    // timestamp into the hourly rollup table. `DISTINCT ON ... ORDER BY id DESC`
+    // prevents duplicate `window_name` entries in one probe from tripping
+    // PostgreSQL's single-statement `ON CONFLICT DO UPDATE` guard.
+    query.push(
+        " RETURNING id, key_id, window_name, used_pct, probed_at
+         )
+         INSERT INTO public.gateway_key_quota_hourly
+             (key_id, window_name, bucket_hour, used_pct, probed_at)
+         SELECT DISTINCT ON (
+                    key_id,
+                    window_name,
+                    date_trunc('hour', probed_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+                )
+                key_id,
+                window_name,
+                date_trunc('hour', probed_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS bucket_hour,
+                used_pct,
+                probed_at
+           FROM inserted
+          ORDER BY key_id,
+                   window_name,
+                   date_trunc('hour', probed_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC',
+                   id DESC
+         ON CONFLICT (key_id, window_name, bucket_hour) DO UPDATE
+           SET used_pct = EXCLUDED.used_pct,
+               probed_at = EXCLUDED.probed_at
+         WHERE public.gateway_key_quota_hourly.probed_at <= EXCLUDED.probed_at",
+    );
     query.build().execute(pool).await?;
     Ok(())
 }
 
-/// Drop every history row no chart can show — older than 45 days, which is a
-/// monthly window (~31 days) plus a fortnight of slack for a probe gap —
-/// returning how many were deleted. One statement for all keys: the per-key
-/// delete that used to ride along with every probe is gone, so running this is
-/// the caller's decision, not the insert's. The cutoff stays the one
-/// authoritative rule and the table stays the one place the rows live.
+/// Drop every history and hourly-rollup row no chart can show — older than 45
+/// days, which is a monthly window (~31 days) plus a fortnight of slack for a
+/// probe gap — returning how many rows were deleted across both tables.
 ///
-/// Index-backed by `idx_gateway_key_quota_history_probed_at`
-/// (migrations/0023_pg_load_indexes.sql), so a prune that finds nothing is an
-/// index scan rather than a walk over the append-only table.
+/// Index-backed by `idx_gateway_key_quota_history_probed_at` and
+/// `idx_gateway_key_quota_hourly_probed_at`, so a prune that finds nothing is
+/// an index scan rather than a walk over either table.
 ///
 /// Callers log a failure and carry on: quota is decorative.
 pub async fn quota_history_prune(pool: &PgPool) -> anyhow::Result<u64> {
-    let deleted = sqlx::query(
-        "DELETE FROM gateway_key_quota_history WHERE probed_at < now() - interval '45 days'",
+    let deleted_history = sqlx::query(
+        "DELETE FROM public.gateway_key_quota_history WHERE probed_at < now() - interval '45 days'",
     )
     .execute(pool)
     .await?
     .rows_affected();
-    Ok(deleted)
+    let deleted_hourly = sqlx::query(
+        "DELETE FROM public.gateway_key_quota_hourly WHERE probed_at < now() - interval '45 days'",
+    )
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(deleted_history + deleted_hourly)
 }
 
 /// The chart series for every key/window: the LAST probe of each hour over
-/// the last 48 hours, and of each day before that (out to 35 days). Window
+/// the last 48 hours, and of each UTC day before that (out to 35 days), read
+/// from the pre-aggregated `gateway_key_quota_hourly` rollup table. Window
 /// usage is cumulative, so a bucket's last sample carries its end value and
 /// downsampling loses no shape — hourly keeps a freshly deployed gateway's
 /// curve visible within hours, daily keeps the month-scale shape cheap. The
@@ -157,25 +191,30 @@ pub async fn quota_history_prune(pool: &PgPool) -> anyhow::Result<u64> {
 pub async fn list_quota_history(pool: &PgPool) -> anyhow::Result<Vec<QuotaHistoryPoint>> {
     let rows = sqlx::query_as::<_, (i64, String, f64, jiff_sqlx::Timestamp)>(
         "WITH recent AS (
-             SELECT DISTINCT ON (key_id, window_name, date_trunc('hour', probed_at))
-                    key_id, window_name, used_pct, probed_at
-             FROM gateway_key_quota_history
-             WHERE probed_at >= now() - interval '48 hours'
-             ORDER BY key_id, window_name, date_trunc('hour', probed_at), probed_at DESC
+             SELECT key_id, window_name, used_pct, probed_at
+               FROM public.gateway_key_quota_hourly
+              WHERE probed_at >= now() - interval '48 hours'
          ), older AS (
-             SELECT DISTINCT ON (key_id, window_name, date_trunc('day', probed_at))
+             SELECT DISTINCT ON (
+                        key_id,
+                        window_name,
+                        date_trunc('day', probed_at AT TIME ZONE 'UTC')
+                    )
                     key_id, window_name, used_pct, probed_at
-             FROM gateway_key_quota_history
-             WHERE probed_at >= now() - interval '35 days'
-               AND probed_at <  now() - interval '48 hours'
-             ORDER BY key_id, window_name, date_trunc('day', probed_at), probed_at DESC
+               FROM public.gateway_key_quota_hourly
+              WHERE probed_at >= now() - interval '35 days'
+                AND probed_at <  now() - interval '48 hours'
+              ORDER BY key_id,
+                       window_name,
+                       date_trunc('day', probed_at AT TIME ZONE 'UTC'),
+                       probed_at DESC
          )
          SELECT key_id, window_name, used_pct, probed_at
-         FROM recent
+           FROM recent
          UNION ALL
          SELECT key_id, window_name, used_pct, probed_at
-         FROM older
-         ORDER BY key_id, window_name, probed_at",
+           FROM older
+          ORDER BY key_id, window_name, probed_at",
     )
     .fetch_all(pool)
     .await?;

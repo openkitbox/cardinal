@@ -201,17 +201,54 @@ enum Http {
     H2,
 }
 
+const MAX_POOLED_CLIENTS: usize = 64;
+const VERIFIED_DESTINATION_TTL: Duration = Duration::from_secs(30);
+const MAX_VERIFIED_DESTINATIONS: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Scheme {
+    Http,
+    Https,
+}
+
 /// Per-destination clients keyed by validated address and HTTP version. The
 /// address is part of the pool identity so connections are never reused across
 /// a re-resolved host; the version, so a bidi stream never lands on an HTTP/1.1
 /// connection. The final component is the proxy identity (`None` for the
 /// no-proxy path), so proxied clients are isolated from each other and from the
 /// direct path without ever putting the proxy URL in a cache key.
-type ClientKey = (String, String, u16, Vec<IpAddr>, Http, Dns, Option<String>);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ClientKey {
+    scheme: String,
+    host: String,
+    port: u16,
+    pinned: Vec<IpAddr>,
+    http: Http,
+    dns: Dns,
+    proxy_identity: Option<String>,
+}
+
+/// Cache key for short-TTL verified DNS destinations. Includes the scheme and
+/// policy flags so entries validated under one policy (e.g. loopback HTTP) can
+/// never satisfy a stricter check (e.g. HTTPS without private destinations).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct VerifiedDestKey {
+    scheme: Scheme,
+    host: String,
+    port: u16,
+    dns: Dns,
+    allow_plaintext_loopback: bool,
+    allow_private_destinations: bool,
+}
+
+type ClientPool = HashMap<ClientKey, (reqwest::Client, Instant)>;
+type VerifiedDestCache = HashMap<VerifiedDestKey, (Destination, Instant)>;
+
 /// Process-wide outbound transport.
 #[derive(Clone)]
 pub struct Transport {
-    clients: Arc<Mutex<HashMap<ClientKey, reqwest::Client>>>,
+    clients: Arc<Mutex<ClientPool>>,
+    verified_destinations: Arc<Mutex<VerifiedDestCache>>,
     resolvers: Resolvers,
     limits: Limits,
 }
@@ -291,29 +328,41 @@ pub fn validate_saved_endpoint(url: &str, allow_private: bool) -> anyhow::Result
     }
     Ok(())
 }
-/// Reject anything that is not a global-unicast address, and any port other
-/// than 443. This is an allowlist: unknown or unusual ranges are refused.
-pub(crate) async fn validate_destination(
+struct CheckedUrl {
+    scheme: Scheme,
+    host: String,
+    port: u16,
+}
+
+fn normalize_addresses(mut addresses: Vec<IpAddr>) -> Vec<IpAddr> {
+    addresses.sort_unstable();
+    addresses.dedup();
+    addresses
+}
+
+fn parse_and_check_url(
     url: &str,
-    resolver: &HickoryResolver,
     allow_plaintext_loopback: bool,
     allow_ports: &[u16],
-    allow_private_destinations: bool,
-) -> Result<Destination, TransportError> {
-    let parsed = reqwest::Url::parse(url).map_err(|_| TransportError::Connect)?;
-    if parsed.username() != "" || parsed.password().is_some() {
+) -> Result<CheckedUrl, TransportError> {
+    if url.chars().any(char::is_control) {
         return Err(TransportError::Connect);
     }
-    let scheme = parsed.scheme();
+    let parsed = reqwest::Url::parse(url).map_err(|_| TransportError::Connect)?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(TransportError::Connect);
+    }
     let host = parsed.host_str().ok_or(TransportError::Connect)?.to_owned();
     let loopback_host = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
-    if scheme != "https" && !(allow_plaintext_loopback && scheme == "http" && loopback_host) {
-        return Err(TransportError::Connect);
-    }
+    let scheme = match parsed.scheme() {
+        "https" => Scheme::Https,
+        "http" if allow_plaintext_loopback && loopback_host => Scheme::Http,
+        _ => return Err(TransportError::Connect),
+    };
     let port = parsed
         .port_or_known_default()
         .ok_or(TransportError::Connect)?;
-    let loopback_plaintext = allow_plaintext_loopback && scheme == "http" && loopback_host;
+    let loopback_plaintext = allow_plaintext_loopback && scheme == Scheme::Http && loopback_host;
     if !loopback_plaintext && port != 443 && !allow_ports.contains(&port) {
         return Err(TransportError::Connect);
     }
@@ -323,11 +372,17 @@ pub(crate) async fn validate_destination(
     {
         return Err(TransportError::Connect);
     }
-    // The caller selects the provider's DNS region; SSRF checks are identical for every resolver.
-    let resolved = resolver
-        .resolve_all(&host)
-        .await
-        .map_err(|_| TransportError::Connect)?;
+    Ok(CheckedUrl { scheme, host, port })
+}
+
+fn verify_resolved_addresses(
+    scheme: Scheme,
+    host: String,
+    port: u16,
+    resolved: Vec<IpAddr>,
+    allow_plaintext_loopback: bool,
+    allow_private_destinations: bool,
+) -> Result<Destination, TransportError> {
     if resolved.is_empty() {
         return Err(TransportError::Connect);
     }
@@ -336,20 +391,119 @@ pub(crate) async fn validate_destination(
     // target past the check.
     for ip in &resolved {
         let loopback = ip.is_loopback();
-        if allow_plaintext_loopback && loopback && scheme == "http" {
+        if allow_plaintext_loopback && loopback && scheme == Scheme::Http {
             continue;
         }
         if !allow_private_destinations && !is_global_unicast(*ip) {
             return Err(TransportError::Connect);
         }
     }
-    let address = resolved.first().copied().ok_or(TransportError::Connect)?;
+    let addresses = normalize_addresses(resolved);
+    let address = addresses.first().copied().ok_or(TransportError::Connect)?;
     Ok(Destination {
         host,
         port,
         address,
-        addresses: resolved,
+        addresses,
     })
+}
+
+fn build_client_key(
+    scheme: &str,
+    destination: &Destination,
+    http: Http,
+    dns: Dns,
+    proxy: Option<&ProxySpec>,
+) -> ClientKey {
+    // A proxied socket reaches the proxy, not the upstream address, so the
+    // upstream DNS answer is irrelevant to that client's pool identity.
+    let pinned = if proxy.is_some() {
+        Vec::new()
+    } else {
+        normalize_addresses(destination.addresses.clone())
+    };
+    ClientKey {
+        scheme: scheme.to_owned(),
+        host: destination.host.clone(),
+        port: destination.port,
+        pinned,
+        http,
+        dns,
+        proxy_identity: proxy.map(|spec| spec.identity().to_owned()),
+    }
+}
+
+fn get_pooled_client(
+    clients: &mut ClientPool,
+    key: &ClientKey,
+    now: Instant,
+) -> Option<reqwest::Client> {
+    let (client, last_used) = clients.get_mut(key)?;
+    *last_used = now;
+    Some(client.clone())
+}
+
+fn insert_pooled_client(
+    clients: &mut ClientPool,
+    key: ClientKey,
+    client: reqwest::Client,
+    now: Instant,
+) -> reqwest::Client {
+    if let Some((existing, last_used)) = clients.get_mut(&key) {
+        *last_used = now;
+        return existing.clone();
+    }
+    while clients.len() >= MAX_POOLED_CLIENTS {
+        let Some(oldest_key) = clients
+            .iter()
+            .min_by_key(|(_, (_, last_used))| *last_used)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        clients.remove(&oldest_key);
+    }
+    clients.insert(key, (client.clone(), now));
+    client
+}
+
+fn get_verified_destination(
+    cache: &mut VerifiedDestCache,
+    key: &VerifiedDestKey,
+    now: Instant,
+) -> Option<Destination> {
+    if let Some((destination, expires_at)) = cache.get(key) {
+        if *expires_at > now {
+            return Some(destination.clone());
+        }
+        cache.remove(key);
+    }
+    None
+}
+
+fn insert_verified_destination(
+    cache: &mut VerifiedDestCache,
+    key: VerifiedDestKey,
+    destination: Destination,
+    now: Instant,
+) {
+    let Some(expires_at) = now.checked_add(VERIFIED_DESTINATION_TTL) else {
+        return;
+    };
+    if !cache.contains_key(&key) && cache.len() >= MAX_VERIFIED_DESTINATIONS {
+        cache.retain(|_, (_, entry_expires_at)| *entry_expires_at > now);
+        while cache.len() >= MAX_VERIFIED_DESTINATIONS {
+            let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, (_, entry_expires_at))| *entry_expires_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            cache.remove(&oldest_key);
+        }
+    }
+    cache.insert(key, (destination, expires_at));
 }
 
 pub(crate) use crate::network::is_global_unicast;
@@ -397,12 +551,26 @@ struct SendOptions<'a> {
 }
 
 impl Transport {
-    fn clients_lock(&self) -> std::sync::MutexGuard<'_, HashMap<ClientKey, reqwest::Client>> {
+    fn clients_lock(&self) -> std::sync::MutexGuard<'_, ClientPool> {
         match self.clients.lock() {
             Ok(guard) => guard,
             Err(error) => {
                 tracing::warn!("upstream client pool mutex was poisoned; recovering its state");
                 error.into_inner()
+            }
+        }
+    }
+
+    fn verified_destinations_lock(&self) -> std::sync::MutexGuard<'_, VerifiedDestCache> {
+        match self.verified_destinations.lock() {
+            Ok(guard) => guard,
+            Err(error) => {
+                tracing::warn!(
+                    "verified destination cache mutex was poisoned; clearing cached entries"
+                );
+                let mut guard = error.into_inner();
+                guard.clear();
+                guard
             }
         }
     }
@@ -429,12 +597,74 @@ impl Transport {
         .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(64)
         .tcp_keepalive(Duration::from_secs(60))
+        .tcp_nodelay(true)
         .build()?;
         Ok(Self {
             clients: Arc::new(Mutex::new(HashMap::new())),
+            verified_destinations: Arc::new(Mutex::new(HashMap::new())),
             resolvers,
             limits,
         })
+    }
+
+    /// Validate a destination URL with a short-TTL (30s) cache of previously
+    /// verified DNS answers. All synchronous URL, scheme, port, credential, and
+    /// path checks execute unconditionally on every call; only verified
+    /// global-unicast (or explicitly allowed) DNS resolutions are cached.
+    pub(crate) async fn validate_destination_cached(
+        &self,
+        url: &str,
+        dns: Dns,
+    ) -> Result<Destination, TransportError> {
+        self.validate_destination_cached_at(url, dns, Instant::now())
+            .await
+    }
+
+    async fn validate_destination_cached_at(
+        &self,
+        url: &str,
+        dns: Dns,
+        now: Instant,
+    ) -> Result<Destination, TransportError> {
+        let checked = parse_and_check_url(
+            url,
+            self.limits.allow_plaintext_loopback,
+            &self.limits.allowed_ports,
+        )?;
+        let key = VerifiedDestKey {
+            scheme: checked.scheme,
+            host: checked.host.clone(),
+            port: checked.port,
+            dns,
+            allow_plaintext_loopback: self.limits.allow_plaintext_loopback,
+            allow_private_destinations: self.limits.allow_private_destinations,
+        };
+        let cached = {
+            let mut cache = self.verified_destinations_lock();
+            get_verified_destination(&mut cache, &key, now)
+        };
+        if let Some(destination) = cached {
+            return Ok(destination);
+        }
+        let resolved = self
+            .resolvers
+            .resolver(dns)
+            .resolve_all(&checked.host)
+            .await
+            .map_err(|_| TransportError::Connect)?;
+        let destination = verify_resolved_addresses(
+            checked.scheme,
+            checked.host,
+            checked.port,
+            resolved,
+            self.limits.allow_plaintext_loopback,
+            self.limits.allow_private_destinations,
+        )?;
+        {
+            let mut cache = self.verified_destinations_lock();
+            insert_verified_destination(&mut cache, key, destination.clone(), now);
+        }
+        Ok(destination)
     }
 
     pub fn limits(&self) -> Limits {
@@ -552,16 +782,10 @@ impl Transport {
         if remaining.is_zero() {
             return Err(TransportError::Timeout);
         }
-        // Re-resolve on every send: a host whose DNS answer changed (B §3.3 item 5)
-        // gets a fresh destination validation instead of reusing a stale pin.
-        let destination = validate_destination(
-            &prepared.url,
-            self.resolvers.resolver(dns),
-            self.limits.allow_plaintext_loopback,
-            &self.limits.allowed_ports,
-            self.limits.allow_private_destinations,
-        )
-        .await?;
+        // Re-run synchronous URL/policy checks on every send and re-verify DNS
+        // at most once per VERIFIED_DESTINATION_TTL (30s), failing closed on
+        // any disallowed address (B §3.3 item 5).
+        let destination = self.validate_destination_cached(&prepared.url, dns).await?;
         let client = match mode {
             ClientMode::Pooled => {
                 self.client_for(&prepared.url, &destination, Http::H1, dns, proxy)
@@ -624,14 +848,7 @@ impl Transport {
         if remaining.is_zero() {
             return Err(TransportError::Timeout);
         }
-        let destination = validate_destination(
-            url,
-            self.resolvers.resolver(dns),
-            self.limits.allow_plaintext_loopback,
-            &self.limits.allowed_ports,
-            self.limits.allow_private_destinations,
-        )
-        .await?;
+        let destination = self.validate_destination_cached(url, dns).await?;
         let client = self
             .client_for(url, &destination, Http::H1, dns, proxy)
             .await?;
@@ -679,14 +896,7 @@ impl Transport {
         if remaining.is_zero() {
             return Err(TransportError::Timeout);
         }
-        let destination = validate_destination(
-            &prepared.url,
-            self.resolvers.resolver(dns),
-            self.limits.allow_plaintext_loopback,
-            &self.limits.allowed_ports,
-            self.limits.allow_private_destinations,
-        )
-        .await?;
+        let destination = self.validate_destination_cached(&prepared.url, dns).await?;
         let client = self
             .client_for(&prepared.url, &destination, Http::H2, dns, proxy)
             .await?;
@@ -802,26 +1012,12 @@ impl Transport {
         proxy: Option<&ProxySpec>,
     ) -> Result<reqwest::Client, TransportError> {
         let parsed = reqwest::Url::parse(url).map_err(|_| TransportError::Connect)?;
-        // A proxied socket reaches the proxy, not the upstream address, so the
-        // upstream DNS answer is irrelevant to that client's pool identity.
-        let pinned = if proxy.is_some() {
-            Vec::new()
-        } else {
-            destination.addresses.clone()
-        };
-        let key: ClientKey = (
-            parsed.scheme().to_owned(),
-            destination.host.clone(),
-            destination.port,
-            pinned,
-            http,
-            dns,
-            proxy.map(|spec| spec.identity().to_owned()),
-        );
-        if matches!(mode, ClientMode::Pooled)
-            && let Some(client) = self.clients_lock().get(&key)
-        {
-            return Ok(client.clone());
+        let key = build_client_key(parsed.scheme(), destination, http, dns, proxy);
+        if matches!(mode, ClientMode::Pooled) {
+            let mut clients = self.clients_lock();
+            if let Some(client) = get_pooled_client(&mut clients, &key, Instant::now()) {
+                return Ok(client);
+            }
         }
         // A configured proxy is an independent second authority. Its hostname
         // must resolve to global-unicast addresses under the same allowlist as
@@ -839,19 +1035,20 @@ impl Transport {
                 64
             })
             .tcp_keepalive(Duration::from_secs(60));
+        if matches!(mode, ClientMode::Pooled) {
+            builder = builder.tcp_nodelay(true);
+        }
         // Pin the validated upstream addresses to the socket only on the direct
         // path. With a proxy the CONNECT target is resolved proxy-side, so
         // `resolve_to_addrs` would neither be honoured nor desirable. The
         // destination itself was already validated by `validate_destination`.
         if proxy.is_none() {
-            builder = builder.resolve_to_addrs(
-                &destination.host,
-                &destination
-                    .addresses
-                    .iter()
-                    .map(|address| SocketAddr::new(*address, destination.port))
-                    .collect::<Vec<_>>(),
-            );
+            let addrs: Vec<SocketAddr> = key
+                .pinned
+                .iter()
+                .map(|address| SocketAddr::new(*address, destination.port))
+                .collect();
+            builder = builder.resolve_to_addrs(&destination.host, &addrs);
         }
         builder = match http {
             Http::H1 => builder.http1_only(),
@@ -876,10 +1073,12 @@ impl Transport {
         let client = builder.build().map_err(|_| TransportError::Connect)?;
         if matches!(mode, ClientMode::Pooled) {
             let mut clients = self.clients_lock();
-            if clients.len() >= 64 {
-                clients.clear();
-            }
-            clients.insert(key, client.clone());
+            return Ok(insert_pooled_client(
+                &mut clients,
+                key,
+                client,
+                Instant::now(),
+            ));
         }
         Ok(client)
     }
@@ -1129,3 +1328,6 @@ impl From<WireError> for TransportError {
         Self::InvalidBody
     }
 }
+
+#[cfg(test)]
+mod tests;

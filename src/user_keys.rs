@@ -116,7 +116,11 @@ async fn create_key(request: &mut Request, depot: &mut Depot, response: &mut Res
     )
     .await
     {
-        Ok(Some(row)) => user_usage::json_response(response, &row),
+        Ok(Some(row)) => {
+            state.principal_cache.invalidate_user(scope.user_id());
+            state.admin.invalidate_snapshot();
+            user_usage::json_response(response, &row);
+        }
         Ok(None) => json_error(
             response,
             StatusCode::CONFLICT,
@@ -156,7 +160,11 @@ async fn patch_key(request: &mut Request, depot: &mut Depot, response: &mut Resp
         return;
     }
     match store::update_gateway_key(&state.pool, id, Some(scope.user_id()), patch).await {
-        Ok(true) => user_usage::json_response(response, &json!({ "ok": true })),
+        Ok(true) => {
+            state.principal_cache.invalidate_key(id);
+            state.admin.invalidate_snapshot();
+            user_usage::json_response(response, &json!({ "ok": true }));
+        }
         Ok(false) => json_error(response, StatusCode::NOT_FOUND, "key not found"),
         Err(error) if store::is_label_taken(&error) => {
             json_error(response, StatusCode::CONFLICT, "label already in use");

@@ -12,10 +12,12 @@
 //! both prepare paths; the undesired-field list
 //! ([`vendor_thinking_off_fields`]) rides the prepare skip list instead.
 
-use crate::protocol::ProtocolId;
-use serde_json::Value;
-
+use super::dispatch::RawChatPayload;
 use crate::capabilities;
+use crate::protocol::ProtocolId;
+use serde::de;
+use serde_json::Value;
+use serde_json::value::RawValue;
 
 /// The upstream speaks GLM (Zhipu). The provider NAME is user-chosen (e.g.
 /// "智谱") so it cannot be relied on alone — the wire endpoint is the factual
@@ -127,6 +129,196 @@ pub(super) fn conversation_seed(body: &Value) -> String {
     first_user.unwrap_or(body).to_string()
 }
 
+/// Extract and parse ONLY the first `"role": "user"` item from a raw Chat
+/// payload's `messages` array, leaving every other message untouched.
+pub(super) fn first_user_message_from_raw(raw: &RawChatPayload) -> Option<Value> {
+    let messages_raw = raw.get("messages")?;
+    let items: Vec<&RawValue> = serde_json::from_str(messages_raw.get()).ok()?;
+    for item in items {
+        if raw_message_role_is_user(item) {
+            return serde_json::from_str::<Value>(item.get()).ok();
+        }
+    }
+    None
+}
+
+/// Byte-for-byte equivalent of [`conversation_seed`] for a [`RawChatPayload`]:
+/// parses only the first user message when present, falling back to lazy
+/// materialization only when `messages` carries no user turn.
+pub(super) fn conversation_seed_from_raw(raw: &RawChatPayload) -> String {
+    if let Some(first_user) = first_user_message_from_raw(raw) {
+        return first_user.to_string();
+    }
+    match raw.try_body_value() {
+        Ok(value) => conversation_seed(value),
+        Err(_) => String::from_utf8_lossy(raw.raw_bytes()).into_owned(),
+    }
+}
+
+fn raw_message_role_is_user(raw: &RawValue) -> bool {
+    struct RoleIsUser(bool);
+
+    enum RoleKey {
+        Role,
+        Other,
+    }
+
+    impl<'de> de::Deserialize<'de> for RoleKey {
+        fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct KeyVisitor;
+
+            impl de::Visitor<'_> for KeyVisitor {
+                type Value = RoleKey;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("message field name")
+                }
+
+                fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                    Ok(if value == "role" {
+                        RoleKey::Role
+                    } else {
+                        RoleKey::Other
+                    })
+                }
+            }
+
+            deserializer.deserialize_identifier(KeyVisitor)
+        }
+    }
+
+    struct IsUserStr(bool);
+
+    impl<'de> de::Deserialize<'de> for IsUserStr {
+        fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct StrVisitor;
+
+            impl<'de> de::Visitor<'de> for StrVisitor {
+                type Value = IsUserStr;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("any JSON value")
+                }
+
+                fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                    Ok(IsUserStr(value == "user"))
+                }
+
+                fn visit_bool<E: de::Error>(self, _value: bool) -> Result<Self::Value, E> {
+                    Ok(IsUserStr(false))
+                }
+
+                fn visit_i64<E: de::Error>(self, _value: i64) -> Result<Self::Value, E> {
+                    Ok(IsUserStr(false))
+                }
+
+                fn visit_u64<E: de::Error>(self, _value: u64) -> Result<Self::Value, E> {
+                    Ok(IsUserStr(false))
+                }
+
+                fn visit_f64<E: de::Error>(self, _value: f64) -> Result<Self::Value, E> {
+                    Ok(IsUserStr(false))
+                }
+
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(IsUserStr(false))
+                }
+
+                fn visit_seq<A: de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                    Ok(IsUserStr(false))
+                }
+
+                fn visit_map<A: de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while map
+                        .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
+                        .is_some()
+                    {}
+                    Ok(IsUserStr(false))
+                }
+            }
+
+            deserializer.deserialize_any(StrVisitor)
+        }
+    }
+
+    impl<'de> de::Deserialize<'de> for RoleIsUser {
+        fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct MsgVisitor;
+
+            impl<'de> de::Visitor<'de> for MsgVisitor {
+                type Value = RoleIsUser;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("any JSON value")
+                }
+
+                fn visit_map<A: de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut is_user = false;
+                    while let Some(key) = map.next_key::<RoleKey>()? {
+                        match key {
+                            RoleKey::Role => {
+                                is_user = map.next_value::<IsUserStr>()?.0;
+                            }
+                            RoleKey::Other => {
+                                let _ = map.next_value::<de::IgnoredAny>()?;
+                            }
+                        }
+                    }
+                    Ok(RoleIsUser(is_user))
+                }
+
+                fn visit_bool<E: de::Error>(self, _value: bool) -> Result<Self::Value, E> {
+                    Ok(RoleIsUser(false))
+                }
+
+                fn visit_i64<E: de::Error>(self, _value: i64) -> Result<Self::Value, E> {
+                    Ok(RoleIsUser(false))
+                }
+
+                fn visit_u64<E: de::Error>(self, _value: u64) -> Result<Self::Value, E> {
+                    Ok(RoleIsUser(false))
+                }
+
+                fn visit_f64<E: de::Error>(self, _value: f64) -> Result<Self::Value, E> {
+                    Ok(RoleIsUser(false))
+                }
+
+                fn visit_str<E: de::Error>(self, _value: &str) -> Result<Self::Value, E> {
+                    Ok(RoleIsUser(false))
+                }
+
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(RoleIsUser(false))
+                }
+
+                fn visit_seq<A: de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                    Ok(RoleIsUser(false))
+                }
+            }
+
+            deserializer.deserialize_any(MsgVisitor)
+        }
+    }
+
+    serde_json::from_str::<RoleIsUser>(raw.get())
+        .map(|parsed| parsed.0)
+        .unwrap_or(false)
+}
+
 /// Models that think unconditionally: any `thinking` field — including
 /// `{"type":"low"}` — is rejected (HTTP 400 code 1210 "该模型始终思考"). The
 /// fixup strips the whole field so the model just runs its default always-on
@@ -157,7 +349,7 @@ pub(super) fn vendor_thinking_off_fields(
     target_model: &str,
     client: ProtocolId,
     upstream: ProtocolId,
-    body: &Value,
+    has_thinking: bool,
 ) -> &'static [&'static str] {
     let glm = is_glm_upstream(name, base_url);
     if !glm
@@ -167,11 +359,7 @@ pub(super) fn vendor_thinking_off_fields(
     {
         return &[];
     }
-    if body.get("thinking").is_some() {
-        &["thinking"]
-    } else {
-        &[]
-    }
+    if has_thinking { &["thinking"] } else { &[] }
 }
 
 // GLM's data-URI strip moved to wire-render time: it is a pure string

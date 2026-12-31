@@ -2,9 +2,9 @@
 
 use super::candidates::Candidate;
 use super::dialects::{
-    ChatFixups, conversation_seed, fill_missing_reasoning, fill_missing_reasoning_pending,
-    is_deepseek_model, is_glm_upstream, is_opencode_upstream, join_split_tool_call_turns,
-    join_split_tool_call_turns_pending, vendor_thinking_off_fields,
+    ChatFixups, conversation_seed, conversation_seed_from_raw, fill_missing_reasoning,
+    fill_missing_reasoning_pending, is_deepseek_model, is_glm_upstream, is_opencode_upstream,
+    join_split_tool_call_turns, join_split_tool_call_turns_pending, vendor_thinking_off_fields,
 };
 use super::dispatch::{DispatchDeps, RelayRequest};
 use super::payload::{PAYLOAD_TARGET, truncate_payload};
@@ -219,7 +219,10 @@ impl<'a> AttemptContext<'a> {
                 || is_opencode_upstream(&capability.endpoint)
                 || workbuddy_build.is_some())
         {
-            *session_seed = Some(conversation_seed(&request.body));
+            *session_seed = Some(match request.raw_chat() {
+                Some(raw) => conversation_seed_from_raw(raw),
+                None => conversation_seed(&request.body),
+            });
         }
         let exchange = if candidate.key.auth_kind == "zcode_oauth" {
             let Some(bundle) = candidate.key.zcode_oauth() else {
@@ -254,7 +257,7 @@ impl<'a> AttemptContext<'a> {
                 target_model,
                 protocol,
                 capability.protocol,
-                &request.body,
+                request.has_top_level_field("thinking"),
             )
         };
         if !vendor_skip.is_empty() {
@@ -519,25 +522,6 @@ async fn send_attempt(
         // A forced field would override the skip, so there is none in this arm.
         skip.push("service_tier");
     }
-    // Per-candidate Chat-body adaptations:
-    //   GLM: the client's inline images (passthrough) or the ones the emitter
-    //   re-encodes (translated) arrive as data URIs, which GLM rejects. That
-    //   strip is a pure string rewrite, so it rides the wire render
-    //   (protocol::prepare's strip_images) and never copies the tree.
-    //   DeepSeek: a calling assistant turn must be followed by its tool
-    //   results, and a mixed reasoning history must be levelled. Both edits
-    //   are structural, so they are detected read-only first and materialized
-    //   as ONE owned copy only when either has real work; the edits then land
-    //   in place.
-    let mut passthrough_body = std::borrow::Cow::Borrowed(&request.body);
-    if fixups.deepseek_dialect
-        && (join_split_tool_call_turns_pending(&request.body)
-            || fill_missing_reasoning_pending(&request.body))
-    {
-        let body = passthrough_body.to_mut();
-        join_split_tool_call_turns(body);
-        fill_missing_reasoning(body);
-    }
     // Apply only the planned leaves to an empty value, never to the history.
     // Re-prepares reuse the same candidate-specific effort and diagnostic.
     let mut effort = Value::Null;
@@ -548,9 +532,15 @@ async fn send_attempt(
             default: default_effort.unwrap_or(Effort::Medium),
             dial,
         };
-        let rewrites = translation::effort_clamp::plan(protocol, &passthrough_body, &effort_target);
+        let rewrites = match request.raw_chat() {
+            Some(raw) => {
+                let view = raw.effort_view();
+                translation::effort_clamp::plan(protocol, &view, &effort_target)
+            }
+            None => translation::effort_clamp::plan(protocol, &request.body, &effort_target),
+        };
         if let Some((from, to)) = translation::effort_clamp::apply(&mut effort, &rewrites) {
-            tracing::info!(
+            tracing::debug!(
                 target: EFFORT_TARGET,
                 model = target_model,
                 provider_id,
@@ -560,6 +550,64 @@ async fn send_attempt(
             );
         }
     }
+    let resolved_chat_dialect = match request.raw_chat() {
+        Some(raw) if request.protocol == protocol => {
+            let view = raw.effort_view();
+            chat_dialect(
+                provider_name,
+                target_model,
+                &view,
+                workbuddy_build.is_some(),
+                protocol,
+                &effort,
+            )
+        }
+        _ => {
+            let body = request
+                .try_body_value()
+                .map_err(failover::AttemptError::Protocol)?;
+            chat_dialect(
+                provider_name,
+                target_model,
+                body,
+                workbuddy_build.is_some(),
+                protocol,
+                if request.protocol == protocol {
+                    &effort
+                } else {
+                    &Value::Null
+                },
+            )
+        }
+    };
+    let use_raw_chat = request.protocol == protocol
+        && protocol == ProtocolId::OpenAiChat
+        && !fixups.deepseek_dialect
+        && !fixups.strip_glm_images
+        && !resolved_chat_dialect.system_first
+        && !resolved_chat_dialect.developer_as_system
+        && request.raw_chat().is_some();
+    // Per-candidate Chat-body adaptations when Value materialization is needed:
+    //   GLM: inline images arrive as data URIs, stripped at wire-render time.
+    //   DeepSeek: split tool calls and missing reasoning are detected read-only
+    //   first and materialized as ONE owned copy only when work exists.
+    let passthrough_body = if request.protocol == protocol && !use_raw_chat {
+        let base_body = request
+            .try_body_value()
+            .map_err(failover::AttemptError::Protocol)?;
+        let mut body = std::borrow::Cow::Borrowed(base_body);
+        if fixups.deepseek_dialect
+            && (join_split_tool_call_turns_pending(base_body)
+                || fill_missing_reasoning_pending(base_body))
+        {
+            let owned = body.to_mut();
+            join_split_tool_call_turns(owned);
+            fill_missing_reasoning(owned);
+        }
+        Some(body)
+    } else {
+        None
+    };
     // Kiro: the scope a simulated cache read is confined to (account, caller,
     // upstream model); `None` keeps every other attempt out of the cache.
     let prompt_scope = cache_caller_key_id.map(|caller_key_id| prompt_cache::Scope {
@@ -574,21 +622,28 @@ async fn send_attempt(
                        profile_arn: Option<&str>,
                        prompt_scope: Option<prompt_cache::Scope<'_>>,
                        cursor_max_mode: bool| {
-        if request.protocol == protocol {
+        if use_raw_chat && let Some(raw) = request.raw_chat() {
+            protocol::openai_chat::prepare_raw_with_effort(
+                raw.fields(),
+                raw.raw_bytes().len(),
+                &target,
+                stream,
+                fields,
+                resolved_chat_dialect,
+                &effort,
+            )
+            .map(|prepared| PreparedBody {
+                prepared,
+                prompt_prefix: None,
+            })
+        } else if let Some(body) = passthrough_body.as_deref() {
             protocol::prepare_with_effort(
-                &passthrough_body,
+                body,
                 &target,
                 stream,
                 fields,
                 fixups.strip_glm_images,
-                chat_dialect(
-                    provider_name,
-                    target_model,
-                    &passthrough_body,
-                    workbuddy_build.is_some(),
-                    protocol,
-                    &effort,
-                ),
+                resolved_chat_dialect,
                 &effort,
             )
             .map(|prepared| PreparedBody {
@@ -596,8 +651,9 @@ async fn send_attempt(
                 prompt_prefix: None,
             })
         } else {
+            let source_body = request.try_body_value()?;
             prepare_translated(
-                &request.body,
+                source_body,
                 client_ir,
                 request.protocol,
                 protocol,
@@ -609,14 +665,7 @@ async fn send_attempt(
                     supported_efforts,
                     route_efforts,
                     dial,
-                    chat_dialect: chat_dialect(
-                        provider_name,
-                        target_model,
-                        &request.body,
-                        workbuddy_build.is_some(),
-                        protocol,
-                        &Value::Null,
-                    ),
+                    chat_dialect: resolved_chat_dialect,
                     kiro_profile_arn: profile_arn,
                     prompt_scope,
                     cursor_max_mode,

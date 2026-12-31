@@ -22,7 +22,7 @@ use sqlx::{PgConnection, PgPool};
 use crate::config::{Config, XiaodouConfig};
 use crate::store::{
     self, NewPaymentEvent, NewPaymentOrder, NewPaymentRefund, PaymentOrderRow, PaymentPlacement,
-    PaymentRefundRow, SettleOutcome, SettlePaymentInput,
+    PaymentRefundRow, PrincipalCache, SettleOutcome, SettlePaymentInput,
 };
 use crate::xiaodou_pay::{
     ApiEnvelope, PlatformKeys, ProtocolError, RequestFields, ResponseHeaders, ResponseVerification,
@@ -638,6 +638,26 @@ pub async fn place_order(
     amount_fen: i64,
     payer_ip: &std::net::IpAddr,
 ) -> Result<PlacementView, PaymentError> {
+    place_order_inner(pool, user_id, amount_fen, payer_ip, None).await
+}
+
+pub(crate) async fn place_order_with_cache(
+    pool: &PgPool,
+    user_id: i64,
+    amount_fen: i64,
+    payer_ip: &std::net::IpAddr,
+    principal_cache: &PrincipalCache,
+) -> Result<PlacementView, PaymentError> {
+    place_order_inner(pool, user_id, amount_fen, payer_ip, Some(principal_cache)).await
+}
+
+async fn place_order_inner(
+    pool: &PgPool,
+    user_id: i64,
+    amount_fen: i64,
+    payer_ip: &std::net::IpAddr,
+    principal_cache: Option<&PrincipalCache>,
+) -> Result<PlacementView, PaymentError> {
     let runtime = runtime().ok_or(PaymentError::Disabled)?;
     if !valid_amount(amount_fen) {
         return Err(PaymentError::InvalidAmount);
@@ -675,7 +695,7 @@ pub async fn place_order(
                 ?out_trade_no,
                 "xiaodou placement conflict; querying before replay"
             );
-            let _ = query_order(pool, &order).await?;
+            let _ = query_order(pool, &order, principal_cache).await?;
             runtime.call(Method::POST, path, &request_id, &body).await?
         }
         Err(error) => return Err(error),
@@ -754,6 +774,7 @@ pub async fn retry_attempt(
 pub(crate) async fn query_order(
     pool: &PgPool,
     order: &PaymentOrderRow,
+    principal_cache: Option<&PrincipalCache>,
 ) -> Result<QueryOutcome, PaymentError> {
     let runtime = runtime().ok_or(PaymentError::Disabled)?;
     let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
@@ -812,6 +833,11 @@ pub(crate) async fn query_order(
             _ => {}
         }
         tx.commit().await?;
+        if matches!(outcome, SettleOutcome::Credited { .. })
+            && let Some(cache) = principal_cache
+        {
+            cache.invalidate_user(order.user_id);
+        }
         return Ok(QueryOutcome {
             status,
             amount_fen: remote_amount,
@@ -847,6 +873,36 @@ fn valid_out_trade_no(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
+async fn invalidate_order_owner(
+    pool: &PgPool,
+    out_trade_no: &str,
+    principal_cache: &PrincipalCache,
+) {
+    match store::get_order_by_out_trade_no(pool, out_trade_no).await {
+        Ok(Some(order)) => principal_cache.invalidate_user(order.user_id),
+        _ => principal_cache.invalidate_all(),
+    }
+}
+
+async fn invalidate_refund_owner(
+    pool: &PgPool,
+    out_refund_no: &str,
+    principal_cache: &PrincipalCache,
+) {
+    let user_id = match store::get_refund(pool, out_refund_no).await {
+        Ok(Some(refund)) => store::get_order(pool, refund.order_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|order| order.user_id),
+        _ => None,
+    };
+    match user_id {
+        Some(user_id) => principal_cache.invalidate_user(user_id),
+        None => principal_cache.invalidate_all(),
+    }
+}
+
 /// Verify and apply one webhook. Only a verified `PAYMENT_SUCCEEDED` event can
 /// credit; missing signature headers are an early rejection, not tampering,
 /// and every failure withholds the byte-exact `success` acknowledgement.
@@ -854,6 +910,24 @@ pub async fn handle_webhook(
     pool: &PgPool,
     raw: &[u8],
     headers: WebhookRequest<'_>,
+) -> WebhookVerdict {
+    handle_webhook_inner(pool, raw, headers, None).await
+}
+
+pub(crate) async fn handle_webhook_with_cache(
+    pool: &PgPool,
+    raw: &[u8],
+    headers: WebhookRequest<'_>,
+    principal_cache: &PrincipalCache,
+) -> WebhookVerdict {
+    handle_webhook_inner(pool, raw, headers, Some(principal_cache)).await
+}
+
+async fn handle_webhook_inner(
+    pool: &PgPool,
+    raw: &[u8],
+    headers: WebhookRequest<'_>,
+    principal_cache: Option<&PrincipalCache>,
 ) -> WebhookVerdict {
     let Some(runtime) = runtime() else {
         return WebhookVerdict {
@@ -932,13 +1006,14 @@ pub async fn handle_webhook(
                 body: b"inconsistent success event",
             };
         }
-        return settle_webhook(pool, &event, &payload, &headers_digest).await;
+        return settle_webhook(pool, &event, &payload, &headers_digest, principal_cache).await;
     }
     if matches!(
         event.event_type,
         WebhookEventType::RefundSucceeded | WebhookEventType::RefundFailed
     ) {
-        return settle_refund_webhook(pool, &event, &payload, &headers_digest).await;
+        return settle_refund_webhook(pool, &event, &payload, &headers_digest, principal_cache)
+            .await;
     }
     let new_event = NewPaymentEvent {
         event_id: &event.event_id,
@@ -975,6 +1050,7 @@ async fn settle_webhook(
     event: &WebhookEvent,
     payload: &Value,
     headers_digest: &str,
+    principal_cache: Option<&PrincipalCache>,
 ) -> WebhookVerdict {
     let mut tx = match pool.begin().await {
         Ok(tx) => tx,
@@ -1034,6 +1110,11 @@ async fn settle_webhook(
             body: b"settlement unavailable",
         };
     }
+    if matches!(settle, SettleOutcome::Credited { .. })
+        && let Some(cache) = principal_cache
+    {
+        invalidate_order_owner(pool, &event.out_trade_no, cache).await;
+    }
     accepted()
 }
 
@@ -1052,6 +1133,7 @@ async fn settle_refund_webhook(
     event: &WebhookEvent,
     payload: &Value,
     headers_digest: &str,
+    principal_cache: Option<&PrincipalCache>,
 ) -> WebhookVerdict {
     let Some(out_refund_no) = event
         .out_refund_no
@@ -1132,6 +1214,12 @@ async fn settle_refund_webhook(
             body: b"settlement unavailable",
         };
     }
+    if status == RefundStatus::Succeeded
+        && outcome == SettleOutcome::RefundSettled
+        && let Some(cache) = principal_cache
+    {
+        invalidate_refund_owner(pool, out_refund_no, cache).await;
+    }
     accepted()
 }
 
@@ -1146,6 +1234,24 @@ pub async fn refund_order(
     pool: &PgPool,
     order_id: i64,
     actor: &str,
+) -> Result<RefundView, PaymentError> {
+    refund_order_inner(pool, order_id, actor, None).await
+}
+
+pub(crate) async fn refund_order_with_cache(
+    pool: &PgPool,
+    order_id: i64,
+    actor: &str,
+    principal_cache: &PrincipalCache,
+) -> Result<RefundView, PaymentError> {
+    refund_order_inner(pool, order_id, actor, Some(principal_cache)).await
+}
+
+async fn refund_order_inner(
+    pool: &PgPool,
+    order_id: i64,
+    actor: &str,
+    principal_cache: Option<&PrincipalCache>,
 ) -> Result<RefundView, PaymentError> {
     let runtime = runtime().ok_or(PaymentError::Disabled)?;
     let order = store::get_order(pool, order_id)
@@ -1177,7 +1283,7 @@ pub async fn refund_order(
                 &refund.status,
             ));
         }
-        if let Err(error) = query_refund(pool, &out_refund_no).await {
+        if let Err(error) = query_refund(pool, &out_refund_no, principal_cache).await {
             tracing::warn!(
                 out_refund_no = %out_refund_no,
                 reason = %error,
@@ -1215,7 +1321,7 @@ pub async fn refund_order(
         Err(PaymentError::Upstream { status: 502, .. }) => {
             // Provider rejection of this attempt is not a terminal refund
             // verdict. Query the same number instead of losing the refund.
-            if let Err(error) = query_refund(pool, &out_refund_no).await {
+            if let Err(error) = query_refund(pool, &out_refund_no, principal_cache).await {
                 tracing::warn!(
                     out_refund_no = %out_refund_no,
                     reason = %error,
@@ -1245,9 +1351,10 @@ pub async fn refund_order(
             &state,
             order.amount_fen,
             actor,
+            principal_cache,
         )
         .await?;
-    } else if let Err(error) = query_refund(pool, &out_refund_no).await {
+    } else if let Err(error) = query_refund(pool, &out_refund_no, principal_cache).await {
         tracing::warn!(
             out_refund_no = %out_refund_no,
             reason = %error,
@@ -1310,7 +1417,11 @@ pub async fn settle_refund_in_tx(
 /// Authoritative read for one refund. A terminal answer uses the same atomic
 /// settlement as a signed webhook, under a query-scoped synthetic eventId; it
 /// never creates or changes `outRefundNo`.
-async fn query_refund(pool: &PgPool, out_refund_no: &str) -> Result<String, PaymentError> {
+async fn query_refund(
+    pool: &PgPool,
+    out_refund_no: &str,
+    principal_cache: Option<&PrincipalCache>,
+) -> Result<String, PaymentError> {
     let runtime = runtime().ok_or(PaymentError::Disabled)?;
     let refund = store::get_refund(pool, out_refund_no)
         .await?
@@ -1364,6 +1475,12 @@ async fn query_refund(pool: &PgPool, out_refund_no: &str) -> Result<String, Paym
         return Err(PaymentError::AmountMismatch);
     }
     tx.commit().await?;
+    if status == RefundStatus::Succeeded
+        && outcome == SettleOutcome::RefundSettled
+        && let Some(cache) = principal_cache
+    {
+        cache.invalidate_user(order.user_id);
+    }
     Ok(state)
 }
 
@@ -1376,6 +1493,7 @@ async fn settle_refund_response(
     state: &str,
     amount_fen: i64,
     actor: &str,
+    principal_cache: Option<&PrincipalCache>,
 ) -> Result<(), PaymentError> {
     let status = match state {
         "SUCCEEDED" => RefundStatus::Succeeded,
@@ -1407,6 +1525,12 @@ async fn settle_refund_response(
         return Err(PaymentError::AmountMismatch);
     }
     tx.commit().await?;
+    if status == RefundStatus::Succeeded
+        && outcome == SettleOutcome::RefundSettled
+        && let Some(cache) = principal_cache
+    {
+        cache.invalidate_user(order.user_id);
+    }
     Ok(())
 }
 
@@ -1441,6 +1565,24 @@ pub async fn reconcile(
     from: Timestamp,
     to: Timestamp,
 ) -> Result<ReconciliationView, PaymentError> {
+    reconcile_inner(pool, from, to, None).await
+}
+
+pub(crate) async fn reconcile_with_cache(
+    pool: &PgPool,
+    from: Timestamp,
+    to: Timestamp,
+    principal_cache: &PrincipalCache,
+) -> Result<ReconciliationView, PaymentError> {
+    reconcile_inner(pool, from, to, Some(principal_cache)).await
+}
+
+async fn reconcile_inner(
+    pool: &PgPool,
+    from: Timestamp,
+    to: Timestamp,
+    principal_cache: Option<&PrincipalCache>,
+) -> Result<ReconciliationView, PaymentError> {
     let rows = orders_in_window(pool, from, to).await?;
     let mut report = ReconciliationView {
         from: from.to_string(),
@@ -1454,7 +1596,7 @@ pub async fn reconcile(
     for order in rows {
         report.checked += 1;
         let log = log_safe(&order.out_trade_no, order.amount_fen);
-        let remote = match query_order(pool, &order).await {
+        let remote = match query_order(pool, &order, principal_cache).await {
             Ok(outcome) => outcome,
             Err(error) => {
                 tracing::warn!(?log, reason = %error, "xiaodou reconciliation query failed");
@@ -1502,7 +1644,7 @@ pub async fn reconcile(
         .into_iter()
         .filter(|refund| refund.status == "PENDING")
     {
-        if let Err(error) = query_refund(pool, &refund.out_refund_no).await {
+        if let Err(error) = query_refund(pool, &refund.out_refund_no, principal_cache).await {
             tracing::warn!(
                 out_refund_no = %refund.out_refund_no,
                 reason = %error,

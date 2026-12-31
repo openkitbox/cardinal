@@ -82,7 +82,15 @@ async fn create_order(request: &mut Request, depot: &mut Depot, response: &mut R
         let _ = response.body("invalid amount_fen");
         return;
     };
-    match payments::place_order(&state.pool, user_id, body.amount_fen, &payer_ip).await {
+    match payments::place_order_with_cache(
+        &state.pool,
+        user_id,
+        body.amount_fen,
+        &payer_ip,
+        &state.principal_cache,
+    )
+    .await
+    {
         Ok(view) => {
             response.status_code(StatusCode::CREATED);
             user_usage::json_response(response, &view);
@@ -176,7 +184,7 @@ pub async fn webhook(request: &mut Request, depot: &mut Depot, response: &mut Re
             .get(name)
             .and_then(|value| value.to_str().ok())
     };
-    let verdict = payments::handle_webhook(
+    let verdict = payments::handle_webhook_with_cache(
         &state.pool,
         &raw,
         WebhookRequest {
@@ -187,6 +195,7 @@ pub async fn webhook(request: &mut Request, depot: &mut Depot, response: &mut Re
             event_id: header_value("x-xd-webhook-event-id"),
             event_type: header_value("x-xd-webhook-event-type"),
         },
+        &state.principal_cache,
     )
     .await;
     response.status_code(StatusCode::from_u16(verdict.status).unwrap_or(StatusCode::BAD_REQUEST));

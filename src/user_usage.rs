@@ -160,8 +160,8 @@ async fn user_auth(
     depot: &mut Depot,
     ctrl: &mut FlowCtrl,
 ) {
-    let pool = match state(depot) {
-        Ok(state) => state.pool.clone(),
+    let (pool, principal_cache) = match state(depot) {
+        Ok(state) => (state.pool.clone(), state.principal_cache.clone()),
         Err(()) => {
             response.status_code(StatusCode::INTERNAL_SERVER_ERROR);
             let _ = response.body("user usage state unavailable");
@@ -214,7 +214,7 @@ async fn user_auth(
             None => UserScope::User(session.user_id),
         }
     } else {
-        let principal = match store::authenticate_principal(&pool, token).await {
+        let principal = match principal_cache.authenticate(&pool, token).await {
             Ok(Some(principal)) => principal,
             Ok(None) => {
                 response.status_code(StatusCode::UNAUTHORIZED);

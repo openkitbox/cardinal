@@ -9,6 +9,7 @@ use super::{
 use super::{dispatcher, price_cache, rest_cache, rotate, route_cache, trace};
 use crate::activity::ActivitySink;
 use crate::body_log::BodyLog;
+use crate::protocol::ProtocolError;
 use crate::store;
 use crate::upstream::cursor_tokens::CursorTokens;
 use crate::upstream::cursor_usage::CursorUsage;
@@ -16,8 +17,134 @@ use crate::upstream::kiro_tokens::KiroTokens;
 use crate::upstream::openai_tokens::OpenaiTokens;
 use crate::upstream::opencode_tokens::OpencodeTokens;
 use crate::upstream::transport::Transport;
+use serde::de;
 use serde_json::Value;
+use serde_json::value::RawValue;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::OnceLock;
+
+/// Top-level parsed view of an inbound `/v1/chat/completions` JSON object.
+///
+/// Retains the original wire bytes and top-level `RawValue` slices so native
+/// OpenAI Chat passthrough never builds a `serde_json::Value` tree for large
+/// `messages` or `tools` arrays. Paths that need the full tree (translation,
+/// DeepSeek/GLM/WorkBuddy fixups) materialize it at most once via `OnceLock`.
+pub(crate) struct RawChatPayload {
+    raw: bytes::Bytes,
+    fields: BTreeMap<String, Box<RawValue>>,
+    materialized: OnceLock<Option<Value>>,
+}
+
+impl RawChatPayload {
+    pub(crate) fn parse(raw: bytes::Bytes) -> Result<Self, serde_json::Error> {
+        let fields: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(&raw)?;
+        Ok(Self {
+            raw,
+            fields,
+            materialized: OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn raw_bytes(&self) -> &[u8] {
+        &self.raw
+    }
+
+    pub(crate) fn fields(&self) -> &BTreeMap<String, Box<RawValue>> {
+        &self.fields
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&RawValue> {
+        self.fields.get(key).map(Box::as_ref)
+    }
+
+    pub(crate) fn contains_key(&self, key: &str) -> bool {
+        self.fields.contains_key(key)
+    }
+
+    pub(crate) fn str_field(&self, key: &str) -> Option<Cow<'_, str>> {
+        parse_raw_str(self.get(key)?)
+    }
+
+    pub(crate) fn stream(&self) -> bool {
+        self.get("stream")
+            .and_then(|raw| serde_json::from_str::<bool>(raw.get()).ok())
+            .unwrap_or(false)
+    }
+
+    /// Tiny shallow `Value` holding only the effort-relevant top-level fields
+    /// (`reasoning_effort`, `thinking`) for single-producer effort extraction,
+    /// clamping, and OpenAI dialect selection without materializing `messages`.
+    pub(crate) fn effort_view(&self) -> Value {
+        let reasoning_effort = self.get("reasoning_effort");
+        let thinking = self.get("thinking");
+        if reasoning_effort.is_none() && thinking.is_none() {
+            return Value::Null;
+        }
+        let mut map = serde_json::Map::with_capacity(2);
+        if let Some(raw) = reasoning_effort
+            && let Ok(value) = serde_json::from_str::<Value>(raw.get())
+        {
+            map.insert("reasoning_effort".to_owned(), value);
+        }
+        if let Some(raw) = thinking
+            && let Ok(value) = serde_json::from_str::<Value>(raw.get())
+        {
+            map.insert("thinking".to_owned(), value);
+        }
+        Value::Object(map)
+    }
+
+    pub(crate) fn try_body_value(&self) -> Result<&Value, ProtocolError> {
+        self.materialized
+            .get_or_init(|| serde_json::from_slice::<Value>(&self.raw).ok())
+            .as_ref()
+            .ok_or(ProtocolError::InvalidRequest)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_materialized(&self) -> bool {
+        self.materialized.get().is_some()
+    }
+}
+
+struct BorrowedOrOwnedStr<'de>(Cow<'de, str>);
+
+impl<'de> de::Deserialize<'de> for BorrowedOrOwnedStr<'de> {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = BorrowedOrOwnedStr<'de>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON string")
+            }
+
+            fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
+                Ok(BorrowedOrOwnedStr(Cow::Borrowed(value)))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(BorrowedOrOwnedStr(Cow::Owned(value.to_owned())))
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(BorrowedOrOwnedStr(Cow::Owned(value)))
+            }
+        }
+
+        deserializer.deserialize_str(Visitor)
+    }
+}
+
+fn parse_raw_str(raw: &RawValue) -> Option<Cow<'_, str>> {
+    serde_json::from_str::<BorrowedOrOwnedStr<'_>>(raw.get())
+        .ok()
+        .map(|parsed| parsed.0)
+}
+
 /// Full context of one client request.
 pub struct RelayRequest {
     pub protocol: ProtocolId,
@@ -35,6 +162,62 @@ pub struct RelayRequest {
     /// Optional session identity for in-process callers; never forwarded as
     /// `x-session-id`, logged or echoed.
     pub session: Option<String>,
+    /// Pre-parsed top-level raw fields for `/v1/chat/completions` passthrough.
+    /// When `Some`, `body` is left `Value::Null` and materialized lazily only
+    /// when translation or dialect fixups require the full `Value` tree.
+    pub(crate) raw_chat: Option<Arc<RawChatPayload>>,
+}
+
+impl RelayRequest {
+    /// Construct a `/v1/chat/completions` request backed by raw JSON bytes.
+    pub(crate) fn from_raw_chat(
+        raw: bytes::Bytes,
+        payload_log: bool,
+        principal: Option<store::Principal>,
+        agent: Option<String>,
+    ) -> Result<Self, serde_json::Error> {
+        let payload = RawChatPayload::parse(raw)?;
+        let stream = payload.stream();
+        Ok(Self {
+            protocol: ProtocolId::OpenAiChat,
+            body: Value::Null,
+            stream,
+            payload_log,
+            principal,
+            agent,
+            session: None,
+            raw_chat: Some(Arc::new(payload)),
+        })
+    }
+
+    pub(crate) fn raw_chat(&self) -> Option<&RawChatPayload> {
+        self.raw_chat.as_deref()
+    }
+
+    pub(crate) fn try_body_value(&self) -> Result<&Value, ProtocolError> {
+        match &self.raw_chat {
+            Some(raw) => raw.try_body_value(),
+            None => Ok(&self.body),
+        }
+    }
+
+    pub(crate) fn model(&self) -> Option<Cow<'_, str>> {
+        match &self.raw_chat {
+            Some(raw) => raw.str_field("model"),
+            None => self
+                .body
+                .get("model")
+                .and_then(Value::as_str)
+                .map(Cow::Borrowed),
+        }
+    }
+
+    pub(crate) fn has_top_level_field(&self, key: &str) -> bool {
+        match &self.raw_chat {
+            Some(raw) => raw.contains_key(key),
+            None => self.body.get(key).is_some(),
+        }
+    }
 }
 /// Final result of dispatch. The HTTP handler renders it into a response.
 pub enum DispatchOutcome {

@@ -20,8 +20,11 @@
 //!   overcharge). Charges whose user no longer exists, or whose arithmetic
 //!   would overflow, are dropped with an error.
 //! - **Statistics rows** (`gateway_requests`): written best-effort in one
-//!   batch (with per-row fallback if rejected), and cleared after the attempt whether or not every insert landed —
-//!   the store logs failures, and keeping the rows would re-insert them.
+//!   single-statement batch (with per-row fallback if rejected by PG), which
+//!   also best-effort updates `gateway_model_last_ok` and
+//!   `gateway_keys.last_used_at` for persisted rows, then cleared whether or
+//!   not every insert landed — the store logs failures, and keeping the rows
+//!   would re-insert them.
 //!
 //! Ordering: one mpsc producer order per push, and the buffer preserves push
 //! order, so a request's attempts land in PG in the same order the old
@@ -45,9 +48,15 @@ use tokio_util::task::TaskTracker;
 
 use crate::store::AttemptLog;
 use crate::store::Charge;
+use crate::store::PrincipalCache;
 
 /// Default flush cadence for the production writer.
-pub const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+///
+/// 500 ms amortizes steady 1–8 QPS traffic into ~5x larger `UNNEST` batches
+/// (proportionally fewer PG round-trips and WAL fsyncs) while staying far
+/// below [`SETTLEMENT_GRACE`] (60 s); concurrent billing risk during the flush
+/// window is already bounded by [`crate::exposure::Exposure`].
+pub const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Default early-flush trigger for the production writer.
 pub const DEFAULT_BATCH_SIZE: usize = 100;
@@ -105,6 +114,35 @@ impl LedgerWriter {
         flush_interval: Duration,
         batch_size: usize,
     ) -> (Self, LedgerWriterHandle) {
+        Self::spawn(pool, activity, flush_interval, batch_size, None)
+    }
+
+    /// Create the writer with a [`PrincipalCache`] that is invalidated per
+    /// settled user after each committed charge chunk so exhausted balances
+    /// and key quotas take effect immediately.
+    pub fn new_with_principal_cache(
+        pool: sqlx::PgPool,
+        activity: crate::activity::ActivitySink,
+        flush_interval: Duration,
+        batch_size: usize,
+        principal_cache: PrincipalCache,
+    ) -> (Self, LedgerWriterHandle) {
+        Self::spawn(
+            pool,
+            activity,
+            flush_interval,
+            batch_size,
+            Some(principal_cache),
+        )
+    }
+
+    fn spawn(
+        pool: sqlx::PgPool,
+        activity: crate::activity::ActivitySink,
+        flush_interval: Duration,
+        batch_size: usize,
+        principal_cache: Option<PrincipalCache>,
+    ) -> (Self, LedgerWriterHandle) {
         let (tx, rx) = mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
         let done = tokio::spawn(flush_loop(
@@ -114,6 +152,7 @@ impl LedgerWriter {
             shutdown_rx,
             flush_interval,
             batch_size,
+            principal_cache,
         ));
         (
             Self {
@@ -217,6 +256,7 @@ async fn flush_loop(
     mut shutdown_rx: mpsc::Receiver<()>,
     flush_interval: Duration,
     batch_size: usize,
+    principal_cache: Option<PrincipalCache>,
 ) {
     let mut buffer: Vec<AttemptLog> = Vec::new();
     // Charges whose settlement failed, retried on every later flush.
@@ -234,23 +274,55 @@ async fn flush_loop(
             while let Ok(batch) = rx.try_recv() {
               buffer.extend(batch);
             }
-            flush(&pool, &activity, &mut buffer, &mut pending, FlushKind::Final).await;
+            flush(
+              &pool,
+              &activity,
+              &mut buffer,
+              &mut pending,
+              FlushKind::Final,
+              principal_cache.as_ref(),
+            )
+            .await;
             break;
           }
           batch = rx.recv() => {
             let Some(batch) = batch else {
               // All LedgerWriter clones dropped (process teardown without a
               // shutdown call): flush what we have and exit.
-              flush(&pool, &activity, &mut buffer, &mut pending, FlushKind::Final).await;
+              flush(
+                &pool,
+                &activity,
+                &mut buffer,
+                &mut pending,
+                FlushKind::Final,
+                principal_cache.as_ref(),
+              )
+              .await;
               break;
             };
             buffer.extend(batch);
             if buffer.len() >= batch_size {
-              flush(&pool, &activity, &mut buffer, &mut pending, FlushKind::Periodic).await;
+              flush(
+                &pool,
+                &activity,
+                &mut buffer,
+                &mut pending,
+                FlushKind::Periodic,
+                principal_cache.as_ref(),
+              )
+              .await;
             }
           }
           _ = interval.tick() => {
-            flush(&pool, &activity, &mut buffer, &mut pending, FlushKind::Periodic).await;
+            flush(
+              &pool,
+              &activity,
+              &mut buffer,
+              &mut pending,
+              FlushKind::Periodic,
+              principal_cache.as_ref(),
+            )
+            .await;
           }
         }
     }
@@ -265,12 +337,13 @@ async fn flush(
     buffer: &mut Vec<AttemptLog>,
     pending: &mut Vec<Charge>,
     kind: FlushKind,
+    principal_cache: Option<&PrincipalCache>,
 ) {
     if buffer.is_empty() && pending.is_empty() {
         return;
     }
     pending.extend(buffer.iter().filter_map(charge_of));
-    settle(pool, pending, kind).await;
+    settle(pool, pending, kind, principal_cache).await;
     if buffer.is_empty() {
         return;
     }
@@ -321,13 +394,21 @@ fn charge_of(row: &AttemptLog) -> Option<Charge> {
 /// to [`MAX_PENDING_CHARGES`] by dropping the oldest. A
 /// [`FlushKind::Final`] flush has no next flush, so a failure loses what
 /// is left.
-async fn settle(pool: &sqlx::PgPool, pending: &mut Vec<Charge>, kind: FlushKind) {
+async fn settle(
+    pool: &sqlx::PgPool,
+    pending: &mut Vec<Charge>,
+    kind: FlushKind,
+    principal_cache: Option<&PrincipalCache>,
+) {
     let mut committed = 0;
     let mut failure: Option<sqlx::Error> = None;
     for chunk in pending.chunks(SETTLE_CHUNK) {
         match crate::store::settle_charges(pool, chunk).await {
             Ok(report) => {
                 log_report(&report);
+                if let Some(cache) = principal_cache {
+                    invalidate_settled_users(cache, chunk);
+                }
                 committed += chunk.len();
             }
             Err(error) => {
@@ -362,6 +443,17 @@ async fn settle(pool: &sqlx::PgPool, pending: &mut Vec<Charge>, kind: FlushKind)
                 );
             }
         }
+    }
+}
+
+/// Evict cached principals for every distinct user charged in a committed
+/// settlement chunk so updated balances and key spend take effect immediately.
+fn invalidate_settled_users(cache: &PrincipalCache, chunk: &[Charge]) {
+    let mut user_ids: Vec<i64> = chunk.iter().map(|charge| charge.user_id).collect();
+    user_ids.sort_unstable();
+    user_ids.dedup();
+    for user_id in user_ids {
+        cache.invalidate_user(user_id);
     }
 }
 

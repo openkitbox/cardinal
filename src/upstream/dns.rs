@@ -74,7 +74,11 @@ impl HickoryResolver {
     }
 
     pub(crate) async fn resolve_all(&self, host: &str) -> Result<Vec<IpAddr>, NetError> {
-        if let Ok(ip) = host.parse::<IpAddr>() {
+        let literal = host
+            .strip_prefix('[')
+            .and_then(|stripped| stripped.strip_suffix(']'))
+            .unwrap_or(host);
+        if let Ok(ip) = literal.parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
         let fqdn = if host.ends_with('.') {

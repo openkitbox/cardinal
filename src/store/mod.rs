@@ -14,6 +14,7 @@ mod key_group;
 mod payment;
 mod portal_settings;
 mod price;
+mod principal_cache;
 mod provider;
 mod quota;
 mod request;
@@ -76,6 +77,7 @@ pub use price::{
     ModelPrice, ModelSuccessRow, PriceTier, get_price, last_model_success,
     served_models_for_pricing, upsert_catalog_price,
 };
+pub use principal_cache::PrincipalCache;
 pub use provider::{
     EmptyProviderDeleteOutcome, ProviderDeleteOutcome, ProviderInput, ProviderRow,
     default_auth_scheme, delete_provider, delete_provider_if_empty, find_or_create_kiro_provider,

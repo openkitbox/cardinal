@@ -58,7 +58,11 @@ pub struct AttemptLog {
 
 use crate::protocol::ProtocolId;
 use jiff::Timestamp;
+use jiff_sqlx::ToSqlx;
 use sqlx::PgPool;
+
+#[cfg(test)]
+mod tests;
 
 /// The ledger time and dispatch request id of one request row — the anchor
 /// for locating its captured bodies in the hourly payload files
@@ -104,28 +108,92 @@ struct BatchInsertError {
     fallback_allowed: bool,
 }
 
-/// Return the number of confirmed inserts. Only a successful rollback permits
-/// retrying the batch one row at a time; a failed commit may have landed.
+/// Return whether a failed single-statement batch INSERT is guaranteed to have
+/// committed zero rows, making row-by-row fallback safe against duplicates.
+///
+/// `REQUEST_LOG_INSERT_SQL` runs in PostgreSQL's implicit single-statement
+/// transaction. A server-returned `Database` error guarantees zero rows were
+/// committed; transport, timeout, or protocol errors leave the outcome
+/// ambiguous and must not retry.
+fn is_fallback_allowed(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::Database(_))
+}
+
+struct RollupInputs<'a> {
+    model_last_ok: Vec<(i64, &'a str)>,
+    gateway_key_ids: Vec<i64>,
+}
+
+/// Extract deduplicated, PK-ordered rollup inputs from persisted attempts in a
+/// single pass: `(provider_key_id, served_model)` for successful rows with a
+/// non-empty `served_model`, and all non-null `gateway_key_id` values.
+fn collect_rollup_inputs<'a>(
+    attempts: impl IntoIterator<Item = &'a AttemptLog>,
+) -> RollupInputs<'a> {
+    let mut model_last_ok: Vec<(i64, &'a str)> = Vec::new();
+    let mut gateway_key_ids: Vec<i64> = Vec::new();
+    for attempt in attempts {
+        if attempt.error.is_none()
+            && let Some(model) = attempt.served_model.as_deref()
+            && !model.is_empty()
+        {
+            model_last_ok.push((attempt.provider_key_id, model));
+        }
+        if let Some(key_id) = attempt.gateway_key_id {
+            gateway_key_ids.push(key_id);
+        }
+    }
+    model_last_ok.sort_unstable();
+    model_last_ok.dedup();
+    gateway_key_ids.sort_unstable();
+    gateway_key_ids.dedup();
+    RollupInputs {
+        model_last_ok,
+        gateway_key_ids,
+    }
+}
+
+/// Return the number of confirmed inserts and best-effort update the
+/// incremental rollup tables (`gateway_model_last_ok` and
+/// `gateway_keys.last_used_at`) for the persisted rows.
+///
+/// Only a database-rejected single-statement batch permits retrying one row at
+/// a time; transport or timeout errors leave the outcome ambiguous and refuse
+/// fallback to avoid duplicate inserts.
 pub async fn insert_request_logs(pool: &PgPool, attempts: &[AttemptLog]) -> u64 {
     if attempts.is_empty() {
         return 0;
     }
     match insert_batch(pool, attempts).await {
-        Ok(inserted) => inserted,
+        Ok(inserted) => {
+            if inserted > 0 {
+                refresh_rollups(pool, attempts).await;
+            }
+            inserted
+        }
         Err(batch_error) if batch_error.fallback_allowed => {
             tracing::error!(
                 rows = attempts.len(),
                 error = %batch_error.error,
-                "failed to persist request log batch after rollback; retrying its rows one at a time"
+                "failed to persist request log batch; retrying its rows one at a time"
             );
             let mut inserted = 0;
+            let mut persisted: Vec<&AttemptLog> = Vec::with_capacity(attempts.len());
             for attempt in attempts {
                 match insert_batch(pool, std::slice::from_ref(attempt)).await {
-                    Ok(count) => inserted += count,
+                    Ok(count) => {
+                        inserted += count;
+                        if count > 0 {
+                            persisted.push(attempt);
+                        }
+                    }
                     Err(error) => {
-                        tracing::error!("failed to persist requests row: {}", error.error)
+                        tracing::error!("failed to persist requests row: {}", error.error);
                     }
                 }
+            }
+            if !persisted.is_empty() {
+                refresh_rollups(pool, persisted).await;
             }
             inserted
         }
@@ -141,11 +209,6 @@ pub async fn insert_request_logs(pool: &PgPool, attempts: &[AttemptLog]) -> u64 
 }
 
 async fn insert_batch(pool: &PgPool, attempts: &[AttemptLog]) -> Result<u64, BatchInsertError> {
-    let ambiguous = |error| BatchInsertError {
-        error,
-        fallback_allowed: false,
-    };
-    let mut transaction = pool.begin().await.map_err(ambiguous)?;
     let query = sqlx::query(REQUEST_LOG_INSERT_SQL)
         .bind(column(attempts, |a| a.protocol.as_str()))
         .bind(column(attempts, |a| a.client_protocol.map(|p| p.as_str())))
@@ -171,27 +234,102 @@ async fn insert_batch(pool: &PgPool, attempts: &[AttemptLog]) -> Result<u64, Bat
         .bind(column(attempts, |a| a.gateway_key_id))
         .bind(column(attempts, |a| a.charged_microus))
         .bind(column(attempts, |a| a.rate_bp));
-    let inserted = match query.execute(&mut *transaction).await {
-        Ok(result) => result.rows_affected(),
+    match query.execute(pool).await {
+        Ok(result) => Ok(result.rows_affected()),
         Err(error) => {
-            let rollback_succeeded = match transaction.rollback().await {
-                Ok(()) => true,
-                Err(rollback_error) => {
-                    tracing::error!(
-                        error = %rollback_error,
-                        "failed to roll back ambiguous request log batch"
-                    );
-                    false
-                }
-            };
-            return Err(BatchInsertError {
+            let fallback_allowed = is_fallback_allowed(&error);
+            Err(BatchInsertError {
                 error,
-                fallback_allowed: rollback_succeeded,
-            });
+                fallback_allowed,
+            })
         }
-    };
-    transaction.commit().await.map_err(ambiguous)?;
-    Ok(inserted)
+    }
+}
+
+async fn refresh_rollups<'a>(pool: &PgPool, attempts: impl IntoIterator<Item = &'a AttemptLog>) {
+    let inputs = collect_rollup_inputs(attempts);
+    let now = Timestamp::now();
+    if let Err(error) = upsert_model_last_ok(pool, &inputs.model_last_ok, now).await {
+        tracing::warn!(
+            entries = inputs.model_last_ok.len(),
+            error = %error,
+            "failed to update gateway_model_last_ok rollup"
+        );
+    }
+    if let Err(error) = touch_gateway_keys_last_used(pool, &inputs.gateway_key_ids, now).await {
+        tracing::warn!(
+            keys = inputs.gateway_key_ids.len(),
+            error = %error,
+            "failed to update gateway_keys.last_used_at"
+        );
+    }
+}
+
+/// Monotonically record the latest successful timestamp per
+/// `(provider_key_id, served_model)` in a single `UNNEST` statement.
+/// Empty model names are ignored and duplicate pairs are deduplicated in
+/// primary-key order so `ON CONFLICT DO UPDATE` never collides or deadlocks.
+async fn upsert_model_last_ok(
+    pool: &PgPool,
+    entries: &[(i64, &str)],
+    ts: Timestamp,
+) -> anyhow::Result<()> {
+    let mut unique: Vec<(i64, &str)> = entries
+        .iter()
+        .copied()
+        .filter(|(_, model)| !model.is_empty())
+        .collect();
+    unique.sort_unstable();
+    unique.dedup();
+    if unique.is_empty() {
+        return Ok(());
+    }
+    let mut key_ids = Vec::with_capacity(unique.len());
+    let mut models = Vec::with_capacity(unique.len());
+    for (key_id, model) in unique {
+        key_ids.push(key_id);
+        models.push(model);
+    }
+    sqlx::query(
+        "INSERT INTO public.gateway_model_last_ok (provider_key_id, served_model, last_ok)
+         SELECT provider_key_id, served_model, $3
+           FROM UNNEST($1::bigint[], $2::text[]) AS batch(provider_key_id, served_model)
+         ON CONFLICT (provider_key_id, served_model) DO UPDATE
+           SET last_ok = GREATEST(public.gateway_model_last_ok.last_ok, EXCLUDED.last_ok)
+         WHERE public.gateway_model_last_ok.last_ok < EXCLUDED.last_ok",
+    )
+    .bind(key_ids)
+    .bind(models)
+    .bind(ts.to_sqlx())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Monotonically advance `gateway_keys.last_used_at` for a batch of caller
+/// key ids in a single `ANY($1)` update.
+async fn touch_gateway_keys_last_used(
+    pool: &PgPool,
+    key_ids: &[i64],
+    ts: Timestamp,
+) -> anyhow::Result<()> {
+    let mut unique: Vec<i64> = key_ids.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    if unique.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE public.gateway_keys
+            SET last_used_at = GREATEST(last_used_at, $2)
+          WHERE id = ANY($1::bigint[])
+            AND (last_used_at IS NULL OR last_used_at < $2)",
+    )
+    .bind(unique)
+    .bind(ts.to_sqlx())
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// One bind array per column. Strings are borrowed from `attempts`; only the
@@ -207,31 +345,65 @@ pub async fn list_recent_requests(
     before_id: Option<i64>,
     filter: RequestFilter,
 ) -> anyhow::Result<Vec<RequestRow>> {
-    let rows = sqlx::query_as::<_, RequestRow>(
-    "SELECT r.id, r.ts, r.protocol, r.client_protocol, r.effort, r.alias, r.provider_id, r.provider_key_id, r.model, r.served_model, r.status,
-            r.input_tokens, r.output_tokens, r.cached_input_tokens, r.cache_creation_input_tokens, r.total_ms, r.ttft_ms, r.cost_usd::float8, r.error, r.caller_key, r.agent,
-            r.request_id, k.label AS key_label, r.user_id, u.login, r.gateway_key_id, r.charged_microus, r.rate_bp
-         FROM gateway_requests r
-         LEFT JOIN gateway_provider_keys k ON k.id = r.provider_key_id
-         LEFT JOIN users u ON u.id = r.user_id
-          WHERE ($1::bigint IS NULL OR r.id < $1)
-          AND ($3::timestamptz IS NULL OR r.ts >= $3)
-          AND ($4::timestamptz IS NULL OR r.ts < $4)
-          AND ($5::bigint IS NULL OR r.user_id = $5)
-          AND ($6::bigint IS NULL OR r.gateway_key_id = $6)
-          AND ($7::text = 'all'
-               OR ($7::text = 'ok' AND r.status >= 200 AND r.status < 300)
-               OR ($7::text = 'error' AND (r.status < 200 OR r.status >= 300)))
-          ORDER BY r.id DESC LIMIT $2",
-  )
-  .bind(before_id)
-  .bind(limit)
-  .bind(filter.since.map(jiff_sqlx::Timestamp::from))
-  .bind(filter.until.map(jiff_sqlx::Timestamp::from))
-  .bind(filter.user_id)
-  .bind(filter.key_id)
-  .bind(filter.status.as_str())
-  .fetch_all(pool)
-  .await?;
+    let anchor_ts = match before_id {
+        Some(id) => request_row_anchor(pool, id).await?.map(|(ts, _)| ts),
+        None => None,
+    };
+    let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+        "SELECT r.id, r.ts, r.protocol, r.client_protocol, r.effort, r.alias, r.provider_id, \
+                r.provider_key_id, r.model, r.served_model, r.status, r.input_tokens, \
+                r.output_tokens, r.cached_input_tokens, r.cache_creation_input_tokens, \
+                r.total_ms, r.ttft_ms, r.cost_usd::float8, r.error, r.caller_key, r.agent, \
+                r.request_id, k.label AS key_label, r.user_id, u.login, r.gateway_key_id, \
+                r.charged_microus, r.rate_bp \
+           FROM gateway_requests r \
+           LEFT JOIN gateway_provider_keys k ON k.id = r.provider_key_id \
+           LEFT JOIN users u ON u.id = r.user_id \
+          WHERE TRUE",
+    );
+    match (before_id, anchor_ts) {
+        (Some(id), Some(ts)) => {
+            // Top-level `r.ts <=` enables TimescaleDB chunk exclusion on
+            // paginated scans; the disjunction breaks ties within the same
+            // timestamp in `ORDER BY r.ts DESC, r.id DESC` order.
+            query
+                .push(" AND r.ts <= ")
+                .push_bind(ts.to_sqlx())
+                .push(" AND (r.ts < ")
+                .push_bind(ts.to_sqlx())
+                .push(" OR r.id < ")
+                .push_bind(id)
+                .push(")");
+        }
+        (Some(id), None) => {
+            query.push(" AND r.id < ").push_bind(id);
+        }
+        (None, _) => {}
+    }
+    if let Some(since) = filter.since {
+        query.push(" AND r.ts >= ").push_bind(since.to_sqlx());
+    }
+    if let Some(until) = filter.until {
+        query.push(" AND r.ts < ").push_bind(until.to_sqlx());
+    }
+    if let Some(user_id) = filter.user_id {
+        query.push(" AND r.user_id = ").push_bind(user_id);
+    }
+    if let Some(key_id) = filter.key_id {
+        query.push(" AND r.gateway_key_id = ").push_bind(key_id);
+    }
+    match filter.status {
+        RequestStatus::All => {}
+        RequestStatus::Ok => {
+            query.push(" AND r.status >= 200 AND r.status < 300");
+        }
+        RequestStatus::Error => {
+            query.push(" AND (r.status < 200 OR r.status >= 300)");
+        }
+    }
+    query
+        .push(" ORDER BY r.ts DESC, r.id DESC LIMIT ")
+        .push_bind(limit);
+    let rows = query.build_query_as::<RequestRow>().fetch_all(pool).await?;
     Ok(rows)
 }

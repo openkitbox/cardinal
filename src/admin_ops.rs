@@ -702,9 +702,31 @@ impl Admin {
     }
 
     async fn load_bootstrap(&self) -> anyhow::Result<Bootstrap> {
-        let providers = store::list_providers(&self.pool).await?;
-        let rows = store::list_all_keys(&self.pool).await?;
-        let live = self.live_inflight().await;
+        let (
+            providers,
+            rows,
+            routes,
+            rests,
+            quota_history,
+            balance_history,
+            gateway_keys,
+            model_success,
+            key_groups,
+            live,
+            quota_snapshots,
+        ) = tokio::try_join!(
+            store::list_providers(&self.pool),
+            store::list_all_keys(&self.pool),
+            store::list_routes(&self.pool),
+            store::list_rests(&self.pool),
+            store::list_quota_history(&self.pool),
+            store::list_balance_history(&self.pool),
+            store::list_gateway_keys(&self.pool, None),
+            store::last_model_success(&self.pool),
+            store::list_key_groups(&self.pool),
+            async { Ok::<_, anyhow::Error>(self.live_inflight().await) },
+            async { Ok::<_, anyhow::Error>(self.quota_snapshots().await) },
+        )?;
         let keys = rows
             .iter()
             .map(|row| {
@@ -731,15 +753,15 @@ impl Admin {
         Ok(Bootstrap {
             providers,
             keys,
-            routes: store::list_routes(&self.pool).await?,
+            routes,
             route_efforts,
-            rests: store::list_rests(&self.pool).await?,
-            quota_snapshots: self.quota_snapshots().await,
-            quota_history: store::list_quota_history(&self.pool).await?,
-            balance_history: store::list_balance_history(&self.pool).await?,
-            gateway_keys: store::list_gateway_keys(&self.pool, None).await?,
-            model_success: store::last_model_success(&self.pool).await?,
-            key_groups: store::list_key_groups(&self.pool).await?,
+            rests,
+            quota_snapshots,
+            quota_history,
+            balance_history,
+            gateway_keys,
+            model_success,
+            key_groups,
         })
     }
 

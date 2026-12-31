@@ -11,7 +11,8 @@ use super::dispatch::{
 };
 
 use super::payload::{
-    PAYLOAD_TARGET, RequestCapture, push_capture, render_payload_bounded, truncate_payload,
+    PAYLOAD_RENDER_LIMIT, PAYLOAD_TARGET, RenderedPayload, RequestCapture, push_capture,
+    render_payload_bounded, truncate_payload,
 };
 use super::policy::{
     MAX_RETRY_PAUSE, call_budget, codex_failed_terminal_retry_delay, extract_effort,
@@ -179,12 +180,7 @@ pub(super) async fn dispatch_with_session(
     } = deps;
     let queue_timeout = deps.queue_timeout;
     let protocol = request.protocol;
-    let Some(model) = request
-        .body
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-    else {
+    let Some(model) = request.model().map(std::borrow::Cow::into_owned) else {
         return DispatchOutcome::Failed {
             status: 400,
             message: "missing model".into(),
@@ -240,14 +236,28 @@ pub(super) async fn dispatch_with_session(
         _ => None,
     };
     let caller_key = principal.map(|principal| principal.key_label.as_str());
-    let effort = extract_effort(request.protocol, &request.body);
+    let effort = match request.raw_chat() {
+        Some(raw) => {
+            let view = raw.effort_view();
+            extract_effort(request.protocol, &view)
+        }
+        None => extract_effort(request.protocol, &request.body),
+    };
     let agent = request.agent.as_deref();
-    // Serialize the body at most once (payloads on): the tracing line and the
-    // capture snapshot share the same bounded rendering, so a long-context
-    // body costs the capped buffer plus a byte count, never a full copy.
-    let rendered = request
-        .payload_log
-        .then(|| render_payload_bounded(&request.body));
+    // Serialize the body at most once (payloads on): raw Chat requests slice
+    // the original wire bytes directly without re-serializing; Value-backed
+    // requests use the bounded writer.
+    let rendered = request.payload_log.then(|| match request.raw_chat() {
+        Some(raw) => {
+            let bytes = raw.raw_bytes();
+            let cut = bytes.len().min(PAYLOAD_RENDER_LIMIT);
+            RenderedPayload {
+                text: String::from_utf8_lossy(&bytes[..cut]).into_owned(),
+                total_bytes: bytes.len(),
+            }
+        }
+        None => render_payload_bounded(&request.body),
+    });
     if let Some(rendered) = &rendered {
         tracing::debug!(
           target: PAYLOAD_TARGET,
@@ -341,11 +351,35 @@ pub(super) async fn dispatch_with_session(
         None => SessionScope::Direct(&model),
     };
     // Turning off account pinning does not disable native Codex identity.
+    let seed_holder: Option<Value> = match request.raw_chat() {
+        Some(raw) if sticky_enabled && explicit_id.is_none() => {
+            super::dialects::first_user_message_from_raw(raw)
+                .map(|first_user| serde_json::json!({ "messages": [first_user] }))
+        }
+        _ => None,
+    };
+    let session_body = match (&seed_holder, request.raw_chat()) {
+        (Some(synthetic), _) => synthetic,
+        (None, Some(raw)) if sticky_enabled && explicit_id.is_none() => {
+            match raw.try_body_value() {
+                Ok(value) => value,
+                Err(_) => {
+                    return DispatchOutcome::Failed {
+                        status: 400,
+                        message: "invalid JSON body".into(),
+                        retry_after_secs: None,
+                    };
+                }
+            }
+        }
+        (None, Some(_)) => &Value::Null,
+        (None, None) => &request.body,
+    };
     let session_keys = SessionKeys::derive(
         scope,
         principal.map(|p| p.key_id),
         explicit_id,
-        &request.body,
+        session_body,
         sticky_enabled,
     );
     let pin_key = session_keys.pin();

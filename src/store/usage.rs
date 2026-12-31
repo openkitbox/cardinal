@@ -24,7 +24,8 @@ pub async fn usage_by_day(
     caller: Option<CallerFilter>,
 ) -> anyhow::Result<Vec<UsageRow>> {
     let binds = CallerBinds::from(caller);
-    let source = usage_source::daily_source();
+    let watermark = usage_source::cagg_watermark(pool).await;
+    let (source, cagg_watermark) = usage_source::daily_source(watermark);
     let sql = format!(
         "{source}, daily AS (
              SELECT date_trunc('day', hour AT TIME ZONE 'UTC') AS day, alias,
@@ -45,12 +46,14 @@ pub async fn usage_by_day(
            FROM daily
           ORDER BY day DESC, alias"
     );
-    let rows = sqlx::query_as::<_, UsageRow>(sqlx::AssertSqlSafe(sql))
+    let mut query = sqlx::query_as::<_, UsageRow>(sqlx::AssertSqlSafe(sql))
         .bind(days)
         .bind(binds.kind)
-        .bind(binds.id)
-        .fetch_all(pool)
-        .await?;
+        .bind(binds.id);
+    if let Some(wm) = cagg_watermark {
+        query = query.bind(wm.to_sqlx());
+    }
+    let rows = query.fetch_all(pool).await?;
     Ok(rows)
 }
 
@@ -124,7 +127,8 @@ pub async fn usage_trend(
         ),
     };
     if usage_source::can_use_cagg_trend(local_offset) {
-        let (plan, left_end, right_start) = usage_source::source_plan(since, until);
+        let watermark = usage_source::cagg_watermark(pool).await;
+        let (plan, left_end, right_start) = usage_source::source_plan(since, until, watermark);
         let source = usage_source::trend_source(plan);
         let owner_placeholder = if matches!(plan, SourcePlan::Split { .. }) {
             "$8"
@@ -245,7 +249,8 @@ pub async fn usage_window(
     caller: Option<CallerFilter>,
 ) -> anyhow::Result<UsageWindow> {
     let binds = CallerBinds::from(caller);
-    let (plan, left_end, right_start) = usage_source::source_plan(since, until);
+    let watermark = usage_source::cagg_watermark(pool).await;
+    let (plan, left_end, right_start) = usage_source::source_plan(since, until, watermark);
     let source = usage_source::window_source(plan);
     let sql = format!(
         "WITH source AS ({source}), additive AS (

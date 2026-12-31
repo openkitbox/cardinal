@@ -1,10 +1,23 @@
 //! db — PostgreSQL connection + migration infrastructure (inlined from the
 //! cardinal monorepo's `db` crate).
 
+use std::time::Duration;
+
 use anyhow::{Context as _, Result};
 
 /// Default PostgreSQL DSN: the single `ox` database (PG user `beaver`).
 pub const DEFAULT_DATABASE_URL: &str = "postgres://beaver:beaver@127.0.0.1:5432/ox";
+
+const DEFAULT_MAX_CONNECTIONS: u32 = 10;
+const MIN_MAX_CONNECTIONS: u32 = 2;
+const MAX_MAX_CONNECTIONS: u32 = 64;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn parse_max_connections(raw: Option<&str>) -> u32 {
+    raw.and_then(|value| value.trim().parse::<u32>().ok())
+        .map(|value| value.clamp(MIN_MAX_CONNECTIONS, MAX_MAX_CONNECTIONS))
+        .unwrap_or(DEFAULT_MAX_CONNECTIONS)
+}
 
 /// A shared PostgreSQL handle: one pool for the whole process. Cheap to
 /// clone (the pool is internally shared).
@@ -32,14 +45,18 @@ pub fn parse_pg_options(url: &str) -> Result<(sqlx::postgres::PgConnectOptions, 
 
 impl Db {
     /// Connect to PostgreSQL with the process-wide pool configuration
-    /// (16 connections).
+    /// (default 10 connections, overrideable via `CARDINAL_DB_MAX_CONNS` in
+    /// `2..=64`, 60s idle timeout).
     ///
     /// Error contexts name only host/database — never the full DSN, which
     /// carries credentials and would leak into logs.
     pub async fn connect(url: &str) -> Result<Self> {
         let (options, label) = parse_pg_options(url)?;
+        let max_connections =
+            parse_max_connections(std::env::var("CARDINAL_DB_MAX_CONNS").ok().as_deref());
         let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(16)
+            .max_connections(max_connections)
+            .idle_timeout(IDLE_TIMEOUT)
             .connect_with(options)
             .await
             .with_context(|| {
