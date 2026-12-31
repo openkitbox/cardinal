@@ -2461,10 +2461,11 @@ struct PatchKeyBody {
     /// first archive time), false = unarchive.
     #[serde(default)]
     archived: Option<bool>,
-    /// 429 cooldown switch: absent/null = untouched, false = never cool this
-    /// account down on a rate limit. Only a Kiro provider accepts it.
+    /// Ignore-errors cooldown switch: absent/null = untouched, true = never
+    /// cool this account down on upstream failures (429 rate limits still
+    /// retry in place, then fail over un-rested). Accepted on any provider.
     #[serde(default)]
-    rest_on_429: Option<bool>,
+    ignore_errors: Option<bool>,
     /// Three-state proxy: absent = untouched, null = clear to direct egress,
     /// URL = replace. A rejected URL leaves no partial write behind.
     #[serde(default, deserialize_with = "crate::tri_state::deserialize")]
@@ -3313,6 +3314,7 @@ async fn patch_key(request: &mut Request, depot: &mut Depot, response: &mut Resp
     // Cloned before the transaction: the match scrutinee's temporaries (the
     // `KeyPatch` borrowing the body) live through the arms.
     let rotated_oauth = body.oauth.clone();
+    let enable_ignore_errors = body.ignore_errors == Some(true);
     match store::patch_provider_key(
         pool,
         provider_id,
@@ -3326,7 +3328,7 @@ async fn patch_key(request: &mut Request, depot: &mut Depot, response: &mut Resp
             oauth: body.oauth.as_ref(),
             group_ids: body.group_ids.as_deref(),
             archived: body.archived,
-            rest_on_429: body.rest_on_429,
+            ignore_errors: body.ignore_errors,
             proxy_url: body.proxy_url.as_ref().map(|inner| inner.as_deref()),
         },
     )
@@ -3360,7 +3362,20 @@ async fn patch_key(request: &mut Request, depot: &mut Depot, response: &mut Resp
             // ZCode PATs are minted from the persisted bundle: a patch may
             // have replaced it, so no old bearer may survive the write.
             state(depot).dispatch.zcode_tokens.forget(key_id);
-            let _ = admin(depot).refresh_route_cache().await;
+            if let Err(error) = admin(depot).refresh_route_cache().await {
+                tracing::warn!(
+                    key_id,
+                    error = %format!("{error:#}"),
+                    "key updated, but route cache refresh failed"
+                );
+            }
+            if enable_ignore_errors && let Err(error) = admin(depot).clear_rest(key_id).await {
+                tracing::warn!(
+                    key_id,
+                    error = %format!("{error:#}"),
+                    "key ignore_errors enabled, but clearing active cooldown failed"
+                );
+            }
             json_response(response, &json!({"ok": true}))
         }
         Ok(false) => not_found(response, "key"),

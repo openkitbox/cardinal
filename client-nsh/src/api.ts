@@ -28,7 +28,7 @@ export interface ProviderKey {
   email?: string | null;
   plan_type?: string | null;
   organization?: string | null;
-  rest_on_429?: boolean;
+  ignore_errors?: boolean;
   proxy_configured?: boolean;
   models?: unknown[] | null;
   allowed_models?: string[] | null;

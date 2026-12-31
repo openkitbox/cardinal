@@ -663,9 +663,10 @@ pub(super) async fn dispatch_with_session(
         };
         // In-place retries (`Failure::in_place_retries`) run inside this loop
         // with the dispatcher slot guard held: Rate ×3 only for an account set
-        // to 429 不冷却 (`rest_on_429 = false`, `RetryInPlace`) — a `Rest`
-        // account's 429 rests immediately and fails over with no in-place
-        // retry — and Other ×2 on the last candidate.
+        // to ignore errors (`ignore_errors = true`,
+        // `CooldownPolicy::IgnoreErrors`) — a `Normal` account's 429 rests
+        // immediately and fails over with no in-place retry — and Other ×2 on
+        // the last candidate.
         let mut retried = 0u32;
         let mut codex_failed_terminal_retries = 0;
 
@@ -1002,11 +1003,11 @@ pub(super) async fn dispatch_with_session(
                         };
                     }
                     // In-place retry (`Failure::in_place_retries`): Rate ×3 only
-                    // for an account set to 429 不冷却 (`rest_on_429 = false`,
-                    // `RetryInPlace`); under `Rest` a 429 rests the key and fails
-                    // over at once with no in-place retry, even on the last
-                    // candidate. Other keeps ×2 on the last candidate. Pause:
-                    // doubling backoff from `retry_pause`, overridden by
+                    // for an account set to ignore errors (`ignore_errors = true`,
+                    // `CooldownPolicy::IgnoreErrors`); under `Normal` a 429 rests
+                    // the key and fails over at once with no in-place retry, even
+                    // on the last candidate. Other keeps ×2 on the last candidate.
+                    // Pause: doubling backoff from `retry_pause`, overridden by
                     // Retry-After when present, never beyond 8s or the request
                     // budget. Each try is its own attempt row; the rest and the
                     // counter bump happen once, after the final failure. The
@@ -1014,12 +1015,17 @@ pub(super) async fn dispatch_with_session(
                     // sends to the account this request was admitted for, so it
                     // keeps its slot instead of freeing capacity it is about to
                     // reuse (a queued waiter on the key may time out meanwhile).
-                    let rate_policy = if candidate.key.rest_on_429 {
-                        failover::RateLimitPolicy::Rest
-                    } else {
-                        failover::RateLimitPolicy::RetryInPlace
+                    let live_ignore_errors = || {
+                        route_cache
+                            .key_ignores_errors(key_id)
+                            .unwrap_or(candidate.key.ignore_errors)
                     };
-                    let retries_left = failure.in_place_retries(is_last, rate_policy);
+                    let cooldown_policy = if live_ignore_errors() {
+                        failover::CooldownPolicy::IgnoreErrors
+                    } else {
+                        failover::CooldownPolicy::Normal
+                    };
+                    let retries_left = failure.in_place_retries(is_last, cooldown_policy);
                     if retried < retries_left {
                         // Total over both failure families: a Kiro OIDC 429
                         // carries its own Retry-After, and the token error's
@@ -1063,6 +1069,22 @@ pub(super) async fn dispatch_with_session(
                         drop(slot.take());
                         continue 'candidates;
                     }
+                    // This account ignores upstream errors for cooldown purposes:
+                    // fail over un-rested without acquiring the rest gate, bumping
+                    // failure/rate streaks, or writing to rest_cache.
+                    if cooldown_policy == failover::CooldownPolicy::IgnoreErrors {
+                        tracing::info!(
+                            request_id = %request_id,
+                            provider = provider.name.as_str(),
+                            key = candidate.key.label.as_str(),
+                            model = target_model,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            "account ignores errors, failing over un-rested: {}",
+                            error.message()
+                        );
+                        drop(slot.take());
+                        continue 'candidates;
+                    }
                     // An `Other` failure bumps the key's consecutive-failure counter once
                     // (after any in-place retries) and drives the backoff. Short rate
                     // limits keep their own per-key streak, bumped only when no rest
@@ -1070,41 +1092,39 @@ pub(super) async fn dispatch_with_session(
                     // section is serialized per key so simultaneous 429s for one key
                     // reuse the first deadline instead of all escalating the ladder.
                     let rest_gate = failover.lock_rest(key_id).await;
+                    if live_ignore_errors() {
+                        drop(rest_gate);
+                        tracing::info!(
+                            request_id = %request_id,
+                            provider = provider.name.as_str(),
+                            key = candidate.key.label.as_str(),
+                            model = target_model,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            "account ignores errors, failing over un-rested: {}",
+                            error.message()
+                        );
+                        drop(slot.take());
+                        continue 'candidates;
+                    }
                     let now = jiff::Timestamp::now();
                     let rest_model = failure.rest_model(target_model);
                     let active_rest = rest_cache
                         .covering_rest(key_id, rest_model)
                         .filter(|until| *until > now);
-                    let consecutive = if matches!(failure, failover::Failure::Other) {
+                    let consecutive = if failure.advances_consecutive_streak(cooldown_policy) {
                         failover.failures().bump(key_id)
                     } else {
                         1
                     };
                     let rate_failures =
-                        if failure.advances_rate_streak(rate_policy, active_rest.is_some()) {
+                        if failure.advances_rate_streak(cooldown_policy, active_rest.is_some()) {
                             failover.failures().bump_rate(key_id)
                         } else {
                             failover.failures().rate_streak(key_id)
                         };
                     let Some(duration) =
-                        failure.rest_duration(rate_policy, consecutive, rate_failures, now)
+                        failure.rest_duration(cooldown_policy, consecutive, rate_failures, now)
                     else {
-                        // Nobody rests: either the class says so (Credit/Quota/Rate all
-                        // rest; Blameless and Request never reach here) or this account's
-                        // 429 switch suppressed its own rate-limit cooldown. Name the
-                        // latter, so the log explains the extra attempts and failover
-                        // instead of reading like a cooldown that got lost.
-                        if matches!(failure, failover::Failure::Rate { .. }) {
-                            tracing::info!(
-                                request_id = %request_id,
-                                provider = provider.name.as_str(),
-                                key = candidate.key.label.as_str(),
-                                model = target_model,
-                                elapsed_ms = started.elapsed().as_millis() as u64,
-                                "429: account is set to not cool down, failing over un-rested: {}",
-                                error.message()
-                            );
-                        }
                         // No rest to publish: release before moving on.
                         drop(rest_gate);
                         drop(slot.take());
@@ -1121,7 +1141,7 @@ pub(super) async fn dispatch_with_session(
                     // reset (and only when the new deadline is later); default
                     // backoff stands down without bumping the streak again.
                     if let Some(existing) = active_rest
-                        && (!failure.may_extend_active_rest(rate_policy) || until <= existing)
+                        && (!failure.may_extend_active_rest(cooldown_policy) || until <= existing)
                     {
                         if is_429 && let Some(secs) = rest_retry_after_hint(existing, now) {
                             retry_after_hint = Some(secs);

@@ -562,13 +562,16 @@ export function AccountCard(props: CardProps & {
       <Identity row={props.row} />
       <If
         when={
-          tags().length > 0 || Boolean(props.row.key.proxy_configured)
+          tags().length > 0 || Boolean(props.row.key.proxy_configured) || Boolean(props.row.key.ignore_errors)
         }
       >
         <View style={{ flexDirection: "row", gap: 4, flexWrap: "wrap" }}>
           <Each of={tags()}>{(tag) => <Tag label={tag()} />}</Each>
           <If when={props.row.key.proxy_configured}>
             <Tag label="代理" />
+          </If>
+          <If when={props.row.key.ignore_errors}>
+            <Tag id={`ignore-errors-${props.row.key.id}`} label="忽略错误" />
           </If>
         </View>
       </If>

@@ -1786,8 +1786,10 @@ impl Admin {
 
     /// Clear one key's cooldown (idempotent).
     pub async fn clear_rest(&self, key_id: i64) -> anyhow::Result<()> {
+        let rest_gate = self.failover.lock_rest(key_id).await;
         self.failover.failures().clear(key_id);
         self.rest_cache.clear_key(key_id).await?;
+        drop(rest_gate);
         self.activity.rests_changed();
         Ok(())
     }

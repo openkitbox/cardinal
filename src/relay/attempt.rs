@@ -313,6 +313,7 @@ impl<'a> AttemptContext<'a> {
             transport,
             opencode_tokens,
             smart_cache,
+            route_cache,
             activity,
             failover,
             opencode_refresh,
@@ -372,17 +373,21 @@ impl<'a> AttemptContext<'a> {
         if !failure_marked && failure.marks_failure_generation() {
             failover.failures().mark_failure(key_id);
         }
-        // A quota refusal with no word of when (static keys only):
-        // ask the vendor's own quota endpoint whether a window
-        // reports its reset — rest to that instead of re-probing
-        // every 15 minutes for the rest of the month.
-        if matches!(
-            failure,
-            failover::Failure::Quota {
-                reset_until: None,
-                ..
-            }
-        ) && let Some(api_key) = candidate.key.api_key.as_deref()
+        // A quota refusal with no word of when (static keys only, and only
+        // when the account actually enters cooldown): ask the vendor's own
+        // quota endpoint whether a window reports its reset — rest to that
+        // instead of re-probing every 15 minutes for the rest of the month.
+        if !route_cache
+            .key_ignores_errors(key_id)
+            .unwrap_or(candidate.key.ignore_errors)
+            && matches!(
+                failure,
+                failover::Failure::Quota {
+                    reset_until: None,
+                    ..
+                }
+            )
+            && let Some(api_key) = candidate.key.api_key.as_deref()
         {
             let reset = probe_quota_reset(
                 provider.name.as_str(),

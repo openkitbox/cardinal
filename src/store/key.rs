@@ -33,13 +33,13 @@ pub struct ProviderKeyRow {
     pub max_concurrency: Option<i32>,
     /// Minimum delay between upstream admissions; NULL = disabled.
     pub request_interval_ms: Option<i32>,
-    /// Whether an upstream 429 short rate limit may cool this account down
-    /// (`rest_on_429`, migrations/0020). TRUE = the cooldown policy every
-    /// account had before the column existed; FALSE = the Kiro "429 不冷却"
-    /// setting: retry the account in place, then fail over un-rested. Only a
-    /// Kiro provider's keys can change it ([`patch_provider_key`]); the relay
-    /// reads it generically.
-    pub rest_on_429: bool,
+    /// Whether this account ignores upstream errors for cooldown purposes
+    /// (`ignore_errors`, migrations/0040). FALSE = normal cooldown policy for
+    /// every failure class; TRUE = never cool this account down or advance its
+    /// failure/rate streaks (429 rate limits still retry in place before
+    /// failing over un-rested). Any provider's keys may toggle it
+    /// ([`patch_provider_key`]).
+    pub ignore_errors: bool,
     /// The key's cached model-list snapshot: what its provider's /models last
     /// answered (NULL until the first successful probe). Feeds the /v1/models
     /// route-object derivation.
@@ -89,7 +89,7 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for ProviderKeyRow {
             position: row.try_get("position")?,
             max_concurrency: row.try_get("max_concurrency")?,
             request_interval_ms: row.try_get("request_interval_ms")?,
-            rest_on_429: row.try_get("rest_on_429")?,
+            ignore_errors: row.try_get("ignore_errors")?,
             models: row
                 .try_get::<Option<sqlx::types::Json<Vec<ProbeModel>>>, _>("models")?
                 .map(|json| json.0),
@@ -125,7 +125,7 @@ impl std::fmt::Debug for ProviderKeyRow {
             .field("position", &self.position)
             .field("max_concurrency", &self.max_concurrency)
             .field("request_interval_ms", &self.request_interval_ms)
-            .field("rest_on_429", &self.rest_on_429)
+            .field("ignore_errors", &self.ignore_errors)
             .field("models", &self.models)
             .field("allowed_models", &self.allowed_models)
             .field("auth_kind", &self.auth_kind)
@@ -330,7 +330,7 @@ pub fn provider_key_view(row: &ProviderKeyRow, inflight: Option<i32>) -> Provide
         max_concurrency: row.max_concurrency,
         request_interval_ms: row.request_interval_ms,
         inflight,
-        rest_on_429: row.rest_on_429,
+        ignore_errors: row.ignore_errors,
         models: row.models.clone(),
         allowed_models: row.allowed_models.clone(),
         auth_kind: row.auth_kind.clone(),
@@ -474,7 +474,7 @@ pub async fn list_provider_keys(
     provider_id: i64,
 ) -> anyhow::Result<Vec<ProviderKeyRow>> {
     let rows = sqlx::query_as::<_, ProviderKeyRow>(
-    "SELECT id, provider_id, label, api_key, enabled, position, max_concurrency, request_interval_ms, rest_on_429, models, allowed_models, auth_kind, oauth, archived_at, proxy_url FROM gateway_provider_keys
+    "SELECT id, provider_id, label, api_key, enabled, position, max_concurrency, request_interval_ms, ignore_errors, models, allowed_models, auth_kind, oauth, archived_at, proxy_url FROM gateway_provider_keys
          WHERE provider_id = $1 ORDER BY position, id",
   )
   .bind(provider_id)
@@ -487,7 +487,7 @@ pub async fn list_provider_keys(
 /// /v1/models route-object derivation resolves route entries against it.
 pub async fn list_all_keys(pool: &PgPool) -> anyhow::Result<Vec<ProviderKeyRow>> {
     let rows = sqlx::query_as::<_, ProviderKeyRow>(
-    "SELECT id, provider_id, label, api_key, enabled, position, max_concurrency, request_interval_ms, rest_on_429, models, allowed_models, auth_kind, oauth, archived_at, proxy_url FROM gateway_provider_keys
+    "SELECT id, provider_id, label, api_key, enabled, position, max_concurrency, request_interval_ms, ignore_errors, models, allowed_models, auth_kind, oauth, archived_at, proxy_url FROM gateway_provider_keys
          ORDER BY position, id",
   )
   .fetch_all(pool)
@@ -532,7 +532,7 @@ pub async fn list_enabled_key_models(pool: &PgPool) -> anyhow::Result<Vec<Enable
 /// (`relay::route_cache::RouteCache::keys_by_ids`).
 pub async fn list_keys_by_ids(pool: &PgPool, ids: &[i64]) -> anyhow::Result<Vec<ProviderKeyRow>> {
     let rows = sqlx::query_as::<_, ProviderKeyRow>(
-    "SELECT id, provider_id, label, api_key, enabled, position, max_concurrency, request_interval_ms, rest_on_429, models, allowed_models, auth_kind, oauth, archived_at, proxy_url FROM gateway_provider_keys
+    "SELECT id, provider_id, label, api_key, enabled, position, max_concurrency, request_interval_ms, ignore_errors, models, allowed_models, auth_kind, oauth, archived_at, proxy_url FROM gateway_provider_keys
          WHERE id = ANY($1) ORDER BY position, id",
   )
   .bind(ids)
@@ -1484,10 +1484,11 @@ pub struct KeyPatch<'a> {
     /// Archive state: `None` = untouched, `Some(true)` = archive (keeps the
     /// first archive time), `Some(false)` = unarchive.
     pub archived: Option<bool>,
-    /// 429 cooldown switch: `None` = untouched, `Some(false)` = never cool this
-    /// account down on a rate limit (retry in place, then fail over). Only a
-    /// Kiro provider's keys accept it.
-    pub rest_on_429: Option<bool>,
+    /// Ignore-errors cooldown switch: `None` = untouched, `Some(true)` = never
+    /// cool this account down or advance its failure/rate streaks (429 rate
+    /// limits still retry in place, then fail over un-rested). Accepted on any
+    /// provider's keys.
+    pub ignore_errors: Option<bool>,
     /// Egress proxy: outer `None` = untouched, `Some(None)` = clear to NULL,
     /// `Some(Some(url))` = replace. Non-empty/valid URL is required by
     /// [`validate_proxy_url`] before the write; an empty string is rejected.
@@ -1505,7 +1506,7 @@ impl std::fmt::Debug for KeyPatch<'_> {
             .field("oauth", &self.oauth.as_ref().map(|_| "<redacted>"))
             .field("group_ids", &self.group_ids)
             .field("archived", &self.archived)
-            .field("rest_on_429", &self.rest_on_429)
+            .field("ignore_errors", &self.ignore_errors)
             .field(
                 "proxy_url",
                 &self.proxy_url.map(|change| {
@@ -1561,22 +1562,13 @@ pub async fn patch_provider_key(
     // Every key mutation takes the provider row lock first. This keeps label
     // uniqueness checks ordered with inserts and avoids a provider/key lock
     // inversion under concurrent admin writes.
-    let provider_row: Option<(i64, String)> =
-        sqlx::query_as("SELECT id, protocol FROM gateway_providers WHERE id = $1 FOR UPDATE")
+    let provider_row: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM gateway_providers WHERE id = $1 FOR UPDATE")
             .bind(provider_id)
             .fetch_optional(&mut *tx)
             .await?;
-    let Some((_, protocol)) = provider_row else {
+    if provider_row.is_none() {
         return Ok(false);
-    };
-    // The 429 switch is a Kiro setting: a Kiro 429 is an account-level rate
-    // limit that clears in seconds, so resting the whole account costs more
-    // than retrying it. Any other protocol keeps the column's default rather
-    // than storing a value whose meaning nothing verified.
-    if patch.rest_on_429.is_some() && protocol != "kiro" {
-        anyhow::bail!(
-            "rest_on_429 is a kiro provider setting; this provider's protocol is {protocol:?}"
-        );
     }
     if let Some(label) = patch.label {
         let duplicate: Option<(i64,)> = sqlx::query_as(
@@ -1608,7 +1600,7 @@ pub async fn patch_provider_key(
            archived_at = CASE WHEN $13::boolean IS NULL THEN archived_at
                               WHEN $13 THEN COALESCE(archived_at, now())
                               ELSE NULL END,
-           rest_on_429 = COALESCE($14, rest_on_429),
+           ignore_errors = COALESCE($14, ignore_errors),
            proxy_url = CASE WHEN $15 THEN $16 ELSE proxy_url END
          WHERE id = $1 AND provider_id = $2
            AND (NOT $11 OR auth_kind = 'kiro_oidc')",
@@ -1631,7 +1623,7 @@ pub async fn patch_provider_key(
     .bind(oauth.is_some())
     .bind(oauth)
     .bind(patch.archived)
-    .bind(patch.rest_on_429)
+    .bind(patch.ignore_errors)
     .bind(patch.proxy_url.is_some())
     .bind(patch.proxy_url.flatten())
     .execute(&mut *tx)
@@ -1687,7 +1679,7 @@ pub async fn update_provider_key(
             oauth: None,
             group_ids: None,
             archived: None,
-            rest_on_429: None,
+            ignore_errors: None,
             proxy_url: None,
         },
     )

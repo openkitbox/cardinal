@@ -36,7 +36,7 @@ fn sticky_promotion_preserves_alignment_and_candidate_boundaries() {
                 position: 0,
                 max_concurrency: None,
                 request_interval_ms: None,
-                rest_on_429: true,
+                ignore_errors: false,
                 models: None,
                 allowed_models: None,
                 auth_kind: "static".into(),

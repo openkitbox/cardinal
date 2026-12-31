@@ -24,9 +24,12 @@ pub struct ProviderKeyView {
     pub max_concurrency: Option<i32>,
     pub request_interval_ms: Option<i32>,
     pub inflight: Option<i32>,
-    /// Whether a 429 rate limit cools the account down; see
-    /// [`ProviderKeyRow::rest_on_429`].
-    pub rest_on_429: bool,
+    /// Whether this account ignores upstream errors for cooldown purposes
+    /// (never enters rest and never advances failure/rate streaks; 429 rate
+    /// limits still retry in place before failing over un-rested). Defaults to
+    /// `false` for payloads that predate the field.
+    #[serde(default)]
+    pub ignore_errors: bool,
     /// The key's cached model-list snapshot (None until the first successful
     /// probe). The key editor prefills its model picker from this instead of
     /// re-probing the vendor on open.

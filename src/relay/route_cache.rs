@@ -231,6 +231,19 @@ impl RouteCache {
         rows
     }
 
+    /// Current `ignore_errors` flag for `key_id`, read from the live snapshot
+    /// so queued or in-flight attempts observe an admin toggle without holding
+    /// onto a stale candidate copy.
+    #[must_use]
+    pub fn key_ignores_errors(&self, key_id: i64) -> Option<bool> {
+        self.inner
+            .read()
+            .ok()?
+            .keys_by_id
+            .get(&key_id)
+            .map(|key| key.ignore_errors)
+    }
+
     pub fn providers_by_ids(&self, ids: &[i64]) -> Vec<ProviderRow> {
         let inner = match self.inner.read() {
             Ok(inner) => inner,

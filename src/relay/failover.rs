@@ -270,37 +270,37 @@ pub enum Failure {
     Other,
 }
 
-/// How one account answers a 429 short rate limit ([`Failure::Rate`]), from
-/// its `gateway_provider_keys.rest_on_429` column (a Kiro-only setting).
-/// Quota-worded 429s classify as [`Failure::Quota`] and are outside this
-/// policy: an exhausted plan still rests until its reset.
+/// How one account handles failure cooldowns, from its
+/// `gateway_provider_keys.ignore_errors` column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RateLimitPolicy {
-    /// Rest the account (explicit Retry-After, else exponential backoff) and
-    /// fail over. The default.
-    Rest,
-    /// Never rest on a rate limit: retry the same account in place, then fail
-    /// over to the next candidate with the account still eligible.
-    RetryInPlace,
+pub enum CooldownPolicy {
+    /// Rest the account according to each failure class's schedule and fail
+    /// over. The default.
+    Normal,
+    /// Never rest this account or advance its failure/rate streaks for any
+    /// failure class; 429 short rate limits still retry in place before failing
+    /// over with the account still eligible.
+    IgnoreErrors,
 }
 
 impl Failure {
     /// Transferable = another candidate might succeed: everything but `Request`.
+    #[must_use]
     pub fn transferable(&self) -> bool {
         !matches!(self, Self::Request)
     }
 
-    /// How many in-place retries this failure earns on its candidate. A rate
-    /// limit rests the account and moves on, so it never retries in place: the
+    /// How many in-place retries this failure earns on its candidate. Under
+    /// `Normal`, a rate limit rests the account and moves on immediately: the
     /// account is cooling down, and a same-account resend would only spend the
-    /// remaining budget against the vendor's limit. A `RetryInPlace` account
+    /// remaining budget against the vendor's limit. An `IgnoreErrors` account
     /// does not rest, so it retries Rate ×3 at any position (failing over at
     /// once would make the setting a no-op for every candidate but the last).
     /// The last candidate still retries Other ×2 — nothing else is left to try.
     #[must_use]
-    pub fn in_place_retries(&self, is_last: bool, policy: RateLimitPolicy) -> u32 {
+    pub fn in_place_retries(&self, is_last: bool, policy: CooldownPolicy) -> u32 {
         match (self, is_last, policy) {
-            (Self::Rate { .. }, _, RateLimitPolicy::RetryInPlace) => 3,
+            (Self::Rate { .. }, _, CooldownPolicy::IgnoreErrors) => 3,
             (Self::Other, true, _) => 2,
             _ => 0,
         }
@@ -316,24 +316,32 @@ impl Failure {
         !matches!(self, Self::Blameless | Self::Request)
     }
 
-    /// Whether this failure advances the key's rate-failure streak. Only a
-    /// `Rest` rate limit with no active account rest does: a
-    /// same-wave 429 behind an active cooldown must not escalate the backoff
-    /// again, and `RetryInPlace` never rests a rate limit.
+    /// Whether this failure advances the key's consecutive (`Other`) failure
+    /// streak. Only a `Normal` `Other` failure does: `IgnoreErrors` never cools
+    /// or escalates backoff.
     #[must_use]
-    pub fn advances_rate_streak(&self, policy: RateLimitPolicy, has_active_rest: bool) -> bool {
-        matches!(self, Self::Rate { .. }) && policy == RateLimitPolicy::Rest && !has_active_rest
+    pub fn advances_consecutive_streak(&self, policy: CooldownPolicy) -> bool {
+        matches!(self, Self::Other) && policy == CooldownPolicy::Normal
+    }
+
+    /// Whether this failure advances the key's rate-failure streak. Only a
+    /// `Normal` rate limit with no active account rest does: a same-wave 429
+    /// behind an active cooldown must not escalate the backoff again, and
+    /// `IgnoreErrors` never rests a rate limit.
+    #[must_use]
+    pub fn advances_rate_streak(&self, policy: CooldownPolicy, has_active_rest: bool) -> bool {
+        matches!(self, Self::Rate { .. }) && policy == CooldownPolicy::Normal && !has_active_rest
     }
 
     /// Whether this failure may extend a rest covering its target.
     /// Default rate backoff stands down (same-wave coalescing); an
     /// explicit Retry-After or a trusted quota reset may still lengthen it.
     #[must_use]
-    pub fn may_extend_active_rest(&self, policy: RateLimitPolicy) -> bool {
+    pub fn may_extend_active_rest(&self, policy: CooldownPolicy) -> bool {
         match self {
             Self::Rate {
                 retry_after: None, ..
-            } if policy == RateLimitPolicy::Rest => false,
+            } if policy == CooldownPolicy::Normal => false,
             Self::Rate { .. } => true,
             Self::Quota { .. } => true,
             Self::Credit | Self::Unserved | Self::Blameless | Self::Request | Self::Other => true,
@@ -350,17 +358,19 @@ impl Failure {
     /// key's consecutive-failure counter (after this bump) and only `Other` uses
     /// it. `rate_failures` is the key's rate-limit streak (after this bump) and
     /// only `Rate` default backoff uses it (an explicit Retry-After ignores the
-    /// streak). `now` anchors the Quota reset cap. `policy` only changes
-    /// `Rate`: a `RetryInPlace` account rests nobody on a rate limit.
+    /// streak). `now` anchors the Quota reset cap. Under `IgnoreErrors`, every
+    /// variant returns `None`.
     pub(super) fn rest_duration(
         &self,
-        policy: RateLimitPolicy,
+        policy: CooldownPolicy,
         consecutive_failures: u32,
         rate_failures: u32,
         now: Timestamp,
     ) -> Option<SignedDuration> {
+        if policy == CooldownPolicy::IgnoreErrors {
+            return None;
+        }
         match self {
-            Self::Rate { .. } if policy == RateLimitPolicy::RetryInPlace => None,
             Self::Credit => Some(SignedDuration::from_mins(30)),
             Self::Quota {
                 reset_until,
@@ -972,3 +982,6 @@ pub fn refine_opencode_go_failure(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

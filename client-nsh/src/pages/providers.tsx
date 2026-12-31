@@ -798,6 +798,11 @@ export function ProvidersPage(props: {
         disabled={busy()} onSelect={() => selectCurrent(r => void run(() => props.gateway.setKeyEnabled(r.key.provider_id, id, !r.key.enabled)))}>
         <Text class="text-xs text-foreground">启用</Text>
       </MenuItem>
+      <MenuItem testID={`account-menu-ignore-errors-${id}`} class={menuItemClass} style={{ height: 23 }} checked={current()?.key.ignore_errors ?? false}
+        indicatorClass="w-4 opacity-0 checked:opacity-100" indicator={<Text class="text-xs text-foreground">✓</Text>}
+        disabled={busy()} onSelect={() => selectCurrent(r => void run(() => props.gateway.patchUpstreamKey(r.key.provider_id, id, { ignore_errors: !r.key.ignore_errors })))}>
+        <Text class="text-xs text-foreground">忽略错误</Text>
+      </MenuItem>
       <MenuSeparator class="bg-border" style={{ height: 1, marginVertical: 3 }} />
       <MenuItem class={menuItemClass} style={{ height: 23 }} disabled={busy()} onSelect={() => selectCurrent(() => void run(() => props.gateway.refreshQuota(id)))}>{menuLabel("⟳", "刷新")}</MenuItem>
       <MenuItem class={menuItemClass} style={{ height: 23 }} disabled={busy()} onSelect={() => selectCurrent(edit)}>{menuLabel("✎", "编辑")}</MenuItem>
